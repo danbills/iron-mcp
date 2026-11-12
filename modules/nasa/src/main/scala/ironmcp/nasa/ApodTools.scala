@@ -7,6 +7,7 @@ import cats.~>
 import io.circe.{Decoder, Encoder}
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.circe.given
+import ironmcp.apps.*
 import ironmcp.protocol.*
 import ironmcp.schema.JsonSchemaOf
 import ironmcp.server.*
@@ -19,6 +20,7 @@ final case class ApodResult(
     media_type: String,
     url: String,
     hdurl: Option[String],
+    thumbnail_url: Option[String],
     copyright: Option[String],
     explanation: String
 ) derives Encoder.AsObject, JsonSchemaOf
@@ -40,9 +42,10 @@ object ApodTools:
     ToolSet.of(
       McpTool[GetApod](
         name = "get_apod",
-        description = "Fetch NASA's Astronomy Picture of the Day for a date (defaults to today), including title, explanation, media URL, and copyright.",
+        description = "Fetch NASA's Astronomy Picture of the Day for a date (defaults to today), including title, explanation, media URL, and copyright. " +
+          "Hosts that support MCP Apps show the picture inline.",
         annotations = Some(ToolAnnotations(readOnlyHint = Some(true), openWorldHint = Some(true)))
-      )(ApodTools.apod[ApodOp](_).foldMap(apod))
+      )(ApodTools.apod[ApodOp](_).foldMap(apod)).withUi(ApodView.Uri)
     )
 
   private[nasa] def resultOf(p: Picture): ApodResult =
@@ -52,6 +55,7 @@ object ApodTools:
       media_type = p.mediaType.getOrElse("image"),
       url = p.url.getOrElse(""),
       hdurl = p.hdurl,
+      thumbnail_url = p.thumbnailUrl,
       copyright = p.copyright.map(_.trim),
       explanation = p.explanation.getOrElse("")
     )

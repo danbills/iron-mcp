@@ -299,7 +299,7 @@ lazy val weather = (project in file("modules/weather"))
   )
 
 lazy val nasa = (project in file("modules/nasa"))
-  .dependsOn(core.jvm)
+  .dependsOn(core.jvm, apps.jvm)
   .settings(
     name := "iron-mcp-nasa",
     Compile / mainClass := Some("ironmcp.nasa.Main"),
