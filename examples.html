@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>A telescope, a weather station, and a Free program | iron-mcp</title>
+  <title>A telescope and a weather station | iron-mcp</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body class="examples">
@@ -13,55 +13,28 @@
     <a href="https://github.com/danbills/iron-mcp">GitHub</a>
   </header>
   <div class="layout">
-    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html" aria-current="page">NASA, weather &amp; Free</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul></nav>
-    <main id="main"><h1 id="a-telescope-a-weather-station-and-a-free-program">A telescope, a weather station, and a Free program</h1>
-<p>An MCP tool can take you from a date to a nebula, or from two coordinates to a forecast. The lovely bit is that the same program can tell a test exactly which operations it needs, with no network at all.</p>
-<p><img alt="PlantUML diagram showing a Free tool program interpreted either by live HTTP or by an offline fixture" src="images/free-interpreters.svg" /></p>
+    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html" aria-current="page">NASA &amp; weather</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul><h2>Developer</h2><ul><li><a href="free.html">Tool programs with Cats Free</a></li></ul><h2>Project</h2><ul><li><a href="ai-policy.html">AI Policy</a></li></ul></nav>
+    <main id="main"><h1 id="a-telescope-and-a-weather-station">A telescope and a weather station</h1>
+<p>An MCP tool can take you from a date to a nebula, or from two coordinates to a forecast.</p>
 <h2 id="nasas-astronomy-picture-of-the-day">NASA's Astronomy Picture of the Day</h2>
 <p>Start the <a href="https://github.com/danbills/iron-mcp/tree/main/modules/nasa">NASA example</a> with <code>NASA_API_KEY</code> in its environment and <code>sbt "nasa/run"</code>. Connect a compatible MCP host and ask it to use <code>get_apod</code> with:</p>
 <div class="codehilite"><pre><span></span><code><span class="p">{</span><span class="nt">"date"</span><span class="p">:</span><span class="s2">"2024-04-08"</span><span class="p">}</span>
 </code></pre></div>
 
 <p>Try asking for the object's story and the media URL. With no date, the tool asks for today's entry. The result includes the date, media type, explanation, and credit when NASA supplies one. The date refinement requires the <code>YYYY-MM-DD</code> shape. NASA remains responsible for deciding which dates have entries.</p>
-<p><code>GetApod</code> is the typed input. <code>ApodOp.PictureOf</code> describes the operation. <code>ApodTools.apod</code> maps the result into <code>ApodResult</code>. <code>ApodHttp4s</code> is where the HTTP request happens.</p>
 <h2 id="a-forecast-for-the-next-observing-session">A forecast for the next observing session</h2>
 <p>Run the <a href="https://github.com/danbills/iron-mcp/tree/main/modules/weather">weather example</a> with <code>sbt "weather/run"</code>. The National Weather Service example needs no API key and covers locations served by NWS. Try Boston:</p>
 <div class="codehilite"><pre><span></span><code><span class="p">{</span><span class="nt">"latitude"</span><span class="p">:</span><span class="mf">42.3601</span><span class="p">,</span><span class="nt">"longitude"</span><span class="p">:</span><span class="mf">-71.0589</span><span class="p">}</span>
 </code></pre></div>
 
-<p>Call <code>get_forecast</code> to see the next forecast periods, <code>get_conditions</code> for a nearby observing station, or <code>get_alerts</code> for active alerts. The forecast program first resolves the coordinate pair to a forecast endpoint. Conditions finds a station and combines its latest observation with recent history for a pressure trend when available. Those dependent steps fit naturally in a Scala <code>for</code> comprehension.</p>
-<h2 id="what-cats-free-buys-you">What Cats Free buys you</h2>
-<p>The operation algebra is a Scala 3 enum indexed by its result type. A smart constructor lifts an operation into <code>Free[G, A]</code>, where <code>G</code> can also contain operations from another algebra via Cats' <code>InjectK</code>. The <code>for</code> comprehension builds a program. <code>foldMap</code> runs it using a natural transformation <code>G ~&gt; F</code>.</p>
-<p>Here is a tiny APOD-shaped program you can execute entirely offline. The real APOD tool follows this pattern and returns a richer model.</p>
-<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="n">~&gt;</span>
-<span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">free</span><span class="p">.</span><span class="nc">Free</span>
-
-<span class="k">enum</span><span class="w"> </span><span class="nc">SkyOp</span><span class="p">[</span><span class="nc">A</span><span class="p">]:</span>
-<span class="w">  </span><span class="k">case</span><span class="w"> </span><span class="nc">TitleOn</span><span class="p">(</span><span class="n">date</span><span class="p">:</span><span class="w"> </span><span class="nc">String</span><span class="p">)</span><span class="w"> </span><span class="k">extends</span><span class="w"> </span><span class="nc">SkyOp</span><span class="p">[</span><span class="nc">String</span><span class="p">]</span>
-
-<span class="kd">val</span><span class="w"> </span><span class="n">testSky</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="p">(</span><span class="nc">SkyOp</span><span class="w"> </span><span class="o">~&gt;</span><span class="w"> </span><span class="n">cats</span><span class="p">.</span><span class="nc">Id</span><span class="p">):</span>
-<span class="w">  </span><span class="k">def</span><span class="w"> </span><span class="nf">apply</span><span class="p">[</span><span class="nc">A</span><span class="p">](</span><span class="n">op</span><span class="p">:</span><span class="w"> </span><span class="nc">SkyOp</span><span class="p">[</span><span class="nc">A</span><span class="p">]):</span><span class="w"> </span><span class="nc">A</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">op</span><span class="w"> </span><span class="k">match</span>
-<span class="w">    </span><span class="k">case</span><span class="w"> </span><span class="nc">SkyOp</span><span class="p">.</span><span class="nc">TitleOn</span><span class="p">(</span><span class="n">_</span><span class="p">)</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="s">"A total solar eclipse"</span>
-<span class="c1">// testSky: FunctionK[[A &gt;: Nothing &lt;: Any] =&gt;&gt; SkyOp[A], Id] = repl.MdocSession$MdocApp$$anon$1@467fce24</span>
-
-<span class="kd">val</span><span class="w"> </span><span class="n">title</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Free</span><span class="p">.</span><span class="n">liftF</span><span class="p">(</span><span class="nc">SkyOp</span><span class="p">.</span><span class="nc">TitleOn</span><span class="p">(</span><span class="s">"2024-04-08"</span><span class="p">))</span>
-<span class="c1">// title: Free[SkyOp, String] = Suspend(TitleOn("2024-04-08"))</span>
-<span class="kd">val</span><span class="w"> </span><span class="n">caption</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">title</span><span class="p">.</span><span class="n">map</span><span class="p">(</span><span class="n">value</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="s">s"Tonight's sky story: </span><span class="si">$</span><span class="n">value</span><span class="s">"</span><span class="p">)</span>
-<span class="c1">// caption: Free[SkyOp, String] = FlatMapped(</span>
-<span class="c1">//   c = Suspend(TitleOn("2024-04-08")),</span>
-<span class="c1">//   f = cats.free.Free$$Lambda/0x000000002d89e300@22bf2a0d</span>
-<span class="c1">// )</span>
-<span class="kd">val</span><span class="w"> </span><span class="n">offlineResult</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">caption</span><span class="p">.</span><span class="n">foldMap</span><span class="p">(</span><span class="n">testSky</span><span class="p">)</span>
-<span class="c1">// offlineResult: String = "Tonight's sky story: A total solar eclipse"</span>
-</code></pre></div>
-
-<p>The interpreter controls how operations run. The weather and NASA examples supply HTTP interpreters for real calls and substitute canned answers for tests. Core tool handlers are effect-polymorphic and can also use Cats Effect directly when a Free program adds no value.</p>
+<p>Call <code>get_forecast</code> to see the next forecast periods, <code>get_conditions</code> for a nearby observing station, or <code>get_alerts</code> for active alerts. The forecast program first resolves the coordinate pair to a forecast endpoint. Conditions finds a station and combines its latest observation with recent history for a pressure trend when available.</p>
 <h2 id="more-to-play-with">More to play with</h2>
 <ul>
-<li>Give a server a reusable operating manual with <a href="mcp-skills.html">Skills over MCP</a>. The Skills guide shows a second Free example, this time composing typed manifest lookups.</li>
+<li>Give a server a reusable operating manual with <a href="mcp-skills.html">Skills over MCP</a>.</li>
 <li>Pair a tool with an interactive UI using <a href="mcp-apps.html">MCP Apps</a>. Scala.js can share the wire model with the server.</li>
 <li>Turn long-running work into a durable <a href="tasks-extension.html">Task</a>. Tasks can checkpoint work and ask the caller for input along the way.</li>
-</ul></main>
+</ul>
+<p><a href="free.html">Read the developer guide to tool programs and offline interpreters</a>.</p></main>
   </div>
 </body>
 </html>

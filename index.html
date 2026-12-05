@@ -13,7 +13,7 @@
     <a href="https://github.com/danbills/iron-mcp">GitHub</a>
   </header>
   <div class="layout">
-    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html" aria-current="page">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html">NASA, weather &amp; Free</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul></nav>
+    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html" aria-current="page">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html">NASA &amp; weather</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul><h2>Developer</h2><ul><li><a href="free.html">Tool programs with Cats Free</a></li></ul><h2>Project</h2><ul><li><a href="ai-policy.html">AI Policy</a></li></ul></nav>
     <main id="main"><h1 id="a-scala-3-mcp-server-in-one-file">A Scala 3 MCP server in one file</h1>
 <div class="codehilite"><pre><span></span><code><span class="c1">//&gt; using scala "3.10.1"</span>
 <span class="c1">//&gt; using nativeVersion "0.5.12"</span>
@@ -73,11 +73,11 @@ gemini<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </s
 <h2 id="see-how-it-works">See how it works</h2>
 <ul>
 <li><a href="schema.html">Follow the schema macro</a> from Scala 3 mirrors and Iron constraints to JSON Schema.</li>
-<li><a href="examples.html">Explore NASA and weather</a> to see Cats Free run the same typed program against live HTTP or an offline interpreter.</li>
+<li><a href="examples.html">Explore NASA and weather</a> to try tools that fetch space imagery and forecasts.</li>
 </ul>
 <h2 id="go-further">Go further</h2>
 <p>Publish a workflow with <a href="mcp-skills.html">Skills over MCP</a>, put an interactive <a href="mcp-apps.html">MCP App</a> in front of a tool, or checkpoint a long-running <a href="tasks-extension.html">Task</a>. For authenticated services, follow the <a href="oauth21-and-stepup.html">OAuth and step-up guide</a> or run the <a href="keycloak-realm.html">Keycloak example</a>.</p>
-<p>This is the MCP library we’d reach for in any language. A wire-compatible SDK gets you connected. With iron-mcp, the compiler can also derive your tool’s contract from the same constraints its decoder enforces. What makes the stack sing is how the pieces reinforce each other. Scala 3 exposes the shape of your types to the compiler. Iron gives that shape meaning. Cats lets the same program run in different effects. Cats Free lets you describe a sequence of domain operations and choose its interpreter at the edge. Every one of those choices shows up in the code you write and the contract your client receives.</p>
+<p>This is the MCP library we’d reach for in any language. A wire-compatible SDK gets you connected. With iron-mcp, the compiler can also derive your tool’s contract from the same constraints its decoder enforces. What makes the stack sing is how the pieces reinforce each other. Scala 3 exposes the shape of your types to the compiler. Iron gives that shape meaning. Cats lets the same program run in different effects. Every one of those choices shows up in the code you write and the contract your client receives.</p>
 <p><a href="https://github.com/danbills/iron-mcp">Browse the source</a> · <a href="https://github.com/danbills/iron-mcp/releases">Read the release notes</a></p></main>
   </div>
 </body>
