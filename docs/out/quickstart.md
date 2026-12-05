@@ -29,7 +29,7 @@ Choose a host that speaks the server's `2026-07-28` revision. The repository's I
 
 ## Try the single-file server
 
-[Copy the complete Scala CLI server and Claude Code configuration](index.md), or [download the Scala source](GreetingServer.scala).
+[Copy the complete Scala CLI server and harness install commands](index.md), or [download the Scala source](GreetingServer.scala).
 
 You can also smoke-test the packaged binary directly. Send a `tools/list` request with the modern protocol metadata:
 
@@ -41,16 +41,6 @@ Look for the `greet` tool with both `inputSchema` and `outputSchema`. A host can
 
 [See exactly what gets derived](schema.md).
 
-## Register the binary in another harness
+## Register the binary
 
-For a harness that supports MCP `2026-07-28`, the local command is always the same executable. Add it using the harness's stdio settings or equivalent command:
-
-```sh
-# Codex
-codex mcp add greeting -- /absolute/path/to/greeting-server
-
-# Antigravity CLI
-agy mcp add --type stdio greeting -- /absolute/path/to/greeting-server
-```
-
-The commands register the executable. Whether it connects depends on the protocol revision your installed harness negotiates. For [Claude Code's project JSON](index.md#connect-claude-code), use the configuration on the home page.
+Use the [install commands for your coding harness](index.md#connect-your-coding-harness). The same executable works as a local stdio command for clients that negotiate MCP `2026-07-28`.

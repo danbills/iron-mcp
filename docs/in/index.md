@@ -17,25 +17,28 @@ With [Scala CLI](https://scala-cli.virtuslab.org/docs/install/) and the [Scala N
 scala-cli --power package GreetingServer.scala --native -o greeting-server
 ```
 
-## Connect Claude Code
+## Connect your coding harness
 
-Add this entry to `.mcp.json` at the root of your Claude Code project. Replace the command with the absolute path to the executable you just built.
+From the directory where you built `greeting-server`, run the command for the harness you have installed. Use the executable’s absolute path if you run the command from another directory.
 
-```json
-{
-  "mcpServers": {
-    "greeting": {
-      "type": "stdio",
-      "command": "/absolute/path/to/greeting-server",
-      "args": []
-    }
-  }
-}
+```sh
+# Claude Code
+claude mcp add --scope local --transport stdio greeting -- "$PWD/greeting-server"
+
+# Codex
+codex mcp add greeting -- "$PWD/greeting-server"
+
+# Antigravity CLI
+agy mcp add --type stdio greeting -- "$PWD/greeting-server"
+
+# Oh My Pi (project scope)
+omp mcp add greeting --local -- "$PWD/greeting-server"
+
+# Gemini CLI (project scope)
+gemini mcp add --scope project --transport stdio greeting "$PWD/greeting-server"
 ```
 
-Start Claude Code in that project, approve the server if prompted, and check `/mcp`. Ask **“Use the greeting tool to say hello to Halley twice.”** The call returns a structured greeting. Claude Code needs its modern MCP runtime to negotiate `2026-07-28`. [Claude Code MCP setup](https://code.claude.com/docs/en/mcp)
-
-For another coding harness, register the same executable as a local stdio server with an empty argument list. The harness needs to support MCP `2026-07-28`. [Quickstart and protocol smoke test](quickstart.md)
+Open a fresh harness session and ask **“Use the greeting tool to say hello to Halley twice.”** In Claude Code, check the connection with `/mcp`. The server speaks MCP `2026-07-28` over stdio, so your installed harness needs to negotiate that revision. [Claude Code MCP setup](https://code.claude.com/docs/en/mcp) · [Direct protocol smoke test](quickstart.md)
 
 ## See how it works
 
