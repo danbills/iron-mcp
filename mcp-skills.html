@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Skills over MCP | iron-mcp</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="mcp-skills">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <a class="wordmark" href="index.html">iron<span>-</span>mcp</a>
+    <a href="https://github.com/danbills/iron-mcp">GitHub</a>
+  </header>
+  <div class="layout">
+    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html">NASA, weather &amp; Free</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html" aria-current="page">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul></nav>
+    <main id="main"><h1 id="skills-over-mcp">Skills over MCP</h1>
+<p>Add <code>iron-mcp-skills</code> to a JVM or Scala Native server to publish Agent Skills
+over MCP 2026-07-28. Register each directory explicitly. Its publication path
+ends in the name declared in its <code>SKILL.md</code>.</p>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nc">IO</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">autoRefine</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">protocol</span><span class="p">.</span><span class="nc">Implementation</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">server</span><span class="p">.</span><span class="nc">McpServer</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">skills</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">java</span><span class="p">.</span><span class="nn">nio</span><span class="p">.</span><span class="nn">file</span><span class="p">.</span><span class="nc">Path</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">server</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">SkillCatalog</span><span class="p">.</span><span class="n">load</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="s">"reports/monthly-report"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="nc">Path</span><span class="p">.</span><span class="n">of</span><span class="p">(</span><span class="s">"skills/monthly-report"</span><span class="p">)).</span><span class="n">map</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">catalog</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">base</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"reporting"</span><span class="p">,</span><span class="w"> </span><span class="s">"1"</span><span class="p">))</span>
+<span class="w">  </span><span class="nc">McpSkills</span><span class="p">.</span><span class="n">server</span><span class="p">(</span><span class="n">base</span><span class="p">,</span><span class="w"> </span><span class="n">catalog</span><span class="p">.</span><span class="n">interpreter</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>Pass the resulting server to the ordinary stdio or HTTP transport. The catalog
+holds a startup snapshot, so restart or redeploy to publish changes. For
+authenticated HTTP, pass <code>catalog.forCaller[IO](allows)</code> inside the per-request
+server factory. Derive <code>allows</code> from the resource policy and request claims.</p>
+<p>A supporting client discovers the extension, lists manifests or looks up a
+manifest by the URI of its <code>SKILL.md</code>, and fetches individual files with
+<code>resources/read</code>. Use <code>SkillsClient</code> for list and lookup. The host owns approval
+and content verification.</p>
+<p><code>SkillOp</code> operations can also be lifted into a larger Free program and
+interpreted using the same catalog.</p>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nc">InjectK</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nc">IO</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">free</span><span class="p">.</span><span class="nc">Free</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">protocol</span><span class="p">.</span><span class="nc">Uri</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">skills</span><span class="p">.</span><span class="n">*</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">lookup</span><span class="p">[</span><span class="nc">G</span><span class="p">[</span><span class="n">_</span><span class="p">]](</span><span class="n">uri</span><span class="p">:</span><span class="w"> </span><span class="nc">Uri</span><span class="p">)(</span><span class="k">using</span><span class="w"> </span><span class="nc">InjectK</span><span class="p">[</span><span class="nc">SkillOp</span><span class="p">,</span><span class="w"> </span><span class="nc">G</span><span class="p">]):</span><span class="w"> </span><span class="nc">Free</span><span class="p">[</span><span class="nc">G</span><span class="p">,</span><span class="w"> </span><span class="nc">Option</span><span class="p">[</span><span class="nc">Skill</span><span class="p">]]</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="nc">Free</span><span class="p">.</span><span class="n">liftInject</span><span class="p">[</span><span class="nc">G</span><span class="p">](</span><span class="nc">SkillOp</span><span class="p">.</span><span class="nc">Get</span><span class="p">(</span><span class="n">uri</span><span class="p">))</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">run</span><span class="p">(</span><span class="n">catalog</span><span class="p">:</span><span class="w"> </span><span class="nc">SkillCatalog</span><span class="p">,</span><span class="w"> </span><span class="n">uri</span><span class="p">:</span><span class="w"> </span><span class="nc">Uri</span><span class="p">):</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">Option</span><span class="p">[</span><span class="nc">Skill</span><span class="p">]]</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="n">lookup</span><span class="p">[</span><span class="nc">SkillOp</span><span class="p">](</span><span class="n">uri</span><span class="p">).</span><span class="n">foldMap</span><span class="p">(</span><span class="n">catalog</span><span class="p">.</span><span class="n">interpreter</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span>
+</code></pre></div></main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,551 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tasks Extension &amp; Async Polling (`io.modelcontextprotocol/tasks`) | iron-mcp</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="tasks-extension">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <a class="wordmark" href="index.html">iron<span>-</span>mcp</a>
+    <a href="https://github.com/danbills/iron-mcp">GitHub</a>
+  </header>
+  <div class="layout">
+    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html">NASA, weather &amp; Free</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html" aria-current="page">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul></nav>
+    <main id="main"><h1 id="tasks-extension-async-polling-iomodelcontextprotocoltasks">Tasks Extension &amp; Async Polling (<code>io.modelcontextprotocol/tasks</code>)</h1>
+<p>The <strong>Tasks Extension</strong> (standardized in SEP-2663 and detailed in Section 7.3 of the <em>MCP Engineering Handbook</em>) defines an asynchronous execution model for tools that exceed standard request-response timeouts or require prolonged background processing.</p>
+<p>In traditional stateless MCP (revision 2026-07-28), tool invocations are synchronous: the client sends <code>tools/call</code> and blocks until the server delivers <code>CallToolResult</code>. For compute-intensive workloads (e.g., simulations, multi-step LLM batch runs, database exports), this can cause HTTP socket timeouts, buffer exhaustion, or broken connections.</p>
+<p>The <code>iron-mcp-tasks</code> module provides an end-to-end, reflection-free, cross-compiled (JVM + Scala Native) implementation of the Tasks Extension.</p>
+<hr />
+<h2 id="1-architectural-lifecycle">1. Architectural Lifecycle</h2>
+<p>The tasks protocol operates on a server-directed asynchronous model:</p>
+<ol>
+<li><strong>Capability Declaration</strong>: Clients declare support for the extension by including <code>"io.modelcontextprotocol/tasks": {}</code> in <code>_meta.io.modelcontextprotocol/clientCapabilities.extensions</code>.</li>
+<li><strong>Server-Directed Task Creation</strong>: If the requested tool is marked as asynchronous and the client declared task capability, the server immediately returns a <code>CreateTaskResult</code> (<code>resultType: "task"</code>) containing a unique <code>taskId</code> and a suggested <code>pollIntervalMs</code>.</li>
+<li><strong>Non-Blocking Polling</strong>: The client polls task status using <code>tasks/get</code>. The server answers with a <code>GetTaskResult</code> containing current status (<code>working</code>, <code>input_required</code>, <code>completed</code>, <code>failed</code>, or <code>cancelled</code>).</li>
+<li><strong>Inlined Final Result</strong>: When the status reaches <code>completed</code>, the snapshot inlines the final <code>CallToolResult</code>. There is no separate <code>tasks/result</code> endpoint.</li>
+<li><strong>Cooperative Cancellation</strong>: Clients can abort unneeded runs via <code>tasks/cancel</code>, terminating the background fiber on the server.</li>
+</ol>
+<h3 id="lifecycle-sequence-diagram">Lifecycle Sequence Diagram</h3>
+<p><img alt="Tasks Polling Lifecycle" src="images/tasks_polling_flow.svg" /></p>
+<hr />
+<h2 id="2-server-implementation-taskserver-taskstore">2. Server Implementation (<code>TaskServer</code> &amp; <code>TaskStore</code>)</h2>
+<p>A server designates which tools run asynchronously by wrapping any <code>ServerHandler[F]</code> with <code>TaskServer</code>.</p>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nc">IO</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nn">std</span><span class="p">.</span><span class="nc">SecureRandom</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nn">unsafe</span><span class="p">.</span><span class="nn">implicits</span><span class="p">.</span><span class="n">global</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">circe</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">circe</span><span class="p">.</span><span class="nn">syntax</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">autoRefine</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="nn">constraint</span><span class="p">.</span><span class="nn">all</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">client</span><span class="p">.</span><span class="nc">ClientTransport</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">protocol</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">schema</span><span class="p">.</span><span class="nc">JsonSchemaOf</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">server</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">tasks</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">tasks</span><span class="p">.</span><span class="nc">TaskModels</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">scala</span><span class="p">.</span><span class="nn">concurrent</span><span class="p">.</span><span class="nn">duration</span><span class="p">.</span><span class="n">*</span>
+
+<span class="c1">// Define an input argument schema for a long-running simulation</span>
+<span class="k">final</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">SimulationArgs</span><span class="p">(</span><span class="n">experimentId</span><span class="p">:</span><span class="w"> </span><span class="nc">String</span><span class="p">,</span><span class="w"> </span><span class="n">steps</span><span class="p">:</span><span class="w"> </span><span class="nc">Int</span><span class="p">)</span><span class="w"> </span><span class="k">derives</span><span class="w"> </span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
+
+<span class="c1">// Define the tool program</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">simulationTool</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">[</span><span class="nc">SimulationArgs</span><span class="p">](</span><span class="s">"run_simulation"</span><span class="p">,</span><span class="w"> </span><span class="s">"Runs Monte Carlo simulation"</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">args</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">  </span><span class="nc">IO</span><span class="p">.</span><span class="n">sleep</span><span class="p">(</span><span class="mi">30</span><span class="p">.</span><span class="n">millis</span><span class="p">).</span><span class="n">as</span><span class="p">(</span><span class="s">s"Simulation '</span><span class="si">${</span><span class="n">args</span><span class="p">.</span><span class="n">experimentId</span><span class="si">}</span><span class="s">' finished after </span><span class="si">${</span><span class="n">args</span><span class="p">.</span><span class="n">steps</span><span class="si">}</span><span class="s"> steps."</span><span class="p">)</span>
+<span class="p">}</span>
+<span class="c1">// simulationTool: McpTool[IO] = McpTool(</span>
+<span class="c1">//   definition = Tool(</span>
+<span class="c1">//     name = "run_simulation",</span>
+<span class="c1">//     inputSchema = ObjectSchema(</span>
+<span class="c1">//       properties = ListMap(</span>
+<span class="c1">//         "experimentId" -&gt; JObject(object[type -&gt; "string"]),</span>
+<span class="c1">//         "steps" -&gt; JObject(object[type -&gt; "integer"])</span>
+<span class="c1">//       ),</span>
+<span class="c1">//       required = List("experimentId", "steps"),</span>
+<span class="c1">//       additional = object[]</span>
+<span class="c1">//     ),</span>
+<span class="c1">//     title = None,</span>
+<span class="c1">//     description = Some("Runs Monte Carlo simulation"),</span>
+<span class="c1">//     outputSchema = None,</span>
+<span class="c1">//     annotations = None,</span>
+<span class="c1">//     icons = None,</span>
+<span class="c1">//     _meta = None</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   invoke = ironmcp.server.McpTool$Builder$$Lambda/0x0000000074999970@49ca143d,</span>
+<span class="c1">//   emitting = None</span>
+<span class="c1">// )</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">fastEchoTool</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">[</span><span class="nc">SimulationArgs</span><span class="p">](</span><span class="s">"quick_ping"</span><span class="p">,</span><span class="w"> </span><span class="s">"Instant response"</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">args</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">  </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="s">s"Pong: </span><span class="si">${</span><span class="n">args</span><span class="p">.</span><span class="n">experimentId</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="p">}</span>
+<span class="c1">// fastEchoTool: McpTool[IO] = McpTool(</span>
+<span class="c1">//   definition = Tool(</span>
+<span class="c1">//     name = "quick_ping",</span>
+<span class="c1">//     inputSchema = ObjectSchema(</span>
+<span class="c1">//       properties = ListMap(</span>
+<span class="c1">//         "experimentId" -&gt; JObject(object[type -&gt; "string"]),</span>
+<span class="c1">//         "steps" -&gt; JObject(object[type -&gt; "integer"])</span>
+<span class="c1">//       ),</span>
+<span class="c1">//       required = List("experimentId", "steps"),</span>
+<span class="c1">//       additional = object[]</span>
+<span class="c1">//     ),</span>
+<span class="c1">//     title = None,</span>
+<span class="c1">//     description = Some("Instant response"),</span>
+<span class="c1">//     outputSchema = None,</span>
+<span class="c1">//     annotations = None,</span>
+<span class="c1">//     icons = None,</span>
+<span class="c1">//     _meta = None</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   invoke = ironmcp.server.McpTool$Builder$$Lambda/0x0000000074999970@64821270,</span>
+<span class="c1">//   emitting = None</span>
+<span class="c1">// )</span>
+</code></pre></div>
+
+<h3 id="wrapping-the-base-server">Wrapping the Base Server</h3>
+<p>The server advertises <code>io.modelcontextprotocol/tasks</code> in <code>server/discover</code> capabilities and manages background fibers:</p>
+<div class="codehilite"><pre><span></span><code><span class="kd">val</span><span class="w"> </span><span class="n">serverIO</span><span class="p">:</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">TaskServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">]]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">random</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">SecureRandom</span><span class="p">.</span><span class="n">javaSecuritySecureRandom</span><span class="p">[</span><span class="nc">IO</span><span class="p">]</span>
+<span class="w">  </span><span class="n">store</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">TaskStore</span><span class="p">.</span><span class="n">inMemory</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">defaultPollIntervalMs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="il">50L</span><span class="p">)</span>
+<span class="w">  </span><span class="n">baseServer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">    </span><span class="n">info</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Implementation</span><span class="p">(</span><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"simulation-engine"</span><span class="p">,</span><span class="w"> </span><span class="n">version</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"1.0.0"</span><span class="p">),</span>
+<span class="w">    </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">.</span><span class="n">of</span><span class="p">(</span><span class="n">simulationTool</span><span class="p">,</span><span class="w"> </span><span class="n">fastEchoTool</span><span class="p">))</span>
+<span class="w">  </span><span class="p">)</span>
+<span class="w">  </span><span class="n">taskServer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">TaskServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">    </span><span class="n">underlying</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">baseServer</span><span class="p">,</span>
+<span class="w">    </span><span class="n">store</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">store</span><span class="p">,</span>
+<span class="w">    </span><span class="n">random</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">random</span><span class="p">,</span>
+<span class="w">    </span><span class="n">taskTools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Set</span><span class="p">(</span><span class="s">"run_simulation"</span><span class="p">),</span><span class="w"> </span><span class="c1">// only simulation runs as background task</span>
+<span class="w">    </span><span class="n">defaultPollIntervalMs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="il">50L</span>
+<span class="w">  </span><span class="p">)</span>
+<span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="n">taskServer</span>
+<span class="c1">// serverIO: IO[TaskServer[[A &gt;: Nothing &lt;: Any] =&gt;&gt; IO[A]]] = FlatMap(</span>
+<span class="c1">//   ioe = Delay(</span>
+<span class="c1">//     thunk = cats.effect.std.SecureRandom$$$Lambda/0x0000000074a33408@245d23df,</span>
+<span class="c1">//     event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000074a37830@6db3cc87,</span>
+<span class="c1">//   event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">// )</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">taskServer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">serverIO</span><span class="p">.</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+<span class="c1">// taskServer: TaskServer[[A &gt;: Nothing &lt;: Any] =&gt;&gt; IO[A]] = ironmcp.tasks.TaskServer@4defefc5</span>
+</code></pre></div>
+
+<hr />
+<h2 id="3-client-implementation-tasksclient">3. Client Implementation (<code>TasksClient</code>)</h2>
+<p>The client side offers two operating modes:
+1. <strong>The Transparent Path (<code>callToolWithPolling</code>)</strong>: Hides the polling loop behind a single synchronous-looking call. If the server offloads the tool to a task, <code>TasksClient</code> polls automatically until completion.
+2. <strong>Explicit Task Operations</strong>: Direct control over <code>callToolAsTask</code>, <code>getTask</code>, <code>cancelTask</code>, and <code>updateTask</code>.</p>
+<h3 id="the-transparent-path">The Transparent Path</h3>
+<div class="codehilite"><pre><span></span><code><span class="kd">val</span><span class="w"> </span><span class="n">transparentRun</span><span class="p">:</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">CallToolResult</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">client</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">TasksClient</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">ClientTransport</span><span class="p">.</span><span class="n">inProcess</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">taskServer</span><span class="p">))</span>
+<span class="w">  </span><span class="n">res</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">callToolWithPolling</span><span class="p">(</span>
+<span class="w">    </span><span class="s">"run_simulation"</span><span class="p">,</span>
+<span class="w">    </span><span class="nc">JsonObject</span><span class="p">(</span><span class="s">"experimentId"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="s">"MC-101"</span><span class="p">.</span><span class="n">asJson</span><span class="p">,</span><span class="w"> </span><span class="s">"steps"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="mi">50000</span><span class="p">.</span><span class="n">asJson</span><span class="p">),</span>
+<span class="w">    </span><span class="n">defaultPollInterval</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">20</span><span class="p">.</span><span class="n">millis</span>
+<span class="w">  </span><span class="p">)</span>
+<span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="n">res</span>
+<span class="c1">// transparentRun: IO[CallToolResult] = FlatMap(</span>
+<span class="c1">//   ioe = FlatMap(</span>
+<span class="c1">//     ioe = Map(</span>
+<span class="c1">//       ioe = Delay(</span>
+<span class="c1">//         thunk = cats.effect.IO$$$Lambda/0x0000000074a95588@41510b2,</span>
+<span class="c1">//         event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//       ),</span>
+<span class="c1">//       f = ironmcp.client.McpClient$$$Lambda/0x0000000074aa45e8@a313860,</span>
+<span class="c1">//       event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//     ),</span>
+<span class="c1">//     f = ironmcp.tasks.TasksClient$$$Lambda/0x0000000074aa4c28@473fa122,</span>
+<span class="c1">//     event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000074a99600@349b8ab6,</span>
+<span class="c1">//   event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">// )</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">simulationResult</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">transparentRun</span><span class="p">.</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+<span class="c1">// simulationResult: CallToolResult = CallToolResult(</span>
+<span class="c1">//   content = List(</span>
+<span class="c1">//     Text(</span>
+<span class="c1">//       text = "Simulation 'MC-101' finished after 50000 steps.",</span>
+<span class="c1">//       annotations = None,</span>
+<span class="c1">//       _meta = None</span>
+<span class="c1">//     )</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   structuredContent = None,</span>
+<span class="c1">//   isError = Some(false),</span>
+<span class="c1">//   resultType = Complete,</span>
+<span class="c1">//   _meta = None</span>
+<span class="c1">// )</span>
+<span class="n">println</span><span class="p">(</span><span class="n">simulationResult</span><span class="p">.</span><span class="n">content</span><span class="p">.</span><span class="n">headOption</span><span class="p">)</span>
+<span class="c1">// Some(Text(Simulation 'MC-101' finished after 50000 steps.,None,None))</span>
+</code></pre></div>
+
+<p>For fast, synchronous tools like <code>quick_ping</code>, <code>callToolWithPolling</code> returns immediately without polling overhead:</p>
+<div class="codehilite"><pre><span></span><code><span class="kd">val</span><span class="w"> </span><span class="n">fastRun</span><span class="p">:</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">CallToolResult</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">client</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">TasksClient</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">ClientTransport</span><span class="p">.</span><span class="n">inProcess</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">taskServer</span><span class="p">))</span>
+<span class="w">  </span><span class="n">res</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">callToolWithPolling</span><span class="p">(</span>
+<span class="w">    </span><span class="s">"quick_ping"</span><span class="p">,</span>
+<span class="w">    </span><span class="nc">JsonObject</span><span class="p">(</span><span class="s">"experimentId"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="s">"ping-test"</span><span class="p">.</span><span class="n">asJson</span><span class="p">,</span><span class="w"> </span><span class="s">"steps"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="mi">1</span><span class="p">.</span><span class="n">asJson</span><span class="p">)</span>
+<span class="w">  </span><span class="p">)</span>
+<span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="n">res</span>
+<span class="c1">// fastRun: IO[CallToolResult] = FlatMap(</span>
+<span class="c1">//   ioe = FlatMap(</span>
+<span class="c1">//     ioe = Map(</span>
+<span class="c1">//       ioe = Delay(</span>
+<span class="c1">//         thunk = cats.effect.IO$$$Lambda/0x0000000074a95588@6d9f4b09,</span>
+<span class="c1">//         event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//       ),</span>
+<span class="c1">//       f = ironmcp.client.McpClient$$$Lambda/0x0000000074aa45e8@44ca377c,</span>
+<span class="c1">//       event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//     ),</span>
+<span class="c1">//     f = ironmcp.tasks.TasksClient$$$Lambda/0x0000000074aa4c28@33ea3906,</span>
+<span class="c1">//     event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000074b08450@1b36c2e7,</span>
+<span class="c1">//   event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">// )</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">fastResult</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">fastRun</span><span class="p">.</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+<span class="c1">// fastResult: CallToolResult = CallToolResult(</span>
+<span class="c1">//   content = List(</span>
+<span class="c1">//     Text(text = "Pong: ping-test", annotations = None, _meta = None)</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   structuredContent = None,</span>
+<span class="c1">//   isError = Some(false),</span>
+<span class="c1">//   resultType = Complete,</span>
+<span class="c1">//   _meta = None</span>
+<span class="c1">// )</span>
+<span class="n">println</span><span class="p">(</span><span class="n">fastResult</span><span class="p">.</span><span class="n">content</span><span class="p">.</span><span class="n">headOption</span><span class="p">)</span>
+<span class="c1">// Some(Text(Pong: ping-test,None,None))</span>
+</code></pre></div>
+
+<hr />
+<h2 id="4-explicit-lifecycle-cooperative-cancellation">4. Explicit Lifecycle &amp; Cooperative Cancellation</h2>
+<p>When building custom UI or monitoring dashboards, clients can dispatch tasks explicitly and poll or cancel them:</p>
+<div class="codehilite"><pre><span></span><code><span class="kd">val</span><span class="w"> </span><span class="n">cancelRun</span><span class="p">:</span><span class="w"> </span><span class="nc">IO</span><span class="p">[(</span><span class="nc">CancelTaskResult</span><span class="p">,</span><span class="w"> </span><span class="nc">GetTaskResult</span><span class="p">)]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">client</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">TasksClient</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">ClientTransport</span><span class="p">.</span><span class="n">inProcess</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">taskServer</span><span class="p">))</span>
+<span class="w">  </span><span class="n">dispatch</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">callToolAsTask</span><span class="p">(</span>
+<span class="w">    </span><span class="s">"run_simulation"</span><span class="p">,</span>
+<span class="w">    </span><span class="nc">JsonObject</span><span class="p">(</span><span class="s">"experimentId"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="s">"long-run"</span><span class="p">.</span><span class="n">asJson</span><span class="p">,</span><span class="w"> </span><span class="s">"steps"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="mi">999999</span><span class="p">.</span><span class="n">asJson</span><span class="p">)</span>
+<span class="w">  </span><span class="p">)</span>
+<span class="w">  </span><span class="n">created</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">dispatch</span><span class="w"> </span><span class="k">match</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="k">case</span><span class="w"> </span><span class="n">c</span><span class="p">:</span><span class="w"> </span><span class="nc">CreateTaskResult</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="n">c</span>
+<span class="w">    </span><span class="k">case</span><span class="w"> </span><span class="n">_</span><span class="w">                   </span><span class="o">=&gt;</span><span class="w"> </span><span class="n">sys</span><span class="p">.</span><span class="n">error</span><span class="p">(</span><span class="s">"expected task"</span><span class="p">)</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="w">  </span><span class="c1">// Request cooperative cancellation</span>
+<span class="w">  </span><span class="n">cancelRes</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">cancelTask</span><span class="p">(</span><span class="n">created</span><span class="p">.</span><span class="n">taskId</span><span class="p">)</span>
+<span class="w">  </span><span class="n">snap</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">getTask</span><span class="p">(</span><span class="n">created</span><span class="p">.</span><span class="n">taskId</span><span class="p">)</span>
+<span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="p">(</span><span class="n">cancelRes</span><span class="p">,</span><span class="w"> </span><span class="n">snap</span><span class="p">)</span>
+<span class="c1">// cancelRun: IO[Tuple2[CancelTaskResult, GetTaskResult]] = FlatMap(</span>
+<span class="c1">//   ioe = FlatMap(</span>
+<span class="c1">//     ioe = Map(</span>
+<span class="c1">//       ioe = Delay(</span>
+<span class="c1">//         thunk = cats.effect.IO$$$Lambda/0x0000000074a95588@ce6158b,</span>
+<span class="c1">//         event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//       ),</span>
+<span class="c1">//       f = ironmcp.client.McpClient$$$Lambda/0x0000000074aa45e8@1982a2bc,</span>
+<span class="c1">//       event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//     ),</span>
+<span class="c1">//     f = ironmcp.tasks.TasksClient$$$Lambda/0x0000000074aa4c28@7bc29a83,</span>
+<span class="c1">//     event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000074b08ea0@56ce5ee6,</span>
+<span class="c1">//   event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">// )</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="p">(</span><span class="n">cancelRes</span><span class="p">,</span><span class="w"> </span><span class="n">finalSnapshot</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">cancelRun</span><span class="p">.</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+<span class="c1">// cancelRes: CancelTaskResult = CancelTaskResult(</span>
+<span class="c1">//   taskId = "task-e125d5ac3cd3eaf8364cec7d4d996223",</span>
+<span class="c1">//   status = Cancelled</span>
+<span class="c1">// )</span>
+<span class="c1">// finalSnapshot: GetTaskResult = GetTaskResult(</span>
+<span class="c1">//   taskId = "task-e125d5ac3cd3eaf8364cec7d4d996223",</span>
+<span class="c1">//   status = Cancelled,</span>
+<span class="c1">//   pollIntervalMs = Some(50L),</span>
+<span class="c1">//   ttlMs = Some(300000L),</span>
+<span class="c1">//   createdAt = Some(1795385455L),</span>
+<span class="c1">//   lastUpdatedAt = Some(1795385456L),</span>
+<span class="c1">//   result = None,</span>
+<span class="c1">//   error = None,</span>
+<span class="c1">//   inputRequests = None,</span>
+<span class="c1">//   statusMessage = None</span>
+<span class="c1">// )</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"Cancelled task: </span><span class="si">${</span><span class="n">cancelRes</span><span class="p">.</span><span class="n">taskId</span><span class="si">}</span><span class="s">, status: </span><span class="si">${</span><span class="n">finalSnapshot</span><span class="p">.</span><span class="n">status</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// Cancelled task: task-e125d5ac3cd3eaf8364cec7d4d996223, status: Cancelled</span>
+</code></pre></div>
+
+<hr />
+<h2 id="5-asking-the-caller-mid-flight-tasktool">5. Asking the Caller Mid-Flight (<code>TaskTool</code>)</h2>
+<p>A plain tool that needs input answers <code>tools/call</code> with <code>input_required</code> and runs again from the start when the client retries with the answers. A tool running as a task can do better: it asks through its <code>TaskContext</code>, the task goes <code>input_required</code> with the requests in its <code>tasks/get</code> snapshot (<code>inputRequests</code>), and the client's <code>tasks/update</code> with <code>inputResponses</code> resumes it where it stopped, with the work it had done kept.</p>
+<div class="codehilite"><pre><span></span><code><span class="k">final</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">Order</span><span class="p">(</span><span class="n">item</span><span class="p">:</span><span class="w"> </span><span class="nc">String</span><span class="p">)</span><span class="w"> </span><span class="k">derives</span><span class="w"> </span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
+<span class="k">final</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">Confirm</span><span class="p">(</span><span class="n">confirm</span><span class="p">:</span><span class="w"> </span><span class="nc">Boolean</span><span class="p">)</span><span class="w"> </span><span class="k">derives</span><span class="w"> </span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">checkout</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">TaskTool</span><span class="p">[</span><span class="nc">IO</span><span class="p">,</span><span class="w"> </span><span class="nc">Order</span><span class="p">](</span><span class="s">"checkout"</span><span class="p">,</span><span class="w"> </span><span class="s">"Reserves an item, asks, then buys it."</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="p">(</span><span class="n">order</span><span class="p">,</span><span class="w"> </span><span class="n">task</span><span class="p">)</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">  </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">_</span><span class="w">      </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">task</span><span class="p">.</span><span class="n">status</span><span class="p">(</span><span class="s">s"reserved </span><span class="si">${</span><span class="n">order</span><span class="p">.</span><span class="n">item</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="w">    </span><span class="n">answer</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">task</span><span class="p">.</span><span class="n">ask</span><span class="p">(</span><span class="nc">Map</span><span class="p">(</span><span class="s">"confirm"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="nc">Elicit</span><span class="p">.</span><span class="n">form</span><span class="p">[</span><span class="nc">Confirm</span><span class="p">](</span><span class="s">s"Buy </span><span class="si">${</span><span class="n">order</span><span class="p">.</span><span class="n">item</span><span class="si">}</span><span class="s">?"</span><span class="p">)))</span>
+<span class="w">    </span><span class="n">yes</span><span class="w">     </span><span class="o">=</span><span class="w"> </span><span class="n">answer</span><span class="p">.</span><span class="n">get</span><span class="p">(</span><span class="s">"confirm"</span><span class="p">).</span><span class="n">flatMap</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">hcursor</span><span class="p">.</span><span class="n">downField</span><span class="p">(</span><span class="s">"content"</span><span class="p">).</span><span class="n">get</span><span class="p">[</span><span class="nc">Boolean</span><span class="p">](</span><span class="s">"confirm"</span><span class="p">).</span><span class="n">toOption</span><span class="p">).</span><span class="n">contains</span><span class="p">(</span><span class="kc">true</span><span class="p">)</span>
+<span class="w">  </span><span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">yes</span><span class="p">)</span><span class="w"> </span><span class="s">s"bought </span><span class="si">${</span><span class="n">order</span><span class="p">.</span><span class="n">item</span><span class="si">}</span><span class="s">"</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="s">s"released </span><span class="si">${</span><span class="n">order</span><span class="p">.</span><span class="n">item</span><span class="si">}</span><span class="s">"</span>
+<span class="p">}</span>
+<span class="c1">// checkout: TaskTool[[A &gt;: Nothing &lt;: Any] =&gt;&gt; IO[A]] = TaskTool(</span>
+<span class="c1">//   mcpTool = McpTool(</span>
+<span class="c1">//     definition = Tool(</span>
+<span class="c1">//       name = "checkout",</span>
+<span class="c1">//       inputSchema = ObjectSchema(</span>
+<span class="c1">//         properties = ListMap("item" -&gt; JObject(object[type -&gt; "string"])),</span>
+<span class="c1">//         required = List("item"),</span>
+<span class="c1">//         additional = object[]</span>
+<span class="c1">//       ),</span>
+<span class="c1">//       title = None,</span>
+<span class="c1">//       description = Some("Reserves an item, asks, then buys it."),</span>
+<span class="c1">//       outputSchema = None,</span>
+<span class="c1">//       annotations = None,</span>
+<span class="c1">//       icons = None,</span>
+<span class="c1">//       _meta = None</span>
+<span class="c1">//     ),</span>
+<span class="c1">//     invoke = ironmcp.server.McpTool$Builder$$Lambda/0x0000000074999970@36240531,</span>
+<span class="c1">//     emitting = None</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   run = ironmcp.tasks.TaskTool$Builder$$Lambda/0x0000000074b15a90@2243e448,</span>
+<span class="c1">//   resumable = false</span>
+<span class="c1">// )</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">shop</span><span class="p">:</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">TaskServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">]]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">random</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">SecureRandom</span><span class="p">.</span><span class="n">javaSecuritySecureRandom</span><span class="p">[</span><span class="nc">IO</span><span class="p">]</span>
+<span class="w">  </span><span class="n">store</span><span class="w">  </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">TaskStore</span><span class="p">.</span><span class="n">inMemory</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">defaultPollIntervalMs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="il">10L</span><span class="p">)</span>
+<span class="w">  </span><span class="n">base</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"shop"</span><span class="p">,</span><span class="w"> </span><span class="s">"1.0.0"</span><span class="p">),</span><span class="w"> </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">.</span><span class="n">of</span><span class="p">(</span><span class="n">checkout</span><span class="p">.</span><span class="n">mcpTool</span><span class="p">)))</span>
+<span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="nc">TaskServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">base</span><span class="p">,</span><span class="w"> </span><span class="n">store</span><span class="p">,</span><span class="w"> </span><span class="n">random</span><span class="p">,</span><span class="w"> </span><span class="n">inputTools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="n">checkout</span><span class="p">))</span>
+<span class="c1">// shop: IO[TaskServer[[A &gt;: Nothing &lt;: Any] =&gt;&gt; IO[A]]] = FlatMap(</span>
+<span class="c1">//   ioe = Delay(</span>
+<span class="c1">//     thunk = cats.effect.std.SecureRandom$$$Lambda/0x0000000074a33408@6a3843f9,</span>
+<span class="c1">//     event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000074b18e58@66239b40,</span>
+<span class="c1">//   event = cats.effect.tracing.TracingEvent$StackTrace</span>
+<span class="c1">// )</span>
+</code></pre></div>
+
+<p><code>checkout.mcpTool</code> is how the tool is listed, and how it runs for a client that does not declare the extension: there, asking is a tool error, since a request has no way to wait. <code>TasksClient</code> answers <code>input_required</code> with its <code>InputHandlers</code>, as <code>McpClient.callToolGathering</code> does for a tool result:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">client</span><span class="p">.</span><span class="nc">InputHandlers</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">bought</span><span class="p">:</span><span class="w"> </span><span class="nc">CallToolResult</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">server</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">shop</span>
+<span class="w">  </span><span class="n">client</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">TasksClient</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">              </span><span class="nc">ClientTransport</span><span class="p">.</span><span class="n">inProcess</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">server</span><span class="p">),</span>
+<span class="w">              </span><span class="n">handlers</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">InputHandlers</span><span class="p">.</span><span class="n">elicitation</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">_</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">                </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="nc">ElicitResult</span><span class="p">(</span><span class="nc">ElicitAction</span><span class="p">.</span><span class="nc">Accept</span><span class="p">,</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">JsonObject</span><span class="p">(</span><span class="s">"confirm"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="kc">true</span><span class="p">.</span><span class="n">asJson</span><span class="p">))))</span>
+<span class="w">              </span><span class="p">)</span>
+<span class="w">            </span><span class="p">)</span>
+<span class="w">  </span><span class="n">res</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">callToolWithPolling</span><span class="p">(</span><span class="s">"checkout"</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonObject</span><span class="p">(</span><span class="s">"item"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="s">"lamp"</span><span class="p">.</span><span class="n">asJson</span><span class="p">),</span><span class="w"> </span><span class="n">defaultPollInterval</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">10</span><span class="p">.</span><span class="n">millis</span><span class="p">)</span>
+<span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="n">res</span><span class="p">).</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+<span class="c1">// bought: CallToolResult = CallToolResult(</span>
+<span class="c1">//   content = List(Text(text = "bought lamp", annotations = None, _meta = None)),</span>
+<span class="c1">//   structuredContent = None,</span>
+<span class="c1">//   isError = Some(false),</span>
+<span class="c1">//   resultType = Complete,</span>
+<span class="c1">//   _meta = None</span>
+<span class="c1">// )</span>
+
+<span class="n">println</span><span class="p">(</span><span class="n">bought</span><span class="p">.</span><span class="n">content</span><span class="p">.</span><span class="n">headOption</span><span class="p">)</span>
+<span class="c1">// Some(Text(bought lamp,None,None))</span>
+</code></pre></div>
+
+<hr />
+<h2 id="6-durable-tasks-taskstorejournaled">6. Durable Tasks (<code>TaskStore.journaled</code>)</h2>
+<p><code>TaskStore.inMemory</code> loses every task when the process stops. <code>TaskStore.journaled</code> keeps them, in the manner of the LMAX architecture: the state lives in memory, every change is an event, and the events go to disk before anyone is answered.</p>
+<ul>
+<li><strong>One writer.</strong> A single fiber takes changes in order, decides each against the state in memory, and writes the batch's events with one write and one sync. Only then is the new state visible and the callers answered. Reads come from memory.</li>
+<li><strong>Events and snapshots.</strong> <code>FileTaskJournal</code> appends events to JSON-lines segments, and snapshots the whole state every <code>snapshotEvery</code> events and on a clean shutdown. Opening loads the latest snapshot and replays the events after it. A last line cut short by a crash is dropped, because its batch was never answered. Damage anywhere else fails the open rather than losing tasks quietly. The files are owner-only, since they hold tool arguments and results.</li>
+<li><strong>Fail-stop.</strong> If the journal cannot write, the store takes no more changes (<code>TaskJournalFailed</code>), so memory and disk never part ways.</li>
+</ul>
+<p>A process can't write down its fibers, so a restart leaves running tasks with nothing running them. <code>TaskServer.recover</code> deals with each one:</p>
+<ul>
+<li>A <strong>resumable</strong> <code>TaskTool</code> runs again with the call that started it. Each step it finished through <code>task.step</code> returns its recorded result instead of running again, so the run picks up after its last finished step.</li>
+<li>An answer that arrived while it was down is taken as soon as the task asks the same question again.</li>
+<li>Any other task fails, with the message "the server restarted while this task ran".</li>
+</ul>
+<p>Retention is required. <code>TaskStore.journaled</code> takes a <code>defaultTtlMs</code> with no default of its own, and <code>task.retain(ttl)</code> sets how long one task is kept once it finishes, as its <code>ttlMs</code>. There is no keeping a task forever.</p>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nc">Resource</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">java</span><span class="p">.</span><span class="nn">nio</span><span class="p">.</span><span class="nn">file</span><span class="p">.</span><span class="nc">Files</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">reserve</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">TaskTool</span><span class="p">[</span><span class="nc">IO</span><span class="p">,</span><span class="w"> </span><span class="nc">Order</span><span class="p">](</span><span class="s">"reserve"</span><span class="p">,</span><span class="w"> </span><span class="s">"Reserves an item, asks, then buys it."</span><span class="p">,</span><span class="w"> </span><span class="n">resumable</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="kc">true</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="p">(</span><span class="n">order</span><span class="p">,</span><span class="w"> </span><span class="n">task</span><span class="p">)</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">  </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">_</span><span class="w">      </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">task</span><span class="p">.</span><span class="n">retain</span><span class="p">(</span><span class="mi">7</span><span class="p">.</span><span class="n">days</span><span class="p">)</span>
+<span class="w">    </span><span class="n">held</span><span class="w">   </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">task</span><span class="p">.</span><span class="n">step</span><span class="p">(</span><span class="s">"reserve"</span><span class="p">)(</span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="s">s"reserved </span><span class="si">${</span><span class="n">order</span><span class="p">.</span><span class="n">item</span><span class="si">}</span><span class="s">"</span><span class="p">))</span>
+<span class="w">    </span><span class="n">answer</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">task</span><span class="p">.</span><span class="n">ask</span><span class="p">(</span><span class="nc">Map</span><span class="p">(</span><span class="s">"confirm"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="nc">Elicit</span><span class="p">.</span><span class="n">form</span><span class="p">[</span><span class="nc">Confirm</span><span class="p">](</span><span class="s">s"Buy </span><span class="si">${</span><span class="n">order</span><span class="p">.</span><span class="n">item</span><span class="si">}</span><span class="s">?"</span><span class="p">)))</span>
+<span class="w">    </span><span class="n">yes</span><span class="w">     </span><span class="o">=</span><span class="w"> </span><span class="n">answer</span><span class="p">.</span><span class="n">get</span><span class="p">(</span><span class="s">"confirm"</span><span class="p">).</span><span class="n">flatMap</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">hcursor</span><span class="p">.</span><span class="n">downField</span><span class="p">(</span><span class="s">"content"</span><span class="p">).</span><span class="n">get</span><span class="p">[</span><span class="nc">Boolean</span><span class="p">](</span><span class="s">"confirm"</span><span class="p">).</span><span class="n">toOption</span><span class="p">).</span><span class="n">contains</span><span class="p">(</span><span class="kc">true</span><span class="p">)</span>
+<span class="w">    </span><span class="n">done</span><span class="w">   </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">task</span><span class="p">.</span><span class="n">step</span><span class="p">(</span><span class="s">"buy"</span><span class="p">)(</span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="n">yes</span><span class="p">)</span><span class="w"> </span><span class="s">s"bought </span><span class="si">${</span><span class="n">order</span><span class="p">.</span><span class="n">item</span><span class="si">}</span><span class="s">"</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="s">s"released </span><span class="si">${</span><span class="n">order</span><span class="p">.</span><span class="n">item</span><span class="si">}</span><span class="s">"</span><span class="p">))</span>
+<span class="w">  </span><span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="s">s"</span><span class="si">$</span><span class="n">held</span><span class="s">, </span><span class="si">$</span><span class="n">done</span><span class="s">"</span>
+<span class="p">}</span>
+<span class="c1">// reserve: TaskTool[[A &gt;: Nothing &lt;: Any] =&gt;&gt; IO[A]] = TaskTool(</span>
+<span class="c1">//   mcpTool = McpTool(</span>
+<span class="c1">//     definition = Tool(</span>
+<span class="c1">//       name = "reserve",</span>
+<span class="c1">//       inputSchema = ObjectSchema(</span>
+<span class="c1">//         properties = ListMap("item" -&gt; JObject(object[type -&gt; "string"])),</span>
+<span class="c1">//         required = List("item"),</span>
+<span class="c1">//         additional = object[]</span>
+<span class="c1">//       ),</span>
+<span class="c1">//       title = None,</span>
+<span class="c1">//       description = Some("Reserves an item, asks, then buys it."),</span>
+<span class="c1">//       outputSchema = None,</span>
+<span class="c1">//       annotations = None,</span>
+<span class="c1">//       icons = None,</span>
+<span class="c1">//       _meta = None</span>
+<span class="c1">//     ),</span>
+<span class="c1">//     invoke = ironmcp.server.McpTool$Builder$$Lambda/0x0000000074999970@54480fe0,</span>
+<span class="c1">//     emitting = None</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   run = ironmcp.tasks.TaskTool$Builder$$Lambda/0x0000000074b15a90@6f115429,</span>
+<span class="c1">//   resumable = true</span>
+<span class="c1">// )</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">durableShop</span><span class="p">(</span><span class="n">dir</span><span class="p">:</span><span class="w"> </span><span class="n">java</span><span class="p">.</span><span class="n">nio</span><span class="p">.</span><span class="n">file</span><span class="p">.</span><span class="nc">Path</span><span class="p">):</span><span class="w"> </span><span class="nc">Resource</span><span class="p">[</span><span class="nc">IO</span><span class="p">,</span><span class="w"> </span><span class="nc">TaskServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">]]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">  </span><span class="n">store</span><span class="w">  </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">FileTaskJournal</span><span class="p">.</span><span class="n">open</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">dir</span><span class="p">).</span><span class="n">flatMap</span><span class="p">(</span><span class="nc">TaskStore</span><span class="p">.</span><span class="n">journaled</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">_</span><span class="p">,</span><span class="w"> </span><span class="n">defaultTtlMs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">30</span><span class="p">.</span><span class="n">days</span><span class="p">.</span><span class="n">toMillis</span><span class="p">))</span>
+<span class="w">  </span><span class="n">random</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">Resource</span><span class="p">.</span><span class="n">eval</span><span class="p">(</span><span class="nc">SecureRandom</span><span class="p">.</span><span class="n">javaSecuritySecureRandom</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span>
+<span class="w">  </span><span class="n">base</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"shop"</span><span class="p">,</span><span class="w"> </span><span class="s">"1.0.0"</span><span class="p">),</span><span class="w"> </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">.</span><span class="n">of</span><span class="p">(</span><span class="n">reserve</span><span class="p">.</span><span class="n">mcpTool</span><span class="p">)))</span>
+<span class="w">  </span><span class="n">server</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="nc">TaskServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">base</span><span class="p">,</span><span class="w"> </span><span class="n">store</span><span class="p">,</span><span class="w"> </span><span class="n">random</span><span class="p">,</span><span class="w"> </span><span class="n">defaultPollIntervalMs</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="il">10L</span><span class="p">,</span><span class="w"> </span><span class="n">inputTools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="n">reserve</span><span class="p">))</span>
+<span class="w">  </span><span class="n">_</span><span class="w">      </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">Resource</span><span class="p">.</span><span class="n">eval</span><span class="p">(</span><span class="n">server</span><span class="p">.</span><span class="n">recover</span><span class="p">)</span>
+<span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="n">server</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">journalDir</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Files</span><span class="p">.</span><span class="n">createTempDirectory</span><span class="p">(</span><span class="s">"shop-tasks"</span><span class="p">)</span>
+<span class="c1">// journalDir: Path = /tmp/shop-tasks8264119097663200208</span>
+
+<span class="c1">// The first process starts a task, which stops to ask; then the process stops.</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">taskId</span><span class="p">:</span><span class="w"> </span><span class="nc">String</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">durableShop</span><span class="p">(</span><span class="n">journalDir</span><span class="p">).</span><span class="n">use</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">server</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">  </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">client</span><span class="w">  </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">TasksClient</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">ClientTransport</span><span class="p">.</span><span class="n">inProcess</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">server</span><span class="p">))</span>
+<span class="w">    </span><span class="n">created</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">callToolAsTask</span><span class="p">(</span><span class="s">"reserve"</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonObject</span><span class="p">(</span><span class="s">"item"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="s">"lamp"</span><span class="p">.</span><span class="n">asJson</span><span class="p">))</span>
+<span class="w">    </span><span class="n">id</span><span class="w">       </span><span class="o">=</span><span class="w"> </span><span class="n">created</span><span class="w"> </span><span class="k">match</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="n">c</span><span class="p">:</span><span class="w"> </span><span class="nc">CreateTaskResult</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">taskId</span><span class="p">;</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="n">other</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="n">sys</span><span class="p">.</span><span class="n">error</span><span class="p">(</span><span class="s">s"</span><span class="si">$</span><span class="n">other</span><span class="s">"</span><span class="p">)</span><span class="w"> </span><span class="p">}</span>
+<span class="w">    </span><span class="n">_</span><span class="w">       </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">getTask</span><span class="p">(</span><span class="n">id</span><span class="p">).</span><span class="n">iterateUntil</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">status</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="nc">TaskStatus</span><span class="p">.</span><span class="nc">InputRequired</span><span class="p">)</span>
+<span class="w">  </span><span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="n">id</span>
+<span class="p">}.</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+<span class="c1">// taskId: String = "task-75ba9ae01bbc9519ee7ebf539a604c31"</span>
+
+<span class="c1">// The next process recovers it: still asking, and the answer finishes it.</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">resumed</span><span class="p">:</span><span class="w"> </span><span class="nc">GetTaskResult</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">durableShop</span><span class="p">(</span><span class="n">journalDir</span><span class="p">).</span><span class="n">use</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">server</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">  </span><span class="k">for</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">client</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">TasksClient</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">ClientTransport</span><span class="p">.</span><span class="n">inProcess</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">server</span><span class="p">))</span>
+<span class="w">    </span><span class="n">_</span><span class="w">      </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">getTask</span><span class="p">(</span><span class="n">taskId</span><span class="p">).</span><span class="n">iterateUntil</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">status</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="nc">TaskStatus</span><span class="p">.</span><span class="nc">InputRequired</span><span class="p">)</span>
+<span class="w">    </span><span class="n">_</span><span class="w">      </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">updateTask</span><span class="p">(</span><span class="n">taskId</span><span class="p">,</span><span class="w"> </span><span class="nc">Map</span><span class="p">(</span><span class="s">"confirm"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="nc">ElicitResult</span><span class="p">(</span><span class="nc">ElicitAction</span><span class="p">.</span><span class="nc">Accept</span><span class="p">,</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">JsonObject</span><span class="p">(</span><span class="s">"confirm"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="kc">true</span><span class="p">.</span><span class="n">asJson</span><span class="p">))).</span><span class="n">asJson</span><span class="p">))</span>
+<span class="w">    </span><span class="n">done</span><span class="w">   </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">client</span><span class="p">.</span><span class="n">getTask</span><span class="p">(</span><span class="n">taskId</span><span class="p">).</span><span class="n">iterateUntil</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">status</span><span class="p">.</span><span class="n">isTerminal</span><span class="p">)</span>
+<span class="w">  </span><span class="p">}</span><span class="w"> </span><span class="k">yield</span><span class="w"> </span><span class="n">done</span>
+<span class="p">}.</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+<span class="c1">// resumed: GetTaskResult = GetTaskResult(</span>
+<span class="c1">//   taskId = "task-75ba9ae01bbc9519ee7ebf539a604c31",</span>
+<span class="c1">//   status = Completed,</span>
+<span class="c1">//   pollIntervalMs = Some(10L),</span>
+<span class="c1">//   ttlMs = Some(604800000L),</span>
+<span class="c1">//   createdAt = Some(1795385458L),</span>
+<span class="c1">//   lastUpdatedAt = Some(1795385458L),</span>
+<span class="c1">//   result = Some(</span>
+<span class="c1">//     CallToolResult(</span>
+<span class="c1">//       content = List(</span>
+<span class="c1">//         Text(</span>
+<span class="c1">//           text = "reserved lamp, bought lamp",</span>
+<span class="c1">//           annotations = None,</span>
+<span class="c1">//           _meta = None</span>
+<span class="c1">//         )</span>
+<span class="c1">//       ),</span>
+<span class="c1">//       structuredContent = None,</span>
+<span class="c1">//       isError = Some(false),</span>
+<span class="c1">//       resultType = Complete,</span>
+<span class="c1">//       _meta = None</span>
+<span class="c1">//     )</span>
+<span class="c1">//   ),</span>
+<span class="c1">//   error = None,</span>
+<span class="c1">//   inputRequests = None,</span>
+<span class="c1">//   statusMessage = None</span>
+<span class="c1">// )</span>
+
+<span class="n">println</span><span class="p">(</span><span class="n">resumed</span><span class="p">.</span><span class="n">result</span><span class="p">.</span><span class="n">flatMap</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">content</span><span class="p">.</span><span class="n">headOption</span><span class="p">))</span>
+<span class="c1">// Some(Text(reserved lamp, bought lamp,None,None))</span>
+</code></pre></div>
+
+<p><code>FileTaskJournal</code> is JVM-only for now. The store, its events and <code>recover</code> are cross-built, so a Native server can use a journal of its own.</p>
+<p>The store is built on <code>iron-mcp-eventlog</code>, which has nothing MCP in it: <code>EventLog.journaled</code> is the single writer, and <code>FileEventJournal</code> the files, for any event type <code>E</code> and state <code>S</code> with an <code>Evolve[S, E]</code> and circe codecs. <code>TaskJournal[F]</code> is <code>EventJournal[F, TaskEvent, TaskState]</code>, and <code>FileTaskJournal.open</code> is <code>FileEventJournal.open</code> at those types, so a library that keeps state of its own can journal it the same way.</p>
+<hr />
+<h2 id="7-protocol-wire-messages-reference">7. Protocol Wire Messages Reference</h2>
+<h3 id="toolscall-response-task-created"><code>tools/call</code> Response (Task Created)</h3>
+<div class="codehilite"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"jsonrpc"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2.0"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"id"</span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"result"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"resultType"</span><span class="p">:</span><span class="w"> </span><span class="s2">"task"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"taskId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"task-18e38d0a"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"working"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"pollIntervalMs"</span><span class="p">:</span><span class="w"> </span><span class="mi">500</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"ttlMs"</span><span class="p">:</span><span class="w"> </span><span class="mi">300000</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<h3 id="tasksget-response-completed"><code>tasks/get</code> Response (Completed)</h3>
+<div class="codehilite"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"jsonrpc"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2.0"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"id"</span><span class="p">:</span><span class="w"> </span><span class="mi">2</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"result"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"taskId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"task-18e38d0a"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"completed"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"createdAt"</span><span class="p">:</span><span class="w"> </span><span class="mi">1730847000</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"lastUpdatedAt"</span><span class="p">:</span><span class="w"> </span><span class="mi">1730847002</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"ttlMs"</span><span class="p">:</span><span class="w"> </span><span class="mi">300000</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"result"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"content"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">        </span><span class="p">{</span>
+<span class="w">          </span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"text"</span><span class="p">,</span>
+<span class="w">          </span><span class="nt">"text"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Simulation finished after 50000 steps."</span>
+<span class="w">        </span><span class="p">}</span>
+<span class="w">      </span><span class="p">],</span>
+<span class="w">      </span><span class="nt">"isError"</span><span class="p">:</span><span class="w"> </span><span class="kc">false</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<h3 id="tasksget-response-input-required"><code>tasks/get</code> Response (Input Required)</h3>
+<div class="codehilite"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"jsonrpc"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2.0"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"id"</span><span class="p">:</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"result"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"taskId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"task-5b0c2f9e"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"input_required"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"statusMessage"</span><span class="p">:</span><span class="w"> </span><span class="s2">"reserved lamp"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"inputRequests"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"confirm"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">        </span><span class="nt">"method"</span><span class="p">:</span><span class="w"> </span><span class="s2">"elicitation/create"</span><span class="p">,</span>
+<span class="w">        </span><span class="nt">"params"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"mode"</span><span class="p">:</span><span class="w"> </span><span class="s2">"form"</span><span class="p">,</span><span class="w"> </span><span class="nt">"message"</span><span class="p">:</span><span class="w"> </span><span class="s2">"Buy lamp?"</span><span class="p">,</span><span class="w"> </span><span class="nt">"requestedSchema"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"object"</span><span class="p">,</span><span class="w"> </span><span class="nt">"properties"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"confirm"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"boolean"</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">},</span><span class="w"> </span><span class="nt">"required"</span><span class="p">:</span><span class="w"> </span><span class="p">[</span><span class="s2">"confirm"</span><span class="p">]</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">}</span>
+<span class="w">      </span><span class="p">}</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<h3 id="tasksupdate-request"><code>tasks/update</code> Request</h3>
+<div class="codehilite"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"jsonrpc"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2.0"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"id"</span><span class="p">:</span><span class="w"> </span><span class="mi">4</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"method"</span><span class="p">:</span><span class="w"> </span><span class="s2">"tasks/update"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"params"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"taskId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"task-5b0c2f9e"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"inputResponses"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"confirm"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"action"</span><span class="p">:</span><span class="w"> </span><span class="s2">"accept"</span><span class="p">,</span><span class="w"> </span><span class="nt">"content"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nt">"confirm"</span><span class="p">:</span><span class="w"> </span><span class="kc">true</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="p">}</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<h3 id="taskscancel-response"><code>tasks/cancel</code> Response</h3>
+<div class="codehilite"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"jsonrpc"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2.0"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"id"</span><span class="p">:</span><span class="w"> </span><span class="mi">3</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"result"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"taskId"</span><span class="p">:</span><span class="w"> </span><span class="s2">"task-18e38d0a"</span><span class="p">,</span>
+<span class="w">    </span><span class="nt">"status"</span><span class="p">:</span><span class="w"> </span><span class="s2">"cancelled"</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div></main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Let Scala 3 derive the contract | iron-mcp</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="schema">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <a class="wordmark" href="index.html">iron<span>-</span>mcp</a>
+    <a href="https://github.com/danbills/iron-mcp">GitHub</a>
+  </header>
+  <div class="layout">
+    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html" aria-current="page">Schema derivation</a></li><li><a href="examples.html">NASA, weather &amp; Free</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul></nav>
+    <main id="main"><h1 id="let-scala-3-derive-the-contract">Let Scala 3 derive the contract</h1>
+<p>The exciting part of <code>JsonSchemaOf</code> is what it saves you from keeping in sync. A bounded number, a non-empty name, or an optional field belongs in your Scala model. The model gives Circe a decoding target and gives iron-mcp a schema to advertise.</p>
+<p><img alt="PlantUML component diagram showing Scala 3 mirrors and Iron constraints feeding JSON Schema, alongside Circe validation" src="images/schema-pipeline.svg" /></p>
+<h2 id="see-the-compilers-work">See the compiler's work</h2>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="nn">constraint</span><span class="p">.</span><span class="nn">all</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">schema</span><span class="p">.</span><span class="nc">JsonSchemaOf</span>
+
+<span class="k">type</span><span class="w"> </span><span class="nc">Aperture</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Int</span><span class="w"> </span><span class="o">:|</span><span class="w"> </span><span class="p">(</span><span class="nc">Interval</span><span class="p">.</span><span class="nc">Closed</span><span class="p">[</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">12</span><span class="p">]</span><span class="w"> </span><span class="nc">DescribedAs</span><span class="w"> </span><span class="s">"Aperture setting"</span><span class="p">)</span>
+<span class="k">type</span><span class="w"> </span><span class="nc">Target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">String</span><span class="w"> </span><span class="o">:|</span><span class="w"> </span><span class="p">(</span><span class="nc">Not</span><span class="p">[</span><span class="nc">Empty</span><span class="p">]</span><span class="w"> </span><span class="nc">DescribedAs</span><span class="w"> </span><span class="s">"Object to observe"</span><span class="p">)</span>
+
+<span class="k">final</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">Observe</span><span class="p">(</span><span class="n">target</span><span class="p">:</span><span class="w"> </span><span class="nc">Target</span><span class="p">,</span><span class="w"> </span><span class="n">aperture</span><span class="p">:</span><span class="w"> </span><span class="nc">Aperture</span><span class="p">,</span><span class="w"> </span><span class="n">note</span><span class="p">:</span><span class="w"> </span><span class="nc">Option</span><span class="p">[</span><span class="nc">String</span><span class="p">])</span>
+<span class="w">    </span><span class="k">derives</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">schema</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">summon</span><span class="p">[</span><span class="nc">JsonSchemaOf</span><span class="p">[</span><span class="nc">Observe</span><span class="p">]].</span><span class="n">schema</span>
+</code></pre></div>
+
+<p>The generated JSON Schema:</p>
+<div class="codehilite"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"type"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="s2">"object"</span><span class="p">,</span>
+<span class="w">  </span><span class="nt">"properties"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"target"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"description"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="s2">"Object to observe"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"minLength"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"type"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="s2">"string"</span>
+<span class="w">    </span><span class="p">},</span>
+<span class="w">    </span><span class="nt">"aperture"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"description"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="s2">"Aperture setting"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"minimum"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"maximum"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="mi">12</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"type"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="s2">"integer"</span>
+<span class="w">    </span><span class="p">},</span>
+<span class="w">    </span><span class="nt">"note"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"type"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="s2">"string"</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">},</span>
+<span class="w">  </span><span class="nt">"required"</span><span class="w"> </span><span class="p">:</span><span class="w"> </span><span class="p">[</span>
+<span class="w">    </span><span class="s2">"target"</span><span class="p">,</span>
+<span class="w">    </span><span class="s2">"aperture"</span>
+<span class="w">  </span><span class="p">]</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>The schema describes an object. <code>target</code> has <code>minLength: 1</code>, <code>aperture</code> has inclusive bounds 1 and 12, and <code>note</code> stays out of the <code>required</code> array. The descriptions travel with the refined types wherever you reuse them. Try changing the upper bound and rerunning <code>sbt docs/run</code>.</p>
+<h2 id="where-the-information-comes-from">Where the information comes from</h2>
+<ul>
+<li><strong>Scala 3 mirrors</strong> expose product field names and types, or sum cases. Inline derivation summons a schema for each field and assembles the object shape.</li>
+<li><strong>Iron refinements</strong> carry constraints in the type. A quoted macro inspects the constraint's type at compilation and extracts the literals behind schema keywords such as <code>minimum</code>, <code>maxLength</code>, and <code>pattern</code>.</li>
+<li><strong>Circe</strong> independently decodes the incoming JSON into the same Scala type. An Iron decoder checks values at the boundary. The tool body receives an already refined value.</li>
+<li><strong>MCP</strong> advertises the generated input schema through <code>tools/list</code>. Typed outputs can derive a schema too, and the tool returns their JSON in <code>structuredContent</code>.</li>
+</ul>
+<p>Derivation runs at compile time without runtime reflection. The generated Scala code builds the JSON representation, which can travel over stdio or HTTP.</p>
+<h2 id="choose-the-shape-your-codec-writes">Choose the shape your codec writes</h2>
+<p>A Scala enum with cases containing fields can use the default tagged Circe codec and <code>JsonSchemaOf</code>. For a configured discriminator or field naming policy, use the matching <code>ConfiguredJsonSchemaOf</code> derivation. For a string enum, use <code>ConfiguredEnumJsonSchemaOf</code> with the matching enum codec. Schema and codec must agree about the wire representation.</p>
+<p>A JSON Schema can describe a tool call but still has the expressive limits of its vocabulary. For custom domain checks, keep validation in the decoder or handler as appropriate. For an object shape suitable for OpenAI strict structured outputs, <code>JsonSchemaOf.strict</code> applies the library's strict-schema transformation.</p>
+<p><a href="https://github.com/danbills/iron-mcp/blob/main/modules/protocol/src/main/scala/ironmcp/schema/JsonSchemaOf.scala">Read the inline derivation</a> · <a href="https://github.com/danbills/iron-mcp/blob/main/modules/protocol/src/main/scala/ironmcp/schema/ConstraintSchemaMacros.scala">Read the quoted constraint macro</a></p></main>
+  </div>
+</body>
+</html>

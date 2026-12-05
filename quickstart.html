@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A tool in one case class | iron-mcp</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="quickstart">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <a class="wordmark" href="index.html">iron<span>-</span>mcp</a>
+    <a href="https://github.com/danbills/iron-mcp">GitHub</a>
+  </header>
+  <div class="layout">
+    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html" aria-current="page">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html">NASA, weather &amp; Free</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul></nav>
+    <main id="main"><h1 id="a-tool-in-one-case-class">A tool in one case class</h1>
+<p>Start with a greeting that knows how many times it can say hello. The host gets that same bound in its tool schema, and Circe enforces it when reading a call.</p>
+<h2 id="add-iron-mcp">Add iron-mcp</h2>
+<p>For a JVM sbt project:</p>
+<div class="codehilite"><pre><span></span><code><span class="n">libraryDependencies</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="s">"io.github.danbills"</span><span class="w"> </span><span class="o">%%</span><span class="w"> </span><span class="s">"iron-mcp-core"</span><span class="w"> </span><span class="o">%</span><span class="w"> </span><span class="s">"0.13.0"</span>
+</code></pre></div>
+
+<h2 id="run-the-demo-from-a-checkout">Run the demo from a checkout</h2>
+<div class="codehilite"><pre><span></span><code>git<span class="w"> </span>clone<span class="w"> </span>https://github.com/danbills/iron-mcp.git
+<span class="nb">cd</span><span class="w"> </span>iron-mcp
+sbt<span class="w"> </span><span class="s2">"demoNative/nativeLink"</span>
+</code></pre></div>
+
+<p>Point your host's stdio configuration at the executable printed by the build. For a quick discovery check from the current checkout, send one JSON-RPC line to the binary:</p>
+<div class="codehilite"><pre><span></span><code><span class="nb">printf</span><span class="w"> </span><span class="s1">'%s\n'</span><span class="w"> </span><span class="s1">'{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'</span><span class="w"> </span><span class="p">|</span>
+<span class="w">  </span>target/out/native0.5/scala-3.10.1/iron-mcp-demo/iron-mcp-demo
+</code></pre></div>
+
+<p>Choose a host that speaks the server's <code>2026-07-28</code> revision. The repository's Inspector integration runs in the modern protocol era.</p>
+<h2 id="write-the-greeting">Write the greeting</h2>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nc">IO</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">circe</span><span class="p">.{</span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">Encoder</span><span class="p">}</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="nn">circe</span><span class="p">.</span><span class="k">given</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="nn">constraint</span><span class="p">.</span><span class="nn">all</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">protocol</span><span class="p">.</span><span class="nc">Implementation</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">schema</span><span class="p">.</span><span class="nc">JsonSchemaOf</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">server</span><span class="p">.{</span><span class="nc">McpServer</span><span class="p">,</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">,</span><span class="w"> </span><span class="nc">ToolSet</span><span class="p">}</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">transport</span><span class="p">.</span><span class="nc">Stdio</span>
+
+<span class="k">type</span><span class="w"> </span><span class="nc">Recipient</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">String</span><span class="w"> </span><span class="o">:|</span><span class="w"> </span><span class="p">(</span><span class="nc">Not</span><span class="p">[</span><span class="nc">Empty</span><span class="p">]</span><span class="w"> </span><span class="nc">DescribedAs</span><span class="w"> </span><span class="s">"Who to greet"</span><span class="p">)</span>
+<span class="k">type</span><span class="w"> </span><span class="nc">Repeats</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Int</span><span class="w"> </span><span class="o">:|</span><span class="w"> </span><span class="p">(</span><span class="nc">Interval</span><span class="p">.</span><span class="nc">Closed</span><span class="p">[</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">10</span><span class="p">]</span><span class="w"> </span><span class="nc">DescribedAs</span><span class="w"> </span><span class="s">"How many times"</span><span class="p">)</span>
+
+<span class="k">final</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">Greet</span><span class="p">(</span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="nc">Recipient</span><span class="p">,</span><span class="w"> </span><span class="n">times</span><span class="p">:</span><span class="w"> </span><span class="nc">Repeats</span><span class="p">)</span>
+<span class="w">    </span><span class="k">derives</span><span class="w"> </span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
+<span class="k">final</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">Greeting</span><span class="p">(</span><span class="n">message</span><span class="p">:</span><span class="w"> </span><span class="nc">String</span><span class="p">)</span>
+<span class="w">    </span><span class="k">derives</span><span class="w"> </span><span class="nc">Encoder</span><span class="p">.</span><span class="nc">AsObject</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">greet</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">[</span><span class="nc">Greet</span><span class="p">](</span><span class="s">"greet"</span><span class="p">,</span><span class="w"> </span><span class="s">"Say hello."</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">args</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">  </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="nc">Greeting</span><span class="p">(</span><span class="nc">List</span><span class="p">.</span><span class="n">fill</span><span class="p">(</span><span class="n">args</span><span class="p">.</span><span class="n">times</span><span class="p">)(</span><span class="s">s"Hello, </span><span class="si">${</span><span class="n">args</span><span class="p">.</span><span class="n">name</span><span class="si">}</span><span class="s">!"</span><span class="p">).</span><span class="n">mkString</span><span class="p">(</span><span class="s">" "</span><span class="p">)))</span>
+<span class="p">}</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">server</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">  </span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"greeting"</span><span class="p">,</span><span class="w"> </span><span class="s">"1"</span><span class="p">),</span>
+<span class="w">  </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">.</span><span class="n">of</span><span class="p">(</span><span class="n">greet</span><span class="p">))</span>
+<span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">serve</span><span class="p">:</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">Unit</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Stdio</span><span class="p">.</span><span class="n">serve</span><span class="p">(</span><span class="n">server</span><span class="p">)</span>
+</code></pre></div>
+
+<p>Run <code>serve</code> from a Cats Effect <code>IOApp.Simple</code>. A host can discover the tool and call it with <code>{"name":"Halley","times":2}</code>. The result has both a textual representation and a structured <code>Greeting</code>. Try <code>times: 11</code> and the refined decoder rejects it before your handler runs.</p>
+<p><a href="schema.html">See exactly what gets derived</a>.</p></main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Signing in through Keycloak: the `iron-mcp` realm | iron-mcp</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="keycloak-realm">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <a class="wordmark" href="index.html">iron<span>-</span>mcp</a>
+    <a href="https://github.com/danbills/iron-mcp">GitHub</a>
+  </header>
+  <div class="layout">
+    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html">NASA, weather &amp; Free</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html" aria-current="page">Keycloak</a></li></ul></nav>
+    <main id="main"><h1 id="signing-in-through-keycloak-the-iron-mcp-realm">Signing in through Keycloak: the <code>iron-mcp</code> realm</h1>
+<p>This guide sets up the Keycloak realm that iron-mcp's examples sign in against, and runs the <strong>lazy-auth</strong> demo (in iron-mcp-apps) with real sign-in. The same steps fit any server built on <code>iron-mcp-auth</code>.</p>
+<p>A Keycloak <strong>realm</strong> is one separate set of users, clients and login settings. The <code>iron-mcp</code> realm is defined in this repository (<code>modules/auth/keycloak/iron-mcp-realm.json</code>) and created by <code>scripts/keycloak-realm.sh</code>. Until it exists, public tools work but every sign-in fails: Keycloak answers <code>404</code> for the realm.</p>
+<hr />
+<h2 id="1-choose-mcp_resource-first">1. Choose <code>MCP_RESOURCE</code> first</h2>
+<p><code>MCP_RESOURCE</code> is the MCP server's public URL, <strong>exactly as clients reach it</strong>. Everything hangs off it:</p>
+<ul>
+<li>the script writes it into each <code>mcp:*</code> scope's Audience mapper, so every token Keycloak issues names it in <code>aud</code>;</li>
+<li>the server is built from the same URL (<code>ResourceIdentity</code>) and refuses any token whose <code>aud</code> does not contain it (RFC 8707);</li>
+<li>the server's <code>401</code> points clients at the metadata derived from it.</li>
+</ul>
+<p>The server compares canonical forms: lowercase scheme and host, no default port, no trailing slash. Give the script the canonical form too:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">auth</span><span class="p">.</span><span class="n">*</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">demo</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ResourceIdentity</span><span class="p">.</span><span class="n">unsafe</span><span class="p">(</span><span class="s">"HTTP://LocalHost:3097/mcp/"</span><span class="p">)</span>
+<span class="c1">// demo: ResourceIdentity = ResourceIdentity(</span>
+<span class="c1">//   origin = "http://localhost:3097",</span>
+<span class="c1">//   path = "/mcp"</span>
+<span class="c1">// )</span>
+<span class="n">demo</span><span class="p">.</span><span class="n">resource</span>
+<span class="c1">// res0: String = "http://localhost:3097/mcp"</span>
+<span class="n">demo</span><span class="p">.</span><span class="n">metadataUrl</span>
+<span class="c1">// res1: String = "http://localhost:3097/.well-known/oauth-protected-resource/mcp"</span>
+</code></pre></div>
+
+<p>It must be <code>https</code>, except on a loopback host:</p>
+<div class="codehilite"><pre><span></span><code><span class="nc">ResourceIdentity</span><span class="p">.</span><span class="n">from</span><span class="p">(</span><span class="s">"http://demo.example.com/mcp"</span><span class="p">)</span>
+<span class="c1">// res2: Either[String, ResourceIdentity] = Left(</span>
+<span class="c1">//   "'http://demo.example.com/mcp' must be https (got http, and the host is not loopback)"</span>
+<span class="c1">// )</span>
+<span class="nc">ResourceIdentity</span><span class="p">.</span><span class="n">from</span><span class="p">(</span><span class="s">"https://demo.example.com/mcp"</span><span class="p">)</span>
+<span class="c1">// res3: Either[String, ResourceIdentity] = Right(</span>
+<span class="c1">//   ResourceIdentity(origin = "https://demo.example.com", path = "/mcp")</span>
+<span class="c1">// )</span>
+</code></pre></div>
+
+<p>Where the lazy-auth demo listens depends on how it is started, so pick the URL from the way you run it:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">How it runs</th>
+<th style="text-align: left;"><code>MCP_RESOURCE</code></th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>lazyAuthServer/run</code> (its <code>Main</code>; <code>PORT</code> defaults to 3097)</td>
+<td style="text-align: left;"><code>http://localhost:3097/mcp</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>scripts/run-all.sh</code> (all examples, from <code>BASE_PORT</code>, default 3201)</td>
+<td style="text-align: left;">the URL it prints for lazy-auth-server, e.g. <code>http://localhost:3207/mcp</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>EXAMPLE=lazy-auth-server scripts/run-all.sh</code></td>
+<td style="text-align: left;"><code>http://localhost:3201/mcp</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">behind a tunnel or <code>tailscale serve</code></td>
+<td style="text-align: left;">the public <code>https://…/mcp</code> URL, also passed to the server as <code>PUBLIC_URL</code></td>
+</tr>
+</tbody>
+</table>
+<p>One realm audience means one server. If two servers share the realm and both URLs go into <code>aud</code>, a token for one is accepted by the other, which is the replay RFC 8707 exists to stop. Give a second server its own scopes (or its own realm).</p>
+<hr />
+<h2 id="2-create-the-realm">2. Create the realm</h2>
+<p>On a machine that can reach Keycloak, with the admin account's credentials:</p>
+<div class="codehilite"><pre><span></span><code><span class="nv">KC_URL</span><span class="o">=</span>https://danarch.tail09c16c.ts.net:10000<span class="w"> </span><span class="se">\</span>
+<span class="nv">KC_ADMIN_USER</span><span class="o">=</span>admin<span class="w"> </span><span class="nv">KC_ADMIN_PASSWORD</span><span class="o">=</span><span class="s1">'…'</span><span class="w"> </span><span class="se">\</span>
+<span class="nv">MCP_RESOURCE</span><span class="o">=</span>http://localhost:3097/mcp<span class="w"> </span><span class="se">\</span>
+<span class="nv">HOST_REDIRECT_URIS</span><span class="o">=</span>https://claude.ai/api/mcp/auth_callback<span class="w"> </span><span class="se">\</span>
+scripts/keycloak-realm.sh<span class="w"> </span>--test-user<span class="w"> </span>alice
+</code></pre></div>
+
+<ul>
+<li><code>--test-user alice</code> asks for a password (14 characters or more) and creates the user.</li>
+<li><code>HOST_REDIRECT_URIS</code> (comma-separated) is where the <code>iron-mcp-host</code> client may send users back: the host's OAuth callback. Without it, only loopback is allowed.</li>
+<li>The script is idempotent: run it again with a new <code>MCP_RESOURCE</code> and the audience mappers are replaced.</li>
+</ul>
+<p>It prints the realm, its issuer, and the lines that turn on the live tests:</p>
+<div class="codehilite"><pre><span></span><code>Realm:   https://danarch.tail09c16c.ts.net:10000/realms/iron-mcp
+Issuer:  https://danarch.tail09c16c.ts.net:10000/realms/iron-mcp
+
+For KeycloakIntegrationSuite (keep these out of the repo):
+  export IRON_MCP_KC_REALM=https://danarch.tail09c16c.ts.net:10000/realms/iron-mcp
+  export IRON_MCP_KC_CLIENT=iron-mcp-ci
+  export IRON_MCP_KC_SECRET=…
+  export IRON_MCP_KC_RESOURCE=http://localhost:3097/mcp
+</code></pre></div>
+
+<h3 id="which-client-is-for-whom">Which client is for whom</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Client</th>
+<th style="text-align: left;">Who uses it</th>
+<th style="text-align: left;">Notes</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-host</code></td>
+<td style="text-align: left;">an MCP host signing users in (Claude, other Apps hosts)</td>
+<td style="text-align: left;">public, PKCE S256, consent, <strong>no DPoP</strong>; give the host this client ID</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-public</code></td>
+<td style="text-align: left;">iron-mcp's own <code>OAuthClient</code></td>
+<td style="text-align: left;">public, PKCE, loopback redirects, <strong>DPoP required</strong></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-machine</code></td>
+<td style="text-align: left;">a machine client (Client Credentials extension)</td>
+<td style="text-align: left;"><code>private_key_jwt</code>; register its key with <code>--machine-jwks</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-ci</code></td>
+<td style="text-align: left;"><code>KeycloakIntegrationSuite</code> and the lazy-auth live test</td>
+<td style="text-align: left;">client secret</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-introspector</code></td>
+<td style="text-align: left;">the server's own RFC 7662 calls</td>
+<td style="text-align: left;">client secret</td>
+</tr>
+</tbody>
+</table>
+<p>ext-apps' <strong>basic-host</strong> does no OAuth, so it can render the demo and call its public tools, but it cannot sign in. Use a host that does OAuth for the sign-in path.</p>
+<hr />
+<h2 id="3-run-the-demo-against-it">3. Run the demo against it</h2>
+<p>In <code>~/iron-mcp-apps</code>:</p>
+<div class="codehilite"><pre><span></span><code><span class="nv">KEYCLOAK_REALM</span><span class="o">=</span>https://danarch.tail09c16c.ts.net:10000/realms/iron-mcp<span class="w"> </span><span class="se">\</span>
+<span class="nv">PUBLIC_URL</span><span class="o">=</span>http://localhost:3097/mcp<span class="w"> </span><span class="se">\</span>
+sbt<span class="w"> </span><span class="s2">"lazyAuthServer/run"</span>
+</code></pre></div>
+
+<p><code>PUBLIC_URL</code> must be the same string as <code>MCP_RESOURCE</code>: it is the server's <code>ResourceIdentity</code>. <code>KEYCLOAK_REALM</code> must be the realm's issuer as the script printed it.</p>
+<p>The server is built the same way any <code>iron-mcp-auth</code> server is. Here is the wiring the demo uses, from the environment:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nc">IO</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">org</span><span class="p">.</span><span class="nn">http4s</span><span class="p">.</span><span class="nc">Uri</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">org</span><span class="p">.</span><span class="nn">http4s</span><span class="p">.</span><span class="nn">client</span><span class="p">.</span><span class="nc">Client</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">validatorFromEnv</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="nc">Client</span><span class="p">[</span><span class="nc">IO</span><span class="p">]):</span><span class="w"> </span><span class="nc">IO</span><span class="p">[(</span><span class="nc">ResourceIdentity</span><span class="p">,</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">[</span><span class="nc">IO</span><span class="p">])]</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">realm</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="n">sys</span><span class="p">.</span><span class="n">env</span><span class="p">.</span><span class="n">getOrElse</span><span class="p">(</span><span class="s">"KEYCLOAK_REALM"</span><span class="p">,</span><span class="w"> </span><span class="s">"https://danarch.tail09c16c.ts.net:10000/realms/iron-mcp"</span><span class="p">)</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">resource</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ResourceIdentity</span><span class="p">.</span><span class="n">unsafe</span><span class="p">(</span><span class="n">sys</span><span class="p">.</span><span class="n">env</span><span class="p">.</span><span class="n">getOrElse</span><span class="p">(</span><span class="s">"PUBLIC_URL"</span><span class="p">,</span><span class="w"> </span><span class="s">"http://localhost:3097/mcp"</span><span class="p">))</span>
+<span class="w">  </span><span class="nc">JwksProvider</span>
+<span class="w">    </span><span class="p">.</span><span class="n">remote</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="nc">Uri</span><span class="p">.</span><span class="n">unsafeFromString</span><span class="p">(</span><span class="s">s"</span><span class="si">$</span><span class="n">realm</span><span class="s">/protocol/openid-connect/certs"</span><span class="p">))</span>
+<span class="w">    </span><span class="p">.</span><span class="n">map</span><span class="p">(</span><span class="n">keys</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="n">resource</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">.</span><span class="n">jwks</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">keys</span><span class="p">,</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">.</span><span class="nc">Config</span><span class="p">(</span><span class="n">realm</span><span class="p">,</span><span class="w"> </span><span class="n">resource</span><span class="p">)))</span>
+</code></pre></div>
+
+<p>Then, from the host:</p>
+<ol>
+<li>Add the server with client ID <code>iron-mcp-host</code>. A host on this machine (Claude Code, Claude Desktop) can use <code>http://localhost:3097/mcp</code>, with its loopback callback in <code>HOST_REDIRECT_URIS</code>. A host in the cloud (claude.ai) cannot reach localhost: serve the demo at a public <code>https</code> URL and use that as <code>MCP_RESOURCE</code> and <code>PUBLIC_URL</code>.</li>
+<li>Call <code>show_auth_button</code>. It needs no sign-in, and the View shows "Not signed in. Locked: get_secret, revoke_auth_token."</li>
+<li>Click <strong>Sign in</strong>. The View calls <code>unlock_secret</code>, the server answers <code>401</code>, and the host sends you to Keycloak. Sign in as <code>alice</code> and consent to <code>mcp:read</code>. The host retries, and the View shows "Signed in as alice (mcp:read)."</li>
+<li>Click <strong>Auth me</strong> to get the secret, then <strong>Revoke token</strong>: the next call gets <code>401</code> and the host signs in again.</li>
+</ol>
+<hr />
+<h2 id="4-when-sign-in-fails">4. When sign-in fails</h2>
+<p><strong>The host signs in, then every call is <code>401 invalid_token</code>.</strong> Almost always <code>MCP_RESOURCE</code> and the server's URL differ (<code>3207</code> against <code>3097</code>, <code>127.0.0.1</code> against <code>localhost</code>, a trailing path). The audit log shows <code>"reason":"audience"</code>, and the caller sees only this fixed text:</p>
+<div class="codehilite"><pre><span></span><code><span class="nc">AuthError</span><span class="p">.</span><span class="nc">WrongAudience</span><span class="p">(</span><span class="n">demo</span><span class="p">.</span><span class="n">resource</span><span class="p">,</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="s">"http://localhost:3207/mcp"</span><span class="p">)).</span><span class="n">publicDescription</span>
+<span class="c1">// res4: String = "The access token was issued for a different resource"</span>
+<span class="nc">AuthError</span><span class="p">.</span><span class="nc">WrongAudience</span><span class="p">(</span><span class="n">demo</span><span class="p">.</span><span class="n">resource</span><span class="p">,</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="s">"http://localhost:3207/mcp"</span><span class="p">)).</span><span class="n">description</span>
+<span class="c1">// res5: String = "audience [http://localhost:3207/mcp], expected 'http://localhost:3097/mcp' (RFC 8707)"</span>
+</code></pre></div>
+
+<p>Fix it by running the script again with the right <code>MCP_RESOURCE</code>, or by starting the server with a matching <code>PUBLIC_URL</code>.</p>
+<p><strong>Keycloak says "Invalid parameter: redirect_uri".</strong> The host's callback is not among <code>HOST_REDIRECT_URIS</code>. Run the script again with it.</p>
+<p><strong>Keycloak refuses the token request with a DPoP error.</strong> The host is using <code>iron-mcp-public</code>, which requires DPoP. Give it <code>iron-mcp-host</code> instead.</p>
+<p><strong><code>401</code> with <code>"reason":"issuer"</code>.</strong> <code>KEYCLOAK_REALM</code> is not the issuer exactly as Keycloak prints it (scheme, host, port, <code>/realms/iron-mcp</code>).</p>
+<p><strong><code>404</code> for the realm, or for <code>.well-known/openid-configuration</code>.</strong> The realm has not been created. Run section 2.</p>
+<p><strong>The live tests are skipped.</strong> Export the four <code>IRON_MCP_KC_*</code> lines and run <code>sbt "auth/Test/testFull"</code> here, or <code>sbt "lazyAuthServer/Test/testFull"</code> in iron-mcp-apps. <code>IRON_MCP_KC_RESOURCE</code> must equal the <code>MCP_RESOURCE</code> the realm was made with.</p></main>
+  </div>
+</body>
+</html>

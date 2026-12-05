@@ -1,0 +1,569 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Authorization in iron-mcp | iron-mcp</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="oauth21-and-stepup">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <a class="wordmark" href="index.html">iron<span>-</span>mcp</a>
+    <a href="https://github.com/danbills/iron-mcp">GitHub</a>
+  </header>
+  <div class="layout">
+    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html">NASA, weather &amp; Free</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html" aria-current="page">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul></nav>
+    <main id="main"><h1 id="authorization-in-iron-mcp">Authorization in iron-mcp</h1>
+<p><code>iron-mcp-auth</code> makes an MCP server an OAuth 2.1 <strong>resource server</strong>, and an MCP client a careful OAuth client. It follows the MCP authorization spec (revision <code>2026-07-28</code>), RFC 9728, RFC 8707, RFC 9068, RFC 6750, SEP-2350 (step-up) and RFC 7662 (introspection).</p>
+<p><strong>The easy path is the strict one.</strong> A validator needs an issuer and an audience before it compiles. A tool that does not say who may call it can be called by nobody. A token without <code>exp</code> is refused. You have to write code to weaken any of this; you never have to write code to get it.</p>
+<hr />
+<h2 id="1-what-it-stops">1. What it stops</h2>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Attack</th>
+<th style="text-align: left;">What stops it</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">A genuine token minted for another service is replayed here (the downstream trap)</td>
+<td style="text-align: left;"><code>aud</code> must equal this server's resource URI (RFC 8707); <code>TokenValidator.Config</code> has no default for it</td>
+</tr>
+<tr>
+<td style="text-align: left;">A token from another realm or IdP</td>
+<td style="text-align: left;"><code>iss</code> must equal the configured issuer</td>
+</tr>
+<tr>
+<td style="text-align: left;">An OIDC ID token, or a refresh token, presented as an access token</td>
+<td style="text-align: left;">the token-type profile: <code>typ: at+jwt</code> (RFC 9068), or Keycloak's payload <code>typ: Bearer</code> (or <code>DPoP</code> with <code>cnf.jkt</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>alg: none</code>; HS256 "signed" with the server's RSA public key (algorithm confusion)</td>
+<td style="text-align: left;">the algorithm allowlist comes from config, never from the token; each key is tied to its type, curve and declared <code>alg</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">ECDSA signatures with <code>r = 0</code> or <code>s = 0</code> (CVE-2022-21449)</td>
+<td style="text-align: left;">refused before the JDK sees them</td>
+</tr>
+<tr>
+<td style="text-align: left;">Weak keys; encryption keys in the JWKS</td>
+<td style="text-align: left;">RSA under 2048 bits, <code>use: enc</code>, <code>key_ops</code> without <code>verify</code>, private JWKs, and EC points off their curve are dropped</td>
+</tr>
+<tr>
+<td style="text-align: left;">A token with no <code>kid</code> checked against "the first key"</td>
+<td style="text-align: left;">without <code>kid</code>, a token matches only if exactly one key fits</td>
+</tr>
+<tr>
+<td style="text-align: left;">Random <code>kid</code>s used to flood the authorization server</td>
+<td style="text-align: left;">one JWKS fetch at a time, and an unknown <code>kid</code> refetches at most every 30 s</td>
+</tr>
+<tr>
+<td style="text-align: left;">A token that never expires, or not yet valid, or issued in the future</td>
+<td style="text-align: left;"><code>exp</code> required; <code>nbf</code> and <code>iat</code> checked; optional <code>maxAge</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Oversized tokens</td>
+<td style="text-align: left;">refused over 8 KiB before any decoding</td>
+</tr>
+<tr>
+<td style="text-align: left;">A forgotten scope rule</td>
+<td style="text-align: left;"><code>AuthPolicy</code> denies anything it does not name; <code>undeclared</code> lists such tools at startup</td>
+</tr>
+<tr>
+<td style="text-align: left;">Calling a tool the caller cannot see</td>
+<td style="text-align: left;">refused at the HTTP layer (<code>403</code>) and again inside <code>ScopedTools</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Reading resources or prompts without scope</td>
+<td style="text-align: left;">gated by URI prefix and by name, as tools are</td>
+</tr>
+<tr>
+<td style="text-align: left;">Reading or cancelling someone else's task by ID</td>
+<td style="text-align: left;">tasks carry an owner (<code>TaskServer(owner = ...)</code>)</td>
+</tr>
+<tr>
+<td style="text-align: left;">A header naming one tool while the body calls another</td>
+<td style="text-align: left;">McpHttp checks <code>Mcp-Name</code> against the body before auth runs</td>
+</tr>
+<tr>
+<td style="text-align: left;">Quote or CRLF injection into <code>WWW-Authenticate</code></td>
+<td style="text-align: left;">every parameter is an escaped quoted-string; descriptions are fixed text, never token contents</td>
+</tr>
+<tr>
+<td style="text-align: left;">An invalid token on a public tool treated as anonymous</td>
+<td style="text-align: left;">an invalid token is always <code>401</code>, even in optional sign-in</td>
+</tr>
+<tr>
+<td style="text-align: left;">A stolen token used after the user signs out</td>
+<td style="text-align: left;"><code>RevocationList</code> (<code>jti</code>, <code>sid</code>, subject) and RFC 7662 introspection, layered on local checks</td>
+</tr>
+<tr>
+<td style="text-align: left;">The JWKS endpoint is down</td>
+<td style="text-align: left;"><code>503</code>, never a pass</td>
+</tr>
+<tr>
+<td style="text-align: left;">"Who did that?"</td>
+<td style="text-align: left;"><code>AuthAudit</code>: every decision, with subject, client, target and scopes, never the token; <code>iron-mcp-otel-auth</code> turns it into metrics and span events</td>
+</tr>
+<tr>
+<td style="text-align: left;">A token copied from a log, a proxy or a compromised client is replayed</td>
+<td style="text-align: left;">DPoP (RFC 9449): tokens bound to the client's key need a fresh signed proof per request; a bound token sent as Bearer is refused</td>
+</tr>
+<tr>
+<td style="text-align: left;">A captured DPoP proof is replayed</td>
+<td style="text-align: left;">each proof names method, URL and token hash, is good for two minutes, and its <code>jti</code> is remembered</td>
+</tr>
+<tr>
+<td style="text-align: left;">A malicious authorization server mixes up the user's sessions</td>
+<td style="text-align: left;">RFC 9207: the redirect's <code>iss</code> must match, and is required when the server advertises it</td>
+</tr>
+<tr>
+<td style="text-align: left;">A resource server points the client at its own "metadata" or at plain http</td>
+<td style="text-align: left;">metadata must be on the resource's origin; every URL must be <code>https</code> (loopback excepted)</td>
+</tr>
+<tr>
+<td style="text-align: left;">A hostile resource server asks the client for every scope there is</td>
+<td style="text-align: left;"><code>StepUpClient(allowedScopes = ...)</code> refuses challenges outside the set</td>
+</tr>
+<tr>
+<td style="text-align: left;">A shared client secret leaks</td>
+<td style="text-align: left;"><code>ClientAuth.PrivateKeyJwt</code>: a one-minute signed assertion instead; secrets are never sent to a server that does not list the method</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2 id="2-a-protected-server-in-full">2. A protected server, in full</h2>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nc">IO</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">circe</span><span class="p">.</span><span class="nc">Decoder</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">autoRefine</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">auth</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">protocol</span><span class="p">.</span><span class="nc">Implementation</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">schema</span><span class="p">.</span><span class="nc">JsonSchemaOf</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">server</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nn">std</span><span class="p">.</span><span class="nc">SecureRandom</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">org</span><span class="p">.</span><span class="nn">http4s</span><span class="p">.</span><span class="nc">Uri</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">org</span><span class="p">.</span><span class="nn">http4s</span><span class="p">.</span><span class="nn">client</span><span class="p">.</span><span class="nc">Client</span>
+
+<span class="k">final</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">ReportQuery</span><span class="p">(</span><span class="n">format</span><span class="p">:</span><span class="w"> </span><span class="nc">Option</span><span class="p">[</span><span class="nc">String</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">None</span><span class="p">)</span><span class="w"> </span><span class="k">derives</span><span class="w"> </span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
+
+<span class="c1">// Each tool says who may call it.</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">summary</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">[</span><span class="nc">ReportQuery</span><span class="p">](</span><span class="s">"read_summary"</span><span class="p">,</span><span class="w"> </span><span class="s">"Read the summary"</span><span class="p">)(</span><span class="n">_</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="s">"Summary"</span><span class="p">)).</span><span class="n">requires</span><span class="p">(</span><span class="s">"mcp:read"</span><span class="p">)</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">exporter</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">[</span><span class="nc">ReportQuery</span><span class="p">](</span><span class="s">"export_full_data"</span><span class="p">,</span><span class="w"> </span><span class="s">"Export everything"</span><span class="p">)(</span><span class="n">_</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="s">"csv"</span><span class="p">)).</span><span class="n">requires</span><span class="p">(</span><span class="s">"mcp:read"</span><span class="p">,</span><span class="w"> </span><span class="s">"mcp:export"</span><span class="p">)</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">ping</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">[</span><span class="nc">ReportQuery</span><span class="p">](</span><span class="s">"ping"</span><span class="p">,</span><span class="w"> </span><span class="s">"Is it up?"</span><span class="p">)(</span><span class="n">_</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="s">"pong"</span><span class="p">)).</span><span class="n">public</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">tools</span><span class="w">   </span><span class="o">=</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="n">summary</span><span class="p">,</span><span class="w"> </span><span class="n">exporter</span><span class="p">,</span><span class="w"> </span><span class="n">ping</span><span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">issuer</span><span class="w">   </span><span class="o">=</span><span class="w"> </span><span class="s">"https://danarch.tail09c16c.ts.net:10000/realms/iron-mcp"</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">resource</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ResourceIdentity</span><span class="p">.</span><span class="n">unsafe</span><span class="p">(</span><span class="s">"https://reports.example.com/mcp"</span><span class="p">)</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">policy</span><span class="w">   </span><span class="o">=</span><span class="w"> </span><span class="nc">AuthPolicy</span><span class="p">.</span><span class="n">fromTools</span><span class="p">(</span><span class="n">tools</span><span class="o">*</span><span class="p">)</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">routes</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="nc">Client</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">for</span>
+<span class="w">    </span><span class="n">_</span><span class="w">    </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">IO</span><span class="p">.</span><span class="n">raiseWhen</span><span class="p">(</span><span class="n">policy</span><span class="p">.</span><span class="n">undeclared</span><span class="p">(</span><span class="n">tools</span><span class="o">*</span><span class="p">).</span><span class="n">nonEmpty</span><span class="p">)(</span><span class="k">new</span><span class="w"> </span><span class="nc">IllegalStateException</span><span class="p">(</span><span class="s">"tools without an access rule"</span><span class="p">))</span>
+<span class="w">    </span><span class="n">keys</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">JwksProvider</span><span class="p">.</span><span class="n">remote</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="nc">Uri</span><span class="p">.</span><span class="n">unsafeFromString</span><span class="p">(</span><span class="s">s"</span><span class="si">$</span><span class="n">issuer</span><span class="s">/protocol/openid-connect/certs"</span><span class="p">))</span>
+<span class="w">    </span><span class="n">validator</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">.</span><span class="n">jwks</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">keys</span><span class="p">,</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">.</span><span class="nc">Config</span><span class="p">(</span><span class="n">issuer</span><span class="p">,</span><span class="w"> </span><span class="n">resource</span><span class="p">))</span>
+<span class="w">    </span><span class="n">config</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="nc">McpAuthServer</span><span class="p">.</span><span class="nc">Config</span><span class="p">(</span><span class="n">resource</span><span class="p">,</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="n">issuer</span><span class="p">),</span><span class="w"> </span><span class="n">policy</span><span class="p">)</span>
+<span class="w">  </span><span class="k">yield</span><span class="w"> </span><span class="nc">McpAuthServer</span><span class="p">.</span><span class="n">routesFor</span><span class="p">(</span><span class="n">validator</span><span class="p">,</span><span class="w"> </span><span class="n">config</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="p">(</span><span class="n">_</span><span class="p">,</span><span class="w"> </span><span class="n">claims</span><span class="p">)</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">    </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="nc">Right</span><span class="p">(</span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"reports"</span><span class="p">,</span><span class="w"> </span><span class="s">"1.0.0"</span><span class="p">),</span><span class="w"> </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ScopedTools</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">(</span><span class="n">tools</span><span class="p">),</span><span class="w"> </span><span class="n">policy</span><span class="p">,</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="n">claims</span><span class="p">))))))</span>
+<span class="w">  </span><span class="p">}</span>
+</code></pre></div>
+
+<p>That is the whole of it:</p>
+<ul>
+<li><code>ResourceIdentity</code> is the server's public URL. It is the metadata's <code>resource</code>, the audience every token must carry, the path the routes are mounted on, and the source of the <code>resource_metadata</code> URL (<code>https://reports.example.com/.well-known/oauth-protected-resource/mcp</code>, per RFC 9728 §3.1). It must be <code>https</code> (loopback <code>http</code> is allowed for development).</li>
+<li><code>.requires(...)</code>, <code>.signedIn</code> and <code>.public</code> write the tool's access into its <code>_meta</code> under <code>io.github.danbills/auth</code>. <code>AuthPolicy.fromTools</code> reads it back, so the rule lives on the tool it protects. Hosts and Views can read the same entry to show a lock.</li>
+<li>The scopes in the metadata's <code>scopes_supported</code> come from the policy.</li>
+</ul>
+<h3 id="the-ladder">The ladder</h3>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Request</th>
+<th style="text-align: left;">Answer</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>Authorization</code> repeated or malformed, or <code>access_token</code> in the query</td>
+<td style="text-align: left;"><code>400 invalid_request</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">No token, target not public</td>
+<td style="text-align: left;"><code>401</code>, <code>WWW-Authenticate: Bearer resource_metadata="…", scope="…"</code> (no <code>error</code>, RFC 6750 §3.1)</td>
+</tr>
+<tr>
+<td style="text-align: left;">Token invalid in any way</td>
+<td style="text-align: left;"><code>401 invalid_token</code>, fixed description</td>
+</tr>
+<tr>
+<td style="text-align: left;">Signing keys unreachable</td>
+<td style="text-align: left;"><code>503</code> with <code>Retry-After</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">Target not in the policy</td>
+<td style="text-align: left;"><code>403</code>, no <code>scope</code> (there is nothing to ask for)</td>
+</tr>
+<tr>
+<td style="text-align: left;">Token lacks the target's scopes</td>
+<td style="text-align: left;"><code>403 insufficient_scope</code>, <code>scope</code> naming the <strong>full</strong> set the target needs</td>
+</tr>
+<tr>
+<td style="text-align: left;">Otherwise</td>
+<td style="text-align: left;">the server <code>routesFor</code> built for these claims</td>
+</tr>
+</tbody>
+</table>
+<div class="codehilite"><pre><span></span><code><span class="kr">HTTP</span><span class="o">/</span><span class="m">1.1</span> <span class="m">403</span> <span class="ne">Forbidden</span>
+<span class="na">WWW-Authenticate</span><span class="o">:</span> <span class="l">Bearer error="insufficient_scope", error_description="The access token does not grant the scope this request needs", resource_metadata="https://reports.example.com/.well-known/oauth-protected-resource/mcp", scope="mcp:export mcp:read"</span>
+</code></pre></div>
+
+<hr />
+<h2 id="3-access-to-resources-and-prompts">3. Access to resources and prompts</h2>
+<div class="codehilite"><pre><span></span><code><span class="kd">val</span><span class="w"> </span><span class="n">fuller</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">policy</span>
+<span class="w">  </span><span class="p">.</span><span class="n">resource</span><span class="p">(</span><span class="s">"file:///public/"</span><span class="p">,</span><span class="w"> </span><span class="nc">Access</span><span class="p">.</span><span class="nc">Public</span><span class="p">)</span>
+<span class="w">  </span><span class="p">.</span><span class="n">resource</span><span class="p">(</span><span class="s">"file:///reports/"</span><span class="p">,</span><span class="w"> </span><span class="nc">Access</span><span class="p">.</span><span class="nc">Scopes</span><span class="p">(</span><span class="nc">Set</span><span class="p">(</span><span class="s">"mcp:read"</span><span class="p">)))</span>
+<span class="w">  </span><span class="p">.</span><span class="n">prompt</span><span class="p">(</span><span class="s">"weekly_digest"</span><span class="p">,</span><span class="w"> </span><span class="nc">Access</span><span class="p">.</span><span class="nc">SignedIn</span><span class="p">)</span>
+</code></pre></div>
+
+<p>The longest matching URI prefix wins, and a URI no prefix matches is refused. Wrap your providers in <code>ScopedResources</code> and <code>ScopedPrompts</code> (as <code>ScopedTools</code>) so listings show only what the caller may use and the providers refuse the rest themselves.</p>
+<p>Everything else (<code>tools/list</code>, <code>server/discover</code>, <code>tasks/get</code>, …) needs <code>policy.methods</code>, which is <code>SignedIn</code> by default.</p>
+<hr />
+<h2 id="4-optional-sign-in">4. Optional sign-in</h2>
+<p>Some servers have tools anyone may call and tools that need a user. <code>routesForOptional</code> hands you <code>Option[TokenClaims]</code>:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">optionalRoutes</span><span class="p">(</span><span class="n">validator</span><span class="p">:</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">open</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">policy</span><span class="p">.</span><span class="n">publicListing</span><span class="w"> </span><span class="c1">// anonymous callers may list and discover</span>
+<span class="w">  </span><span class="nc">McpAuthServer</span><span class="p">.</span><span class="n">routesForOptional</span><span class="p">(</span><span class="n">validator</span><span class="p">,</span><span class="w"> </span><span class="nc">McpAuthServer</span><span class="p">.</span><span class="nc">Config</span><span class="p">(</span><span class="n">resource</span><span class="p">,</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="n">issuer</span><span class="p">),</span><span class="w"> </span><span class="n">open</span><span class="p">))</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="p">(</span><span class="n">_</span><span class="p">,</span><span class="w"> </span><span class="n">caller</span><span class="p">)</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">    </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="nc">Right</span><span class="p">(</span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"reports"</span><span class="p">,</span><span class="w"> </span><span class="s">"1.0.0"</span><span class="p">),</span><span class="w"> </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ScopedTools</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">(</span><span class="n">tools</span><span class="p">),</span><span class="w"> </span><span class="n">open</span><span class="p">,</span><span class="w"> </span><span class="n">caller</span><span class="p">)))))</span>
+<span class="w">  </span><span class="p">}</span>
+</code></pre></div>
+
+<p>Anonymous callers see and call the <code>public</code> tools. The first call to a protected tool gets the <code>401</code> that starts the client's sign-in. A token that is present but invalid is always refused: a client must learn its token is bad, not silently lose its identity.</p>
+<hr />
+<h2 id="5-the-validator">5. The validator</h2>
+<p><code>TokenValidator.Config(issuer, resource)</code> is all you must give. The rest has strict defaults:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Setting</th>
+<th style="text-align: left;">Default</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>algorithms</code></td>
+<td style="text-align: left;"><code>RS256 RS384 RS512 PS256 PS384 PS512 ES256 ES384 EdDSA</code>. HS256 is never accepted with keys from a JWKS.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>profile</code></td>
+<td style="text-align: left;"><code>AccessTokenProfile.standard</code>: <code>typ: at+jwt</code>, or Keycloak's payload <code>typ: Bearer</code> (or <code>DPoP</code> with <code>cnf.jkt</code>). Use <code>.rfc9068</code> to insist on the former.</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>clockSkew</code></td>
+<td style="text-align: left;">60 s, on <code>exp</code>, <code>nbf</code> and <code>iat</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>maxAge</code></td>
+<td style="text-align: left;">none; set it to refuse tokens issued too long ago</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>maxTokenBytes</code></td>
+<td style="text-align: left;">8 KiB</td>
+</tr>
+</tbody>
+</table>
+<p><code>TokenValidator.sharedSecret</code> (HS256) exists for tests. Whoever can check such a token can mint one.</p>
+<h3 id="revocation-and-introspection">Revocation and introspection</h3>
+<p>A JWT stays valid until it expires. To end it sooner:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">withRevocation</span><span class="p">(</span><span class="n">local</span><span class="p">:</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="nc">RevocationList</span><span class="p">.</span><span class="n">inMemory</span><span class="p">[</span><span class="nc">IO</span><span class="p">].</span><span class="n">map</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">revoked</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">    </span><span class="c1">// revoked.revokeSession(sid, until), revoked.revokeToken(jti, until),</span>
+<span class="w">    </span><span class="c1">// revoked.revokeSubject(iss, sub, before, until): "sign out everywhere"</span>
+<span class="w">    </span><span class="p">(</span><span class="n">local</span><span class="p">.</span><span class="n">withRevocation</span><span class="p">(</span><span class="n">revoked</span><span class="p">),</span><span class="w"> </span><span class="n">revoked</span><span class="p">)</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="k">def</span><span class="w"> </span><span class="nf">layered</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="nc">Client</span><span class="p">[</span><span class="nc">IO</span><span class="p">],</span><span class="w"> </span><span class="n">local</span><span class="p">:</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="nc">Introspection</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">    </span><span class="n">http</span><span class="p">,</span>
+<span class="w">    </span><span class="nc">Introspection</span><span class="p">.</span><span class="nc">Config</span><span class="p">(</span><span class="n">issuer</span><span class="p">,</span><span class="w"> </span><span class="n">resource</span><span class="p">.</span><span class="n">resource</span><span class="p">,</span><span class="w"> </span><span class="s">s"</span><span class="si">$</span><span class="n">issuer</span><span class="s">/protocol/openid-connect/token/introspect"</span><span class="p">,</span><span class="w"> </span><span class="nc">ClientAuth</span><span class="p">.</span><span class="nc">SecretBasic</span><span class="p">(</span><span class="s">"reports-rs"</span><span class="p">,</span><span class="w"> </span><span class="n">sys</span><span class="p">.</span><span class="n">env</span><span class="p">(</span><span class="s">"RS_SECRET"</span><span class="p">)))</span>
+<span class="w">  </span><span class="p">).</span><span class="n">map</span><span class="p">(</span><span class="n">remote</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">.</span><span class="n">layered</span><span class="p">(</span><span class="n">local</span><span class="p">,</span><span class="w"> </span><span class="n">remote</span><span class="p">)(</span><span class="n">_</span><span class="p">.</span><span class="n">scopes</span><span class="p">.</span><span class="n">contains</span><span class="p">(</span><span class="s">"mcp:admin"</span><span class="p">)))</span>
+</code></pre></div>
+
+<p><code>layered</code> checks every token locally, and also asks the authorization server (RFC 7662) about tokens carrying <code>mcp:admin</code>, so revoking an admin's session takes effect within the introspection cache's 30 s rather than at token expiry. Introspection answers are cached by the token's SHA-256, never the token. Any failure to get an answer is a <code>503</code>.</p>
+<hr />
+<h2 id="6-the-audit-trail">6. The audit trail</h2>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">audited</span><span class="p">(</span><span class="n">validator</span><span class="p">:</span><span class="w"> </span><span class="nc">TokenValidator</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">audit</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">AuthAudit</span><span class="p">.</span><span class="n">jsonLines</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">line</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="nc">IO</span><span class="p">.</span><span class="n">println</span><span class="p">(</span><span class="n">line</span><span class="p">))</span>
+<span class="w">  </span><span class="nc">McpAuthServer</span><span class="p">.</span><span class="n">routesFor</span><span class="p">(</span><span class="n">validator</span><span class="p">,</span><span class="w"> </span><span class="nc">McpAuthServer</span><span class="p">.</span><span class="nc">Config</span><span class="p">(</span><span class="n">resource</span><span class="p">,</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="n">issuer</span><span class="p">),</span><span class="w"> </span><span class="n">policy</span><span class="p">),</span><span class="w"> </span><span class="n">audit</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="p">(</span><span class="n">_</span><span class="p">,</span><span class="w"> </span><span class="n">claims</span><span class="p">)</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">    </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="nc">Right</span><span class="p">(</span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"reports"</span><span class="p">,</span><span class="w"> </span><span class="s">"1.0.0"</span><span class="p">),</span><span class="w"> </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ScopedTools</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">(</span><span class="n">tools</span><span class="p">),</span><span class="w"> </span><span class="n">policy</span><span class="p">,</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="n">claims</span><span class="p">))))))</span>
+<span class="w">  </span><span class="p">}</span>
+</code></pre></div>
+
+<div class="codehilite"><pre><span></span><code><span class="p">{</span><span class="nt">"at"</span><span class="p">:</span><span class="mi">1793318400123</span><span class="p">,</span><span class="nt">"allowed"</span><span class="p">:</span><span class="kc">false</span><span class="p">,</span><span class="nt">"reason"</span><span class="p">:</span><span class="s2">"insufficient_scope"</span><span class="p">,</span><span class="nt">"detail"</span><span class="p">:</span><span class="s2">"requires [mcp:export mcp:read], granted [mcp:read]"</span><span class="p">,</span><span class="nt">"method"</span><span class="p">:</span><span class="s2">"tools/call"</span><span class="p">,</span><span class="nt">"target"</span><span class="p">:</span><span class="s2">"tool:export_full_data"</span><span class="p">,</span><span class="nt">"subject"</span><span class="p">:</span><span class="s2">"8c1f…"</span><span class="p">,</span><span class="nt">"clientId"</span><span class="p">:</span><span class="s2">"claude-desktop"</span><span class="p">,</span><span class="nt">"issuer"</span><span class="p">:</span><span class="s2">"https://…/realms/iron-mcp"</span><span class="p">,</span><span class="nt">"jti"</span><span class="p">:</span><span class="s2">"…"</span><span class="p">,</span><span class="nt">"required"</span><span class="p">:[</span><span class="s2">"mcp:export"</span><span class="p">,</span><span class="s2">"mcp:read"</span><span class="p">],</span><span class="nt">"granted"</span><span class="p">:[</span><span class="s2">"mcp:read"</span><span class="p">]}</span>
+</code></pre></div>
+
+<p><code>iron-mcp-otel-auth</code> provides <code>OtelAuth.audit(meter, tracer)</code>: a <code>mcp.auth.decisions</code> counter labelled by outcome and reason, and an <code>mcp.auth.decision</code> event on the current span. A rise in <code>audience</code> or <code>signature</code> refusals means someone is presenting tokens never meant for this server. Send both with <code>AuthAudit.both</code>.</p>
+<hr />
+<h2 id="7-dpop-tokens-a-thief-cannot-use">7. DPoP: tokens a thief cannot use</h2>
+<p>A Bearer token works for whoever holds it. A DPoP-bound token (RFC 9449) carries the thumbprint of the client's public key (<code>cnf.jkt</code>), and every request must come with a fresh <strong>proof</strong>: a small JWT signed with the private key, naming the method, the URL and a hash of the token. A copied token is useless without the key, and a captured proof is useless for any other request.</p>
+<p>On the server, it is one setting:</p>
+<div class="codehilite"><pre><span></span><code><span class="kd">val</span><span class="w"> </span><span class="n">dpopOnly</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpAuthServer</span><span class="p">.</span><span class="nc">Config</span><span class="p">(</span><span class="n">resource</span><span class="p">,</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="n">issuer</span><span class="p">),</span><span class="w"> </span><span class="n">policy</span><span class="p">,</span><span class="w"> </span><span class="n">dpop</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">DpopPolicy</span><span class="p">.</span><span class="nc">Required</span><span class="p">)</span>
+</code></pre></div>
+
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Policy</th>
+<th style="text-align: left;">Unbound Bearer token</th>
+<th style="text-align: left;">Bound token as Bearer</th>
+<th style="text-align: left;">Bound token with valid proof</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>Allowed</code> (default)</td>
+<td style="text-align: left;">accepted</td>
+<td style="text-align: left;"><strong>refused</strong></td>
+<td style="text-align: left;">accepted</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>Required</code></td>
+<td style="text-align: left;">refused, <code>WWW-Authenticate: DPoP algs="…"</code></td>
+<td style="text-align: left;">refused</td>
+<td style="text-align: left;">accepted</td>
+</tr>
+</tbody>
+</table>
+<p>The metadata advertises <code>dpop_signing_alg_values_supported</code>, and <code>dpop_bound_access_tokens_required</code> under <code>Required</code>. Proofs are checked for type, algorithm, a public <code>jwk</code> whose key made the signature, <code>htm</code>, <code>htu</code> (the resource's public URL), <code>iat</code> within two minutes, <code>ath</code>, and a <code>jti</code> not seen before (<code>ReplayCache</code>; in memory by default, <code>McpAuthServer.Hooks</code> takes a shared one for several replicas).</p>
+<p>On the client, a <code>Dpop.Key</code> binds the tokens and signs the proofs:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">dpopClient</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="nc">Client</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">for</span>
+<span class="w">    </span><span class="n">key</span><span class="w">    </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">Dpop</span><span class="p">.</span><span class="nc">Key</span><span class="p">.</span><span class="n">generate</span><span class="p">[</span><span class="nc">IO</span><span class="p">]</span>
+<span class="w">    </span><span class="n">random</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">SecureRandom</span><span class="p">.</span><span class="n">javaSecuritySecureRandom</span><span class="p">[</span><span class="nc">IO</span><span class="p">]</span>
+<span class="w">    </span><span class="n">oauth</span><span class="w">   </span><span class="o">=</span><span class="w"> </span><span class="nc">OAuthClient</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="n">random</span><span class="p">,</span><span class="w"> </span><span class="n">trusted</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Set</span><span class="p">(</span><span class="n">issuer</span><span class="p">),</span><span class="w"> </span><span class="n">dpop</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="n">key</span><span class="p">))</span>
+<span class="w">    </span><span class="n">signed</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">Dpop</span><span class="p">.</span><span class="n">client</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="n">key</span><span class="p">)</span><span class="w"> </span><span class="c1">// adds a proof to every `Authorization: DPoP` request</span>
+<span class="w">  </span><span class="k">yield</span><span class="w"> </span><span class="p">(</span><span class="n">oauth</span><span class="p">,</span><span class="w"> </span><span class="n">signed</span><span class="p">)</span>
+</code></pre></div>
+
+<p><code>OAuthClient</code> sends <code>dpop_jkt</code> with the authorization request and a proof with each token request (retrying once on <code>use_dpop_nonce</code>). <code>StepUpClient</code> sends a <code>token_type: DPoP</code> token as <code>Authorization: DPoP</code>. Give <code>signed</code> to <code>McpHttpClient.transport</code>.</p>
+<hr />
+<h2 id="8-machines-and-enterprises-the-ext-auth-extensions">8. Machines and enterprises: the <code>ext-auth</code> extensions</h2>
+<h3 id="oauth-client-credentials">OAuth Client Credentials</h3>
+<p>A machine client, registered out of band, gets its own tokens. It authenticates with a signed assertion rather than a secret:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">machine</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="nc">Client</span><span class="p">[</span><span class="nc">IO</span><span class="p">],</span><span class="w"> </span><span class="n">server</span><span class="p">:</span><span class="w"> </span><span class="nc">AuthorizationServerMetadata</span><span class="p">,</span><span class="w"> </span><span class="n">key</span><span class="p">:</span><span class="w"> </span><span class="n">java</span><span class="p">.</span><span class="n">security</span><span class="p">.</span><span class="nc">PrivateKey</span><span class="p">)</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">for</span>
+<span class="w">    </span><span class="n">authorize</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">IO</span><span class="p">.</span><span class="n">fromEither</span><span class="p">(</span><span class="nc">ClientCredentials</span><span class="p">.</span><span class="n">authorizer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="n">server</span><span class="p">,</span><span class="w"> </span><span class="nc">ClientAuth</span><span class="p">.</span><span class="nc">PrivateKeyJwt</span><span class="p">(</span><span class="s">"reports-bot"</span><span class="p">,</span><span class="w"> </span><span class="n">key</span><span class="p">,</span><span class="w"> </span><span class="n">keyId</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="s">"bot-2026"</span><span class="p">)),</span><span class="w"> </span><span class="n">resource</span><span class="p">.</span><span class="n">resource</span><span class="p">))</span>
+<span class="w">    </span><span class="n">stepUp</span><span class="w">    </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">StepUpClient</span><span class="p">.</span><span class="n">create</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">authorize</span><span class="p">,</span><span class="w"> </span><span class="n">allowedScopes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">Set</span><span class="p">(</span><span class="s">"mcp:read"</span><span class="p">,</span><span class="w"> </span><span class="s">"mcp:export"</span><span class="p">)))</span>
+<span class="w">  </span><span class="k">yield</span><span class="w"> </span><span class="n">stepUp</span>
+</code></pre></div>
+
+<p>Before anything is sent, the authorization server must list <code>private_key_jwt</code> and the key's algorithm (the extension's MUSTs). The assertion lives one minute, names the issuer as its audience, and carries a random <code>jti</code>.</p>
+<h3 id="enterprise-managed-authorization">Enterprise-Managed Authorization</h3>
+<p>The user signs in once to the company IdP, and the IdP's administrators decide which MCP servers each user and client may reach:</p>
+<ol>
+<li><strong>Token exchange at the IdP</strong> (RFC 8693): the user's ID token for an ID-JAG addressed to the MCP server's authorization server, naming the MCP resource.</li>
+<li><strong>JWT-bearer grant at that authorization server</strong> (RFC 7523): the ID-JAG for an access token bound to the MCP resource.</li>
+</ol>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">enterprise</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="nc">Client</span><span class="p">[</span><span class="nc">IO</span><span class="p">],</span><span class="w"> </span><span class="n">server</span><span class="p">:</span><span class="w"> </span><span class="nc">AuthorizationServerMetadata</span><span class="p">,</span><span class="w"> </span><span class="n">idToken</span><span class="p">:</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">String</span><span class="p">])</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">config</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">EnterpriseAuth</span><span class="p">.</span><span class="nc">Config</span><span class="p">(</span>
+<span class="w">    </span><span class="n">idpIssuer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"https://login.example.com"</span><span class="p">,</span>
+<span class="w">    </span><span class="n">idpTokenEndpoint</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"https://login.example.com/oauth2/token"</span><span class="p">,</span>
+<span class="w">    </span><span class="n">idpClient</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ClientAuth</span><span class="p">.</span><span class="nc">SecretPost</span><span class="p">(</span><span class="s">"desktop-app"</span><span class="p">,</span><span class="w"> </span><span class="n">sys</span><span class="p">.</span><span class="n">env</span><span class="p">(</span><span class="s">"IDP_SECRET"</span><span class="p">)),</span>
+<span class="w">    </span><span class="n">authorizationServer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">server</span><span class="p">,</span>
+<span class="w">    </span><span class="n">asClient</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ClientAuth</span><span class="p">.</span><span class="nc">Public</span><span class="p">(</span><span class="s">"https://desktop.example.com/client.json"</span><span class="p">),</span><span class="w"> </span><span class="c1">// a Client ID Metadata Document</span>
+<span class="w">    </span><span class="n">resource</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">resource</span><span class="p">.</span><span class="n">resource</span>
+<span class="w">  </span><span class="p">)</span>
+<span class="w">  </span><span class="nc">StepUpClient</span><span class="p">.</span><span class="n">create</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">EnterpriseAuth</span><span class="p">.</span><span class="n">authorizer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="n">config</span><span class="p">,</span><span class="w"> </span><span class="n">idToken</span><span class="p">.</span><span class="n">map</span><span class="p">(</span><span class="nc">EnterpriseAuth</span><span class="p">.</span><span class="nc">Subject</span><span class="p">.</span><span class="nc">IdToken</span><span class="p">(</span><span class="n">_</span><span class="p">))))</span>
+</code></pre></div>
+
+<p>The MCP server needs nothing new: the access token is an ordinary one. Before the client hands an ID-JAG on, <code>EnterpriseAuth.checkIdJag</code> makes sure it is an ID-JAG, from the IdP that was asked, addressed to the chosen authorization server and resource, and unexpired, so a misconfigured IdP cannot route the user's grant elsewhere. After SAML sign-in, <code>EnterpriseAuth.samlToRefreshToken</code> turns the assertion into the refresh token that <code>Subject.RefreshToken</code> presents from then on. <code>EnterpriseAuth.Config.discovered</code> builds the config from the MCP server's own metadata.</p>
+<p>A Scala authorization server can check incoming ID-JAGs with <code>EnterpriseAuth.verifyIdJag</code> (type <code>oauth-id-jag+jwt</code>, a trusted IdP, <code>aud</code> its own issuer, <code>client_id</code> the authenticated client, <code>resource</code> one it serves, single use).</p>
+<h4 id="the-idp-side-idjagissuer">The IdP side: <code>IdJagIssuer</code></h4>
+<p>Few identity providers issue ID-JAGs yet (Keycloak 26.7 redeems them but cannot issue them). <code>IdJagIssuer</code> is the token-exchange endpoint that does: it trusts the company SSO's ID tokens by its JWKS, applies the administrators' rules, and signs ID-JAGs with its own key.</p>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">corporateIdp</span><span class="p">(</span><span class="n">ssoKeys</span><span class="p">:</span><span class="w"> </span><span class="nc">JwksProvider</span><span class="p">[</span><span class="nc">IO</span><span class="p">],</span><span class="w"> </span><span class="n">signer</span><span class="p">:</span><span class="w"> </span><span class="nc">IdJagIssuer</span><span class="p">.</span><span class="nc">Signer</span><span class="p">,</span><span class="w"> </span><span class="n">replay</span><span class="p">:</span><span class="w"> </span><span class="nc">ReplayCache</span><span class="p">[</span><span class="nc">IO</span><span class="p">],</span><span class="w"> </span><span class="n">desktopSecret</span><span class="p">:</span><span class="w"> </span><span class="nc">ClientCredential</span><span class="p">.</span><span class="nc">Secret</span><span class="p">)</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">issuer</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="s">"https://idp.example.com"</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">reports</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"https://auth.reports.example.com"</span><span class="w"> </span><span class="c1">// the MCP server's authorization server</span>
+<span class="w">  </span><span class="nc">IdJagIssuer</span><span class="p">.</span><span class="n">routes</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">    </span><span class="nc">IdJagIssuer</span><span class="p">.</span><span class="nc">Config</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">      </span><span class="n">issuer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">issuer</span><span class="p">,</span>
+<span class="w">      </span><span class="n">tokenEndpoint</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">s"</span><span class="si">$</span><span class="n">issuer</span><span class="s">/token"</span><span class="p">,</span>
+<span class="w">      </span><span class="n">signer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">signer</span><span class="p">,</span>
+<span class="w">      </span><span class="n">ssoIssuer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"https://login.example.com"</span><span class="p">,</span>
+<span class="w">      </span><span class="n">ssoKeys</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">ssoKeys</span><span class="p">,</span>
+<span class="w">      </span><span class="n">clients</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ClientRegistry</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">Map</span><span class="p">(</span><span class="s">"desktop-app"</span><span class="w"> </span><span class="o">-&gt;</span><span class="w"> </span><span class="n">desktopSecret</span><span class="p">),</span><span class="w"> </span><span class="n">issuer</span><span class="p">,</span><span class="w"> </span><span class="s">s"</span><span class="si">$</span><span class="n">issuer</span><span class="s">/token"</span><span class="p">,</span><span class="w"> </span><span class="n">replay</span><span class="p">),</span>
+<span class="w">      </span><span class="n">policy</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">IdJagIssuer</span><span class="p">.</span><span class="nc">Policy</span><span class="p">.</span><span class="n">rules</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">        </span><span class="nc">IdJagIssuer</span><span class="p">.</span><span class="nc">Rule</span><span class="p">(</span><span class="s">"desktop-app"</span><span class="p">,</span><span class="w"> </span><span class="n">reports</span><span class="p">,</span><span class="w"> </span><span class="n">resource</span><span class="p">.</span><span class="n">resource</span><span class="p">,</span><span class="w"> </span><span class="nc">IdJagIssuer</span><span class="p">.</span><span class="nc">Who</span><span class="p">.</span><span class="nc">Groups</span><span class="p">(</span><span class="nc">Set</span><span class="p">(</span><span class="s">"engineering"</span><span class="p">)),</span><span class="w"> </span><span class="nc">Set</span><span class="p">(</span><span class="s">"mcp:read"</span><span class="p">)),</span>
+<span class="w">        </span><span class="nc">IdJagIssuer</span><span class="p">.</span><span class="nc">Rule</span><span class="p">(</span><span class="s">"desktop-app"</span><span class="p">,</span><span class="w"> </span><span class="n">reports</span><span class="p">,</span><span class="w"> </span><span class="n">resource</span><span class="p">.</span><span class="n">resource</span><span class="p">,</span><span class="w"> </span><span class="nc">IdJagIssuer</span><span class="p">.</span><span class="nc">Who</span><span class="p">.</span><span class="nc">Groups</span><span class="p">(</span><span class="nc">Set</span><span class="p">(</span><span class="s">"finance"</span><span class="p">)),</span><span class="w"> </span><span class="nc">Set</span><span class="p">(</span><span class="s">"mcp:read"</span><span class="p">,</span><span class="w"> </span><span class="s">"mcp:export"</span><span class="p">),</span><span class="w"> </span><span class="n">acr</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Set</span><span class="p">(</span><span class="s">"mfa"</span><span class="p">))</span>
+<span class="w">      </span><span class="p">),</span>
+<span class="w">      </span><span class="n">audit</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">AuthAudit</span><span class="p">.</span><span class="n">jsonLines</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">IO</span><span class="p">.</span><span class="n">println</span><span class="p">)</span>
+<span class="w">    </span><span class="p">)</span>
+<span class="w">  </span><span class="p">)</span>
+</code></pre></div>
+
+<p>It serves <code>POST /token</code>, <code>GET /jwks</code> (the key authorization servers trust) and RFC 8414 metadata. What it refuses:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Attempt</th>
+<th style="text-align: left;">Answer</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;">No client authentication, a wrong secret, a replayed <code>private_key_jwt</code> assertion, or a client using a method it was not registered with</td>
+<td style="text-align: left;"><code>invalid_client</code> (401)</td>
+</tr>
+<tr>
+<td style="text-align: left;">Two client authentication methods in one request, a repeated parameter, an <code>actor_token</code></td>
+<td style="text-align: left;"><code>invalid_request</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">An access, refresh or ID-JAG token from the SSO instead of an ID token; an ID token for another client (<code>aud</code>/<code>azp</code>), expired, or older than <code>maxIdTokenAge</code></td>
+<td style="text-align: left;"><code>invalid_grant</code></td>
+</tr>
+<tr>
+<td style="text-align: left;">A user, client, authorization server or resource no rule covers</td>
+<td style="text-align: left;"><code>invalid_target</code>, the same sentence every time, so a client cannot map the policy</td>
+</tr>
+<tr>
+<td style="text-align: left;">Scopes outside the rules</td>
+<td style="text-align: left;">narrowed; <code>invalid_scope</code> when none is left</td>
+</tr>
+<tr>
+<td style="text-align: left;">A sign-in without the <code>acr</code> or recency (<code>maxAuthAge</code>) a rule asks for</td>
+<td style="text-align: left;"><code>insufficient_user_authentication</code> (RFC 9470), so the client can send the user back for MFA</td>
+</tr>
+</tbody>
+</table>
+<p><code>Who</code> matches by <code>sub</code>, group claim, verified email domain, or any predicate. Several matching rules grant the union of their scopes. A rule's <code>clientIdAtServer</code> names the client as the authorization server knows it. The ID-JAG copies <code>acr</code>, <code>amr</code>, <code>auth_time</code> and, if verified, <code>email</code>. Every decision goes to the <code>AuthAudit</code> with the user, client, resource and scopes, and never a token. <code>ClientRegistry</code> is the server side of <code>ClientAuth</code> for any Scala token endpoint. <code>ClientCredential.Secret.of</code> keeps only a SHA-256 (compared in constant time) and refuses secrets under 32 characters. <code>Pem.privateKeyFile</code> and <code>Pem.publicKeyFile</code> load the keys.</p>
+<p><code>KeycloakEnterpriseSuite</code> runs the whole flow against live Keycloak. A user signs in to the <code>iron-mcp-corp</code> realm (the company SSO). The in-process <code>IdJagIssuer</code> checks the ID token and the policy. Keycloak's <code>iron-mcp</code> realm redeems the ID-JAG (its experimental <code>identity-assertion-jwt</code> feature), and the MCP server's validator accepts the token. Keycloak also refuses a replayed ID-JAG, one signed by an untrusted key, and a wrong client secret. <code>EnterpriseSuite</code> and <code>IdJagIssuerSuite</code> cover the rest offline.</p>
+<h3 id="client-id-metadata-documents">Client ID Metadata Documents</h3>
+<p>A client can publish its registration at an <code>https</code> URL that is its <code>client_id</code>, so authorization servers that support it need no registration step and no shared secret. <code>ClientMetadataDocument(...).validate</code> refuses shared-secret methods and non-https IDs, <code>ClientMetadataDocument.routes</code> serves it, and <code>OAuthClient.clientId</code> uses it only where the server advertises <code>client_id_metadata_document_supported</code>.</p>
+<hr />
+<h2 id="9-auth-for-mcp-apps-and-third-party-apis">9. Auth for MCP Apps, and third-party APIs</h2>
+<h3 id="views-know-what-is-locked-never-the-token">Views know what is locked, never the token</h3>
+<p>An MCP Apps View runs in the host's sandbox and never sees a token; the host signs in, steps up and retries for it. What a View can know is what the server tells it:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">appServer</span><span class="p">(</span><span class="n">caller</span><span class="p">:</span><span class="w"> </span><span class="nc">Option</span><span class="p">[</span><span class="nc">TokenClaims</span><span class="p">],</span><span class="w"> </span><span class="n">revocations</span><span class="p">:</span><span class="w"> </span><span class="nc">RevocationList</span><span class="p">[</span><span class="nc">IO</span><span class="p">])</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">base</span><span class="w">     </span><span class="o">=</span><span class="w"> </span><span class="nc">SessionTools</span><span class="p">.</span><span class="n">declare</span><span class="p">(</span><span class="nc">AuthPolicy</span><span class="p">.</span><span class="n">fromTools</span><span class="p">(</span><span class="n">tools</span><span class="o">*</span><span class="p">)).</span><span class="n">views</span><span class="p">()</span><span class="w"> </span><span class="c1">// ui:// pages, readable before sign-in</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">unlocker</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">SessionTools</span><span class="p">.</span><span class="n">unlock</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="s">"unlock_export"</span><span class="p">,</span><span class="w"> </span><span class="n">caller</span><span class="p">,</span><span class="w"> </span><span class="n">base</span><span class="p">)(</span><span class="s">"mcp:read"</span><span class="p">,</span><span class="w"> </span><span class="s">"mcp:export"</span><span class="p">)</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">policy</span><span class="w">   </span><span class="o">=</span><span class="w"> </span><span class="n">base</span><span class="p">.</span><span class="n">withTools</span><span class="p">(</span><span class="n">unlocker</span><span class="p">)</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">session</span><span class="w">  </span><span class="o">=</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="nc">SessionTools</span><span class="p">.</span><span class="n">whoami</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">caller</span><span class="p">,</span><span class="w"> </span><span class="n">policy</span><span class="p">),</span><span class="w"> </span><span class="n">unlocker</span><span class="p">)</span><span class="w"> </span><span class="o">++</span><span class="w"> </span><span class="n">caller</span><span class="p">.</span><span class="n">map</span><span class="p">(</span><span class="nc">SessionTools</span><span class="p">.</span><span class="n">signOut</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">_</span><span class="p">,</span><span class="w"> </span><span class="n">revocations</span><span class="p">))</span>
+<span class="w">  </span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"reports"</span><span class="p">,</span><span class="w"> </span><span class="s">"1.0.0"</span><span class="p">),</span><span class="w"> </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ScopedTools</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">(</span><span class="n">tools</span><span class="w"> </span><span class="o">++</span><span class="w"> </span><span class="n">session</span><span class="p">),</span><span class="w"> </span><span class="n">policy</span><span class="p">,</span><span class="w"> </span><span class="n">caller</span><span class="p">)))</span>
+</code></pre></div>
+
+<ul>
+<li><code>whoami</code> (public) returns who is signed in, the scopes held, the tools they unlock, and for each locked tool the scopes it needs and the <code>unlock_*</code> tool that asks for them.</li>
+<li><code>unlock_export</code> needs exactly those scopes and does nothing else. A View calls it, the host gets the <code>403 insufficient_scope</code> and runs the step-up, and the export itself has not run. With MCP Apps, give it <code>.withVisibility(Visibility.App)</code> so the model never sees it.</li>
+<li><code>sign_out</code> revokes the caller's session on this server.</li>
+<li>Each tool's access is also in its <code>_meta</code> under <code>io.github.danbills/auth</code>, for hosts that want to draw locks.</li>
+</ul>
+<p>In the View (<code>iron-mcp-apps-view</code>), <code>ViewAuth.session(view)</code> reads <code>whoami</code> into a <code>ViewSession</code>; <code>session.lock("export").traverse(ViewAuth.unlock(view, _))</code> runs the step-up for a tool the session holds locked, and gives the new session, or an <code>Outcome</code> (<code>SignInRequired</code>, <code>MoreAccessRequired(scopes)</code>, <code>Forbidden</code>) when the host could not.</p>
+<h3 id="third-party-apis-without-token-passthrough">Third-party APIs, without token passthrough</h3>
+<p>The MCP token must never be forwarded to another API. When a tool needs the user's GitHub (or any OAuth API), <code>DownstreamAuth</code> gets the server its own token for that user, through their browser:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">github</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="nc">Client</span><span class="p">[</span><span class="nc">IO</span><span class="p">],</span><span class="w"> </span><span class="n">server</span><span class="p">:</span><span class="w"> </span><span class="nc">AuthorizationServerMetadata</span><span class="p">)</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">for</span>
+<span class="w">    </span><span class="n">vault</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">TokenVault</span><span class="p">.</span><span class="n">inMemory</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">sys</span><span class="p">.</span><span class="n">env</span><span class="p">(</span><span class="s">"VAULT_KEY"</span><span class="p">).</span><span class="n">getBytes</span><span class="p">.</span><span class="n">take</span><span class="p">(</span><span class="mi">32</span><span class="p">))</span><span class="w"> </span><span class="c1">// 32 bytes from a secrets manager</span>
+<span class="w">    </span><span class="n">auth</span><span class="w">  </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">DownstreamAuth</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">      </span><span class="n">http</span><span class="p">,</span>
+<span class="w">      </span><span class="nc">Downstream</span><span class="p">(</span><span class="s">"github"</span><span class="p">,</span><span class="w"> </span><span class="n">server</span><span class="p">,</span><span class="w"> </span><span class="nc">ClientAuth</span><span class="p">.</span><span class="nc">SecretBasic</span><span class="p">(</span><span class="s">"reports-mcp"</span><span class="p">,</span><span class="w"> </span><span class="n">sys</span><span class="p">.</span><span class="n">env</span><span class="p">(</span><span class="s">"GH_SECRET"</span><span class="p">)),</span><span class="w"> </span><span class="s">"https://reports.example.com/oauth/downstream/github/callback"</span><span class="p">,</span><span class="w"> </span><span class="nc">Set</span><span class="p">(</span><span class="s">"repo:read"</span><span class="p">)),</span>
+<span class="w">      </span><span class="n">vault</span><span class="p">,</span>
+<span class="w">      </span><span class="n">ticketKey</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">sys</span><span class="p">.</span><span class="n">env</span><span class="p">(</span><span class="s">"TICKET_KEY"</span><span class="p">).</span><span class="n">getBytes</span><span class="p">,</span>
+<span class="w">      </span><span class="n">startUrl</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"https://reports.example.com/oauth/downstream/github/start"</span>
+<span class="w">    </span><span class="p">)</span>
+<span class="w">  </span><span class="k">yield</span><span class="w"> </span><span class="n">auth</span><span class="w"> </span><span class="c1">// mount auth.routes; in a tool: auth.withToken(claims, ctx)(token =&gt; ...)</span>
+</code></pre></div>
+
+<p>Inside an interactive tool, <code>auth.withToken(claims, ctx)(token =&gt; ...)</code> runs with the user's token if the vault has one (refreshing it when it is about to expire). Otherwise the tool answers with a URL elicitation: a link to <code>start</code> carrying a ticket that is HMAC-signed, bound to the MCP user, single-use and valid for five minutes. <code>start</code> sends the browser to GitHub with PKCE; <code>callback</code> checks <code>state</code> and RFC 9207 <code>iss</code>, exchanges the code with the server's own credentials, and stores the token. The client retries the tool, which now finds it.</p>
+<ul>
+<li>The vault is AES-256-GCM. Each entry is bound to its user and provider as associated data, so a row copied to another user does not decrypt.</li>
+<li>The <code>start</code> and <code>callback</code> pages cannot be framed, cached or scripted, and leak no referrer.</li>
+<li>A forwarded link could be opened by someone else, who would then connect <em>their</em> account to the asking user. Pass <code>browserUser</code> (who is signed in to this server in the browser) and <code>start</code> refuses anyone but the ticket's user.</li>
+</ul>
+<hr />
+<h2 id="10-keycloak">10. Keycloak</h2>
+<p>A token's <code>aud</code> comes from the realm's <strong>Audience mappers</strong>, so each MCP client scope has one that adds the MCP resource URI. Keycloak 26.7 started with <code>--features=resource-indicators</code> also acts on the RFC 8707 <code>resource</code> parameter. It accepts the URL only when a client declares it as its <code>resource_url</code>, and then narrows <code>aud</code> to that client's <code>clientId</code>. The realm therefore has a client whose <code>clientId</code> <em>is</em> the MCP URL, and a token requested with <code>resource</code> names exactly the MCP server and nothing else. Keycloak's tokens validate like any other issuer's: <code>TokenValidator.Config(issuer, resource)</code> with the realm URL as issuer. The default profile accepts Keycloak's payload <code>typ: Bearer</code>, and <code>typ: DPoP</code> when the token carries <code>cnf.jkt</code>, while refusing its ID and refresh tokens.</p>
+<p>The <code>iron-mcp</code> realm is code: <code>modules/auth/keycloak/iron-mcp-realm.json</code>, applied with</p>
+<div class="codehilite"><pre><span></span><code><span class="nv">KC_URL</span><span class="o">=</span>https://danarch.tail09c16c.ts.net:10000<span class="w"> </span><span class="nv">KC_ADMIN_USER</span><span class="o">=</span>admin<span class="w"> </span><span class="nv">KC_ADMIN_PASSWORD</span><span class="o">=</span>…<span class="w"> </span><span class="se">\</span>
+<span class="nv">MCP_RESOURCE</span><span class="o">=</span>https://reports.example.com/mcp<span class="w"> </span>scripts/keycloak-realm.sh<span class="w"> </span>--test-user<span class="w"> </span>alice
+</code></pre></div>
+
+<p>It creates the realm (ES256 signing keys, 5-minute access tokens, refresh token rotation, brute-force protection, events on), the <code>mcp:read</code>, <code>mcp:export</code> and <code>mcp:admin</code> scopes with their audience mappers, and five clients:</p>
+<table>
+<thead>
+<tr>
+<th style="text-align: left;">Client</th>
+<th style="text-align: left;">For</th>
+<th style="text-align: left;">How it authenticates</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-host</code></td>
+<td style="text-align: left;">MCP hosts signing users in (Claude, other Apps hosts)</td>
+<td style="text-align: left;">public, PKCE S256, consent, no DPoP; redirect URIs from <code>HOST_REDIRECT_URIS</code></td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-public</code></td>
+<td style="text-align: left;">iron-mcp's own <code>OAuthClient</code></td>
+<td style="text-align: left;">public, PKCE S256, loopback redirects, consent, DPoP-bound tokens</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-machine</code></td>
+<td style="text-align: left;">the Client Credentials extension</td>
+<td style="text-align: left;"><code>private_key_jwt</code> (ES256), DPoP-bound tokens</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-ci</code></td>
+<td style="text-align: left;"><code>KeycloakIntegrationSuite</code></td>
+<td style="text-align: left;">client secret, printed once by the script</td>
+</tr>
+<tr>
+<td style="text-align: left;"><code>iron-mcp-introspector</code></td>
+<td style="text-align: left;">the MCP server's RFC 7662 calls</td>
+<td style="text-align: left;">client secret</td>
+</tr>
+<tr>
+<td style="text-align: left;"><em>the MCP URL</em></td>
+<td style="text-align: left;">stands for the MCP server as an RFC 8707 resource (<code>resource_url</code>)</td>
+<td style="text-align: left;">obtains no tokens</td>
+</tr>
+</tbody>
+</table>
+<p><code>scripts/keycloak-enterprise.sh</code> adds Enterprise-Managed Authorization on top (Keycloak with <code>--features=identity-assertion-jwt</code>). It creates the <code>iron-mcp-corp</code> realm as the company SSO: client <code>corp-desktop</code> with a <code>groups</code> claim, and users <code>ada</code> (in <code>engineering</code>) and <code>grace</code> (not). The <code>iron-mcp</code> realm gets the <code>corp-idjag</code> identity provider, which trusts the ID-JAG issuer's public key pinned to ES256 and refuses reused assertions. Access tokens live no longer than the ID-JAG. It also adds client <code>iron-mcp-enterprise</code>, which redeems ID-JAGs, links ada and grace to their corp identities, and, given <code>MACHINE_JWKS</code>, registers <code>iron-mcp-machine</code>'s public keys inline.</p>
+<p>Keycloak 26.7 quirks, each found against the live realm:</p>
+<ul>
+<li><strong><code>iat</code> has no tolerance.</strong> A JWT issued a moment in Keycloak's future is refused ("Token was issued in the future"), whatever clock skew is configured. <code>IdJagIssuer.Config.backdate</code> and <code>ClientAuth.PrivateKeyJwt.backdate</code> (5 s by default) set <code>iat</code> slightly in the past; <code>exp</code> still counts from now. Keep the hosts on NTP.</li>
+<li><strong><code>resource</code> without a refresh token crashes.</strong> With <code>resource-indicators</code>, a <code>resource</code> on a grant that issues no refresh token (client credentials) fails with HTTP 500. Keycloak writes <code>resource</code> into a refresh token that does not exist. The script gives <code>iron-mcp-machine</code> refresh tokens (<code>client_credentials.use_refresh_token</code>), which it cannot use without its signed assertion.</li>
+<li><strong>The ID-JAG grant profile is not advertised.</strong> Set <code>EnterpriseAuth.Config(requireProfile = false)</code> for Keycloak, and only for it.</li>
+</ul>
+<p>No secret is in the repository. The script prints the <code>IRON_MCP_KC_*</code> lines that turn on the live suite. <a href="keycloak-realm.html">Signing in through Keycloak</a> walks through it end to end: choosing <code>MCP_RESOURCE</code>, the <code>iron-mcp-host</code> client for MCP hosts, running the lazy-auth demo, and what each failure means.</p>
+<hr />
+<h2 id="11-the-client-discovery-pkce-refresh-step-up">11. The client: discovery, PKCE, refresh, step-up</h2>
+<p><code>OAuthClient</code> is the client side, from the first <code>401</code> to a token:</p>
+<ol>
+<li><strong>Discovery.</strong> <code>discover(rejection, resource)</code> reads <code>resource_metadata</code> from the challenge (which must be on the resource's origin), fetches the RFC 9728 document, checks it names the resource that was called, then fetches the authorization server's RFC 8414 metadata (or OpenID configuration) and checks its <code>issuer</code>. Every URL must be <code>https</code>, loopback excepted.</li>
+<li><strong>Trust.</strong> Only an authorization server on the client's allowlist is ever contacted. The resource server names it, and a client that follows any name can be sent to an attacker (the class of bug in GHSA-6qxp-vccf-f47h).</li>
+<li><strong>Authorization code with PKCE S256.</strong> A server that does not advertise <code>S256</code> is refused before the user is sent anywhere. Every request carries the RFC 8707 <code>resource</code>. The redirect's <code>state</code> must match, and its <code>iss</code> too (RFC 9207) whenever the server says it sends one.</li>
+<li><strong>Refresh.</strong> <code>authorizer</code> refreshes when the requested scopes are already granted. A refresh cannot widen a grant, so a step-up goes back to the user.</li>
+</ol>
+<p><code>authorizer</code> has exactly the shape <code>StepUpClient.create</code> takes:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">connect</span><span class="p">(</span><span class="n">http</span><span class="p">:</span><span class="w"> </span><span class="nc">Client</span><span class="p">[</span><span class="nc">IO</span><span class="p">],</span><span class="w"> </span><span class="n">rejection</span><span class="p">:</span><span class="w"> </span><span class="n">ironmcp</span><span class="p">.</span><span class="n">client</span><span class="p">.</span><span class="nc">McpClientError</span><span class="p">.</span><span class="nc">Http</span><span class="p">,</span><span class="w"> </span><span class="n">openBrowser</span><span class="p">:</span><span class="w"> </span><span class="nc">Uri</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">AuthorizationResponse</span><span class="p">])</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="k">for</span>
+<span class="w">    </span><span class="n">random</span><span class="w">    </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">SecureRandom</span><span class="p">.</span><span class="n">javaSecuritySecureRandom</span><span class="p">[</span><span class="nc">IO</span><span class="p">]</span>
+<span class="w">    </span><span class="n">oauth</span><span class="w">      </span><span class="o">=</span><span class="w"> </span><span class="nc">OAuthClient</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">http</span><span class="p">,</span><span class="w"> </span><span class="n">random</span><span class="p">,</span><span class="w"> </span><span class="n">trusted</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Set</span><span class="p">(</span><span class="n">issuer</span><span class="p">))</span>
+<span class="w">    </span><span class="n">found</span><span class="w">     </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">oauth</span><span class="p">.</span><span class="n">discover</span><span class="p">(</span><span class="n">rejection</span><span class="p">,</span><span class="w"> </span><span class="n">resource</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">resource</span><span class="p">.</span><span class="n">resource</span><span class="p">)</span>
+<span class="w">    </span><span class="n">authorize</span><span class="w"> </span><span class="o">&lt;-</span><span class="w"> </span><span class="n">oauth</span><span class="p">.</span><span class="n">authorizer</span><span class="p">(</span><span class="n">found</span><span class="p">,</span><span class="w"> </span><span class="nc">ClientAuth</span><span class="p">.</span><span class="nc">Public</span><span class="p">(</span><span class="s">"iron-mcp-public"</span><span class="p">),</span><span class="w"> </span><span class="n">redirectUri</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"http://127.0.0.1:7777/callback"</span><span class="p">,</span><span class="w"> </span><span class="n">openBrowser</span><span class="p">)</span>
+<span class="w">    </span><span class="n">stepUp</span><span class="w">    </span><span class="o">&lt;-</span><span class="w"> </span><span class="nc">StepUpClient</span><span class="p">.</span><span class="n">create</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">authorize</span><span class="p">,</span><span class="w"> </span><span class="n">allowedScopes</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">Set</span><span class="p">(</span><span class="s">"mcp:read"</span><span class="p">,</span><span class="w"> </span><span class="s">"mcp:export"</span><span class="p">)))</span>
+<span class="w">  </span><span class="k">yield</span><span class="w"> </span><span class="n">stepUp</span>
+</code></pre></div>
+
+<p><code>openBrowser</code> opens the URL and returns what the redirect brought back; <code>AuthorizationResponse.fromRedirect(uri)</code> reads <code>code</code>, <code>state</code> and <code>iss</code> from it.</p>
+<h3 id="the-scope-union-rule-sep-2350">The Scope-Union Rule (SEP-2350)</h3>
+<p>On <code>403 insufficient_scope</code>, <code>StepUpClient</code> asks for everything it asked for before <strong>plus</strong> the challenged scopes, then retries:</p>
+<p>$$\text{requested}<em>{\text{new}} = \text{requested}</em>{\text{previous}} \cup \text{challenged}$$</p>
+<p>Asking for the missing scope alone (<code>ScopeStrategy.Naive</code>) replaces the token with one that lacks the scopes that already worked, so the retry fails and tools that worked a moment ago start failing too:</p>
+<p><img alt="Naive Anti-Pattern" src="images/naive_antipattern.svg" /></p>
+<p>If the authorization server grants less than was asked (the user or a policy declined), <code>StepUpClient</code> stops with <code>NarrowerGrantException</code> instead of looping. With <code>allowedScopes</code>, a challenge naming anything else is refused (<code>ScopeNotAllowed</code>), so a hostile server cannot widen what the client asks for. A token about to expire is renewed before it is sent.</p></main>
+  </div>
+</body>
+</html>
