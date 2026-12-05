@@ -28,19 +28,4 @@ manifest by the URI of its `SKILL.md`, and fetches individual files with
 `resources/read`. Use `SkillsClient` for list and lookup. The host owns approval
 and content verification.
 
-`SkillOp` operations can also be lifted into a larger Free program and
-interpreted using the same catalog.
-
-```scala
-import cats.InjectK
-import cats.effect.IO
-import cats.free.Free
-import ironmcp.protocol.Uri
-import ironmcp.skills.*
-
-def lookup[G[_]](uri: Uri)(using InjectK[SkillOp, G]): Free[G, Option[Skill]] =
-  Free.liftInject[G](SkillOp.Get(uri))
-
-def run(catalog: SkillCatalog, uri: Uri): IO[Option[Skill]] =
-  lookup[SkillOp](uri).foldMap(catalog.interpreter[IO])
-```
+[Compose skill lookups with Cats Free](free.md#compose-skill-lookups).

@@ -15,13 +15,15 @@ OUTPUT = ROOT / "target/gh-pages"
 GROUPS = (
     ("Learn", (
         ("index", "Overview"), ("quickstart", "Quickstart"),
-        ("schema", "Schema derivation"), ("examples", "NASA, weather & Free"),
+        ("schema", "Schema derivation"), ("examples", "NASA & weather"),
     )),
     ("Extend", (
         ("mcp-skills", "Skills"), ("mcp-apps", "Apps"),
         ("tasks-extension", "Tasks"), ("oauth21-and-stepup", "OAuth & step-up"),
         ("keycloak-realm", "Keycloak"),
     )),
+    ("Developer", (("free", "Tool programs with Cats Free"),)),
+    ("Project", (("ai-policy", "AI Policy"),)),
 )
 REPOSITORY = "https://github.com/danbills/iron-mcp"
 
