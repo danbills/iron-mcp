@@ -2,7 +2,7 @@
 
 All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://semver.org); before 1.0, a minor version may break the API, and such changes are listed under **Breaking**. Artifacts are on Maven Central as `io.github.danbills:iron-mcp-*`.
 
-## Unreleased
+## [0.13.0] — 2026-12-05
 
 ### Added
 
