@@ -51,21 +51,25 @@
 <div class="codehilite"><pre><span></span><code>scala-cli<span class="w"> </span>--power<span class="w"> </span>package<span class="w"> </span>GreetingServer.scala<span class="w"> </span>--native<span class="w"> </span>-o<span class="w"> </span>greeting-server
 </code></pre></div>
 
-<h2 id="connect-claude-code">Connect Claude Code</h2>
-<p>Add this entry to <code>.mcp.json</code> at the root of your Claude Code project. Replace the command with the absolute path to the executable you just built.</p>
-<div class="codehilite"><pre><span></span><code><span class="p">{</span>
-<span class="w">  </span><span class="nt">"mcpServers"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">    </span><span class="nt">"greeting"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
-<span class="w">      </span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"stdio"</span><span class="p">,</span>
-<span class="w">      </span><span class="nt">"command"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/absolute/path/to/greeting-server"</span><span class="p">,</span>
-<span class="w">      </span><span class="nt">"args"</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span>
-<span class="w">    </span><span class="p">}</span>
-<span class="w">  </span><span class="p">}</span>
-<span class="p">}</span>
+<h2 id="connect-your-coding-harness">Connect your coding harness</h2>
+<p>From the directory where you built <code>greeting-server</code>, run the command for the harness you have installed. Use the executable’s absolute path if you run the command from another directory.</p>
+<div class="codehilite"><pre><span></span><code><span class="c1"># Claude Code</span>
+claude<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>--scope<span class="w"> </span><span class="nb">local</span><span class="w"> </span>--transport<span class="w"> </span>stdio<span class="w"> </span>greeting<span class="w"> </span>--<span class="w"> </span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">/greeting-server"</span>
+
+<span class="c1"># Codex</span>
+codex<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>greeting<span class="w"> </span>--<span class="w"> </span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">/greeting-server"</span>
+
+<span class="c1"># Antigravity CLI</span>
+agy<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>--type<span class="w"> </span>stdio<span class="w"> </span>greeting<span class="w"> </span>--<span class="w"> </span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">/greeting-server"</span>
+
+<span class="c1"># Oh My Pi (project scope)</span>
+omp<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>greeting<span class="w"> </span>--local<span class="w"> </span>--<span class="w"> </span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">/greeting-server"</span>
+
+<span class="c1"># Gemini CLI (project scope)</span>
+gemini<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>--scope<span class="w"> </span>project<span class="w"> </span>--transport<span class="w"> </span>stdio<span class="w"> </span>greeting<span class="w"> </span><span class="s2">"</span><span class="nv">$PWD</span><span class="s2">/greeting-server"</span>
 </code></pre></div>
 
-<p>Start Claude Code in that project, approve the server if prompted, and check <code>/mcp</code>. Ask <strong>“Use the greeting tool to say hello to Halley twice.”</strong> The call returns a structured greeting. Claude Code needs its modern MCP runtime to negotiate <code>2026-07-28</code>. <a href="https://code.claude.com/docs/en/mcp">Claude Code MCP setup</a></p>
-<p>For another coding harness, register the same executable as a local stdio server with an empty argument list. The harness needs to support MCP <code>2026-07-28</code>. <a href="quickstart.html">Quickstart and protocol smoke test</a></p>
+<p>Open a fresh harness session and ask <strong>“Use the greeting tool to say hello to Halley twice.”</strong> In Claude Code, check the connection with <code>/mcp</code>. The server speaks MCP <code>2026-07-28</code> over stdio, so your installed harness needs to negotiate that revision. <a href="https://code.claude.com/docs/en/mcp">Claude Code MCP setup</a> · <a href="quickstart.html">Direct protocol smoke test</a></p>
 <h2 id="see-how-it-works">See how it works</h2>
 <ul>
 <li><a href="schema.html">Follow the schema macro</a> from Scala 3 mirrors and Iron constraints to JSON Schema.</li>

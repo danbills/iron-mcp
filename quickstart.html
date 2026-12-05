@@ -34,23 +34,15 @@ sbt<span class="w"> </span><span class="s2">"demoNative/nativeLink"</span>
 
 <p>Choose a host that speaks the server's <code>2026-07-28</code> revision. The repository's Inspector integration runs in the modern protocol era.</p>
 <h2 id="try-the-single-file-server">Try the single-file server</h2>
-<p><a href="index.html">Copy the complete Scala CLI server and Claude Code configuration</a>, or <a href="GreetingServer.scala">download the Scala source</a>.</p>
+<p><a href="index.html">Copy the complete Scala CLI server and harness install commands</a>, or <a href="GreetingServer.scala">download the Scala source</a>.</p>
 <p>You can also smoke-test the packaged binary directly. Send a <code>tools/list</code> request with the modern protocol metadata:</p>
 <div class="codehilite"><pre><span></span><code><span class="nb">printf</span><span class="w"> </span><span class="s1">'%s\n'</span><span class="w"> </span><span class="s1">'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>./greeting-server
 </code></pre></div>
 
 <p>Look for the <code>greet</code> tool with both <code>inputSchema</code> and <code>outputSchema</code>. A host can call it with <code>{"name":"Halley","times":2}</code>. Try <code>times: 11</code> and the refined decoder rejects it before your handler runs.</p>
 <p><a href="schema.html">See exactly what gets derived</a>.</p>
-<h2 id="register-the-binary-in-another-harness">Register the binary in another harness</h2>
-<p>For a harness that supports MCP <code>2026-07-28</code>, the local command is always the same executable. Add it using the harness's stdio settings or equivalent command:</p>
-<div class="codehilite"><pre><span></span><code><span class="c1"># Codex</span>
-codex<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>greeting<span class="w"> </span>--<span class="w"> </span>/absolute/path/to/greeting-server
-
-<span class="c1"># Antigravity CLI</span>
-agy<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>--type<span class="w"> </span>stdio<span class="w"> </span>greeting<span class="w"> </span>--<span class="w"> </span>/absolute/path/to/greeting-server
-</code></pre></div>
-
-<p>The commands register the executable. Whether it connects depends on the protocol revision your installed harness negotiates. For <a href="index.html#connect-claude-code">Claude Code's project JSON</a>, use the configuration on the home page.</p></main>
+<h2 id="register-the-binary">Register the binary</h2>
+<p>Use the <a href="index.html#connect-your-coding-harness">install commands for your coding harness</a>. The same executable works as a local stdio command for clients that negotiate MCP <code>2026-07-28</code>.</p></main>
   </div>
 </body>
 </html>
