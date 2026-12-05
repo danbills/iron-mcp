@@ -33,39 +33,24 @@ sbt<span class="w"> </span><span class="s2">"demoNative/nativeLink"</span>
 </code></pre></div>
 
 <p>Choose a host that speaks the server's <code>2026-07-28</code> revision. The repository's Inspector integration runs in the modern protocol era.</p>
-<h2 id="write-the-greeting">Write the greeting</h2>
-<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nc">IO</span>
-<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">circe</span><span class="p">.{</span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">Encoder</span><span class="p">}</span>
-<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">*</span>
-<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="nn">circe</span><span class="p">.</span><span class="k">given</span>
-<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="nn">constraint</span><span class="p">.</span><span class="nn">all</span><span class="p">.</span><span class="n">*</span>
-<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">protocol</span><span class="p">.</span><span class="nc">Implementation</span>
-<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">schema</span><span class="p">.</span><span class="nc">JsonSchemaOf</span>
-<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">server</span><span class="p">.{</span><span class="nc">McpServer</span><span class="p">,</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">,</span><span class="w"> </span><span class="nc">ToolSet</span><span class="p">}</span>
-<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">transport</span><span class="p">.</span><span class="nc">Stdio</span>
-
-<span class="k">type</span><span class="w"> </span><span class="nc">Recipient</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">String</span><span class="w"> </span><span class="o">:|</span><span class="w"> </span><span class="p">(</span><span class="nc">Not</span><span class="p">[</span><span class="nc">Empty</span><span class="p">]</span><span class="w"> </span><span class="nc">DescribedAs</span><span class="w"> </span><span class="s">"Who to greet"</span><span class="p">)</span>
-<span class="k">type</span><span class="w"> </span><span class="nc">Repeats</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Int</span><span class="w"> </span><span class="o">:|</span><span class="w"> </span><span class="p">(</span><span class="nc">Interval</span><span class="p">.</span><span class="nc">Closed</span><span class="p">[</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">10</span><span class="p">]</span><span class="w"> </span><span class="nc">DescribedAs</span><span class="w"> </span><span class="s">"How many times"</span><span class="p">)</span>
-
-<span class="k">final</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">Greet</span><span class="p">(</span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="nc">Recipient</span><span class="p">,</span><span class="w"> </span><span class="n">times</span><span class="p">:</span><span class="w"> </span><span class="nc">Repeats</span><span class="p">)</span>
-<span class="w">    </span><span class="k">derives</span><span class="w"> </span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
-<span class="k">final</span><span class="w"> </span><span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">Greeting</span><span class="p">(</span><span class="n">message</span><span class="p">:</span><span class="w"> </span><span class="nc">String</span><span class="p">)</span>
-<span class="w">    </span><span class="k">derives</span><span class="w"> </span><span class="nc">Encoder</span><span class="p">.</span><span class="nc">AsObject</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
-
-<span class="kd">val</span><span class="w"> </span><span class="n">greet</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">[</span><span class="nc">Greet</span><span class="p">](</span><span class="s">"greet"</span><span class="p">,</span><span class="w"> </span><span class="s">"Say hello."</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">args</span><span class="w"> </span><span class="o">=&gt;</span>
-<span class="w">  </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="nc">Greeting</span><span class="p">(</span><span class="nc">List</span><span class="p">.</span><span class="n">fill</span><span class="p">(</span><span class="n">args</span><span class="p">.</span><span class="n">times</span><span class="p">)(</span><span class="s">s"Hello, </span><span class="si">${</span><span class="n">args</span><span class="p">.</span><span class="n">name</span><span class="si">}</span><span class="s">!"</span><span class="p">).</span><span class="n">mkString</span><span class="p">(</span><span class="s">" "</span><span class="p">)))</span>
-<span class="p">}</span>
-
-<span class="kd">val</span><span class="w"> </span><span class="n">server</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
-<span class="w">  </span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"greeting"</span><span class="p">,</span><span class="w"> </span><span class="s">"1"</span><span class="p">),</span>
-<span class="w">  </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">.</span><span class="n">of</span><span class="p">(</span><span class="n">greet</span><span class="p">))</span>
-<span class="p">)</span>
-
-<span class="kd">val</span><span class="w"> </span><span class="n">serve</span><span class="p">:</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">Unit</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Stdio</span><span class="p">.</span><span class="n">serve</span><span class="p">(</span><span class="n">server</span><span class="p">)</span>
+<h2 id="try-the-single-file-server">Try the single-file server</h2>
+<p><a href="index.html">Copy the complete Scala CLI server and Claude Code configuration</a>, or <a href="GreetingServer.scala">download the Scala source</a>.</p>
+<p>You can also smoke-test the packaged binary directly. Send a <code>tools/list</code> request with the modern protocol metadata:</p>
+<div class="codehilite"><pre><span></span><code><span class="nb">printf</span><span class="w"> </span><span class="s1">'%s\n'</span><span class="w"> </span><span class="s1">'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}'</span><span class="w"> </span><span class="p">|</span><span class="w"> </span>./greeting-server
 </code></pre></div>
 
-<p>Run <code>serve</code> from a Cats Effect <code>IOApp.Simple</code>. A host can discover the tool and call it with <code>{"name":"Halley","times":2}</code>. The result has both a textual representation and a structured <code>Greeting</code>. Try <code>times: 11</code> and the refined decoder rejects it before your handler runs.</p>
-<p><a href="schema.html">See exactly what gets derived</a>.</p></main>
+<p>Look for the <code>greet</code> tool with both <code>inputSchema</code> and <code>outputSchema</code>. A host can call it with <code>{"name":"Halley","times":2}</code>. Try <code>times: 11</code> and the refined decoder rejects it before your handler runs.</p>
+<p><a href="schema.html">See exactly what gets derived</a>.</p>
+<h2 id="register-the-binary-in-another-harness">Register the binary in another harness</h2>
+<p>For a harness that supports MCP <code>2026-07-28</code>, the local command is always the same executable. Add it using the harness's stdio settings or equivalent command:</p>
+<div class="codehilite"><pre><span></span><code><span class="c1"># Codex</span>
+codex<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>greeting<span class="w"> </span>--<span class="w"> </span>/absolute/path/to/greeting-server
+
+<span class="c1"># Antigravity CLI</span>
+agy<span class="w"> </span>mcp<span class="w"> </span>add<span class="w"> </span>--type<span class="w"> </span>stdio<span class="w"> </span>greeting<span class="w"> </span>--<span class="w"> </span>/absolute/path/to/greeting-server
+</code></pre></div>
+
+<p>The commands register the executable. Whether it connects depends on the protocol revision your installed harness negotiates. For <a href="index.html#connect-claude-code">Claude Code's project JSON</a>, use the configuration on the home page.</p></main>
   </div>
 </body>
 </html>

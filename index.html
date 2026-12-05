@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Your Scala types are the contract | iron-mcp</title>
+  <title>A Scala 3 MCP server in one file | iron-mcp</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body class="index">
@@ -14,17 +14,62 @@
   </header>
   <div class="layout">
     <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html" aria-current="page">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html">NASA, weather &amp; Free</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul></nav>
-    <main id="main"><h1 id="your-scala-types-are-the-contract">Your Scala types are the contract</h1>
-<p><strong>Build Model Context Protocol servers that make the most of Scala 3.</strong> Write a case class, give its fields real domain constraints, and derive what the host needs to call your tool. Then write the tool as a program you can run against NASA, a local fixture, or any interpreter you can dream up.</p>
-<p>iron-mcp is a standalone MCP implementation for Scala 3. It targets protocol revision <code>2026-07-28</code> and runs its core on the JVM and Scala Native. The wire model also cross-builds to Scala.js. Bring the protocol into an existing Cats Effect application, or start with a tiny stdio server.</p>
-<blockquote>
-<p>Change a type, and the next build changes the contract the host sees. That delightful little feedback loop is the reason iron-mcp exists.</p>
-</blockquote>
-<h2 id="start-here">Start here</h2>
+    <main id="main"><h1 id="a-scala-3-mcp-server-in-one-file">A Scala 3 MCP server in one file</h1>
+<div class="codehilite"><pre><span></span><code><span class="c1">//&gt; using scala "3.10.1"</span>
+<span class="c1">//&gt; using nativeVersion "0.5.12"</span>
+<span class="c1">//&gt; using dep "io.github.danbills:iron-mcp-core_native0.5_3:0.13.0"</span>
+
+<span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.{</span><span class="nc">IO</span><span class="p">,</span><span class="w"> </span><span class="nc">IOApp</span><span class="p">}</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">circe</span><span class="p">.{</span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">Encoder</span><span class="p">}</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="nn">circe</span><span class="p">.</span><span class="k">given</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="nn">constraint</span><span class="p">.</span><span class="nn">all</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">protocol</span><span class="p">.</span><span class="nc">Implementation</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">schema</span><span class="p">.</span><span class="nc">JsonSchemaOf</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">server</span><span class="p">.{</span><span class="nc">McpServer</span><span class="p">,</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">,</span><span class="w"> </span><span class="nc">ToolSet</span><span class="p">}</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">transport</span><span class="p">.</span><span class="nc">Stdio</span>
+
+<span class="k">type</span><span class="w"> </span><span class="nc">Name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">String</span><span class="w"> </span><span class="o">:|</span><span class="w"> </span><span class="p">(</span><span class="nc">Not</span><span class="p">[</span><span class="nc">Empty</span><span class="p">]</span><span class="w"> </span><span class="nc">DescribedAs</span><span class="w"> </span><span class="s">"Who to greet"</span><span class="p">)</span>
+<span class="k">type</span><span class="w"> </span><span class="nc">Times</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Int</span><span class="w"> </span><span class="o">:|</span><span class="w"> </span><span class="nc">Interval</span><span class="p">.</span><span class="nc">Closed</span><span class="p">[</span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="mi">10</span><span class="p">]</span>
+
+<span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">Greet</span><span class="p">(</span><span class="n">name</span><span class="p">:</span><span class="w"> </span><span class="nc">Name</span><span class="p">,</span><span class="w"> </span><span class="n">times</span><span class="p">:</span><span class="w"> </span><span class="nc">Times</span><span class="p">)</span><span class="w"> </span><span class="k">derives</span><span class="w"> </span><span class="nc">Decoder</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
+<span class="k">case</span><span class="w"> </span><span class="k">class</span><span class="w"> </span><span class="nc">Greeting</span><span class="p">(</span><span class="n">message</span><span class="p">:</span><span class="w"> </span><span class="nc">String</span><span class="p">)</span><span class="w"> </span><span class="k">derives</span><span class="w"> </span><span class="nc">Encoder</span><span class="p">.</span><span class="nc">AsObject</span><span class="p">,</span><span class="w"> </span><span class="nc">JsonSchemaOf</span>
+
+<span class="k">object</span><span class="w"> </span><span class="nc">GreetingServer</span><span class="w"> </span><span class="k">extends</span><span class="w"> </span><span class="nc">IOApp</span><span class="p">.</span><span class="nc">Simple</span><span class="p">:</span>
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">greet</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpTool</span><span class="p">[</span><span class="nc">Greet</span><span class="p">](</span><span class="s">"greet"</span><span class="p">,</span><span class="w"> </span><span class="s">"Greet someone one to ten times."</span><span class="p">)</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">args</span><span class="w"> </span><span class="o">=&gt;</span>
+<span class="w">    </span><span class="nc">IO</span><span class="p">.</span><span class="n">pure</span><span class="p">(</span><span class="nc">Greeting</span><span class="p">(</span><span class="nc">List</span><span class="p">.</span><span class="n">fill</span><span class="p">(</span><span class="n">args</span><span class="p">.</span><span class="n">times</span><span class="p">)(</span><span class="s">s"Hello, </span><span class="si">${</span><span class="n">args</span><span class="p">.</span><span class="n">name</span><span class="si">}</span><span class="s">!"</span><span class="p">).</span><span class="n">mkString</span><span class="p">(</span><span class="s">" "</span><span class="p">)))</span>
+<span class="w">  </span><span class="p">}</span>
+
+<span class="w">  </span><span class="kd">val</span><span class="w"> </span><span class="n">run</span><span class="p">:</span><span class="w"> </span><span class="nc">IO</span><span class="p">[</span><span class="nc">Unit</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Stdio</span><span class="p">.</span><span class="n">serve</span><span class="p">(</span>
+<span class="w">    </span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="nc">Implementation</span><span class="p">(</span><span class="s">"greeting"</span><span class="p">,</span><span class="w"> </span><span class="s">"1.0.0"</span><span class="p">),</span><span class="w"> </span><span class="n">tools</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">ToolSet</span><span class="p">.</span><span class="n">of</span><span class="p">(</span><span class="n">greet</span><span class="p">)))</span>
+<span class="w">  </span><span class="p">)</span>
+</code></pre></div>
+
+<p><a href="GreetingServer.scala">Download GreetingServer.scala</a></p>
+<h2 id="build-the-native-executable">Build the Native executable</h2>
+<p>With <a href="https://scala-cli.virtuslab.org/docs/install/">Scala CLI</a> and the <a href="https://scala-native.org/en/stable/user/setup.html">Scala Native toolchain</a> installed, save the file and run:</p>
+<div class="codehilite"><pre><span></span><code>scala-cli<span class="w"> </span>--power<span class="w"> </span>package<span class="w"> </span>GreetingServer.scala<span class="w"> </span>--native<span class="w"> </span>-o<span class="w"> </span>greeting-server
+</code></pre></div>
+
+<h2 id="connect-claude-code">Connect Claude Code</h2>
+<p>Add this entry to <code>.mcp.json</code> at the root of your Claude Code project. Replace the command with the absolute path to the executable you just built.</p>
+<div class="codehilite"><pre><span></span><code><span class="p">{</span>
+<span class="w">  </span><span class="nt">"mcpServers"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="nt">"greeting"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span>
+<span class="w">      </span><span class="nt">"type"</span><span class="p">:</span><span class="w"> </span><span class="s2">"stdio"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"command"</span><span class="p">:</span><span class="w"> </span><span class="s2">"/absolute/path/to/greeting-server"</span><span class="p">,</span>
+<span class="w">      </span><span class="nt">"args"</span><span class="p">:</span><span class="w"> </span><span class="p">[]</span>
+<span class="w">    </span><span class="p">}</span>
+<span class="w">  </span><span class="p">}</span>
+<span class="p">}</span>
+</code></pre></div>
+
+<p>Start Claude Code in that project, approve the server if prompted, and check <code>/mcp</code>. Ask <strong>“Use the greeting tool to say hello to Halley twice.”</strong> The call returns a structured greeting. Claude Code needs its modern MCP runtime to negotiate <code>2026-07-28</code>. <a href="https://code.claude.com/docs/en/mcp">Claude Code MCP setup</a></p>
+<p>For another coding harness, register the same executable as a local stdio server with an empty argument list. The harness needs to support MCP <code>2026-07-28</code>. <a href="quickstart.html">Quickstart and protocol smoke test</a></p>
+<h2 id="see-how-it-works">See how it works</h2>
 <ul>
-<li><a href="quickstart.html">Run your first server</a> and see a typed greeting become an MCP tool.</li>
 <li><a href="schema.html">Follow the schema macro</a> from Scala 3 mirrors and Iron constraints to JSON Schema.</li>
-<li><a href="examples.html">Explore the examples</a> with real NASA imagery, weather forecasts, and offline Free interpreters.</li>
+<li><a href="examples.html">Explore NASA and weather</a> to see Cats Free run the same typed program against live HTTP or an offline interpreter.</li>
 </ul>
 <h2 id="go-further">Go further</h2>
 <p>Publish a workflow with <a href="mcp-skills.html">Skills over MCP</a>, put an interactive <a href="mcp-apps.html">MCP App</a> in front of a tool, or checkpoint a long-running <a href="tasks-extension.html">Task</a>. For authenticated services, follow the <a href="oauth21-and-stepup.html">OAuth and step-up guide</a> or run the <a href="keycloak-realm.html">Keycloak example</a>.</p>
