@@ -2,6 +2,10 @@ package ironmcp
 package auth
 
 import cats.effect.{IO, Ref}
+import ironmcp.client.{McpClient, McpClientError}
+import ironmcp.http.McpHttpClient
+import ironmcp.skills.{McpSkills, SkillCatalog, SkillsClient}
+import org.http4s.client.Client
 import io.circe.{Decoder, Json, parser}
 import io.circe.syntax.*
 import io.github.iltotore.iron.autoRefine
@@ -201,3 +205,48 @@ class McpAuthServerSuite extends CatsEffectSuite:
     yield
       assertEquals(view.status, Status.Ok)
       assertEquals(other.status, Status.Unauthorized)
+
+  test("protected Skills manifests and files use the same policy over HTTP"):
+    IO.blocking(java.nio.file.Files.createTempDirectory("iron-mcp-auth-skill")).flatMap { path =>
+      val markdown = path.resolve("SKILL.md")
+      val resourceUri: ironmcp.protocol.Uri = "skill://example/SKILL.md"
+      val skillPolicy = policy.resource("skill://example/", Access.Scopes(Set("reports:read")))
+      IO.blocking {
+        val _ = java.nio.file.Files.writeString(markdown, "---\nname: example\ndescription: An example\n---\nInstructions.\n")
+      }.flatMap { _ =>
+        SkillCatalog.load[IO]("example" -> path).flatMap { catalog =>
+          val routes = McpAuthServer.routesFor(hsValidator, config.copy(policy = skillPolicy)) { (_, caller) =>
+            val interpreter = catalog.forCaller[IO](uri => skillPolicy.allows(Target.Resource(uri), Some(caller)))
+            IO.pure(Right(McpSkills.server(serverFor(Some(caller)), interpreter)))
+          }
+          def client(scope: String) =
+            val headers = Headers(Header.Raw(CIString("Authorization"), s"Bearer ${hs(claims(scope = scope))}"))
+            McpClient[IO](McpHttpClient.transport(Client.fromHttpApp(routes.orNotFound), Uri.unsafeFromString(audience), IO.pure(headers), _ => IO.unit))
+          for
+            denied <- client("other")
+            allowed <- client("reports:read")
+            discovery <- allowed.discover
+            hidden <- SkillsClient(denied).list()
+            missing <- SkillsClient(denied).get(resourceUri).attempt
+            deniedRead <- denied.readResource(resourceUri).attempt
+            listed <- SkillsClient(allowed).list()
+            entry <- SkillsClient(allowed).get(resourceUri)
+            read <- allowed.readResource(resourceUri)
+          yield
+            assert(SkillsClient.supported(discovery))
+            assertEquals(hidden.skills, Nil)
+            missing match
+              case Left(McpClientError.Rpc(error)) => assertEquals(error.code.code, -32602)
+              case other => fail(s"Expected an invalid params error, got $other")
+            deniedRead match
+              case Left(error: McpClientError.Http) => assertEquals(error.status, 403)
+              case other => fail(s"Expected a forbidden read, got $other")
+            assertEquals(listed.skills, List(entry.skill))
+            assertEquals(listed.cacheScope, CacheScope.`private`)
+            assert(read.isInstanceOf[ReadResourceResult])
+        }
+      }.guarantee(IO.blocking {
+        val _ = java.nio.file.Files.deleteIfExists(markdown)
+        java.nio.file.Files.delete(path)
+      })
+    }

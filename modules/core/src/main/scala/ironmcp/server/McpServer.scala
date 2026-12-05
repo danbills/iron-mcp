@@ -32,6 +32,8 @@ final class McpServer[F[_]](
     val onUnhandled: Option[OnUnhandled[F]] = None
 )(using F: Applicative[F]) extends ServerHandler[F]:
 
+  import McpServer.{checkVersion, withParams}
+
   /** Capabilities are derived from the providers, never declared separately —
     * a server cannot advertise tools it has no way to serve.
     */
@@ -79,7 +81,7 @@ final class McpServer[F[_]](
   private def dispatch(method: Method, params: Option[Json], emit: NotificationSink[F]): F[Either[JsonRpcError, Json]] =
     method match
       case Method.Discover =>
-        withParams[DiscoverParams](params) { request =>
+        withParams[F, DiscoverParams](params) { request =>
           checkVersion(request._meta).traverse { _ =>
             F.pure(
               DiscoverResult(
@@ -98,53 +100,53 @@ final class McpServer[F[_]](
 
       case Method.ToolsList =>
         served(tools, "tools") { provider =>
-          withParams[ListToolsParams](params)(request => guarded(request._meta)(provider.list(request).map(_.asJson)))
+          withParams[F, ListToolsParams](params)(request => guarded(request._meta)(provider.list(request).map(_.asJson)))
         }
 
       case Method.ToolsCall =>
         served(tools, "tools") { provider =>
-          withParams[CallToolParams](params) { request =>
+          withParams[F, CallToolParams](params) { request =>
             guarded(request._meta)(provider.callEmitting(request, Emit(request._meta, emit)).map(orInput[CallToolResult]))
           }
         }
 
       case Method.ResourcesList =>
         served(resources, "resources") { provider =>
-          withParams[ListResourcesParams](params)(request => guarded(request._meta)(provider.list(request).map(_.asJson)))
+          withParams[F, ListResourcesParams](params)(request => guarded(request._meta)(provider.list(request).map(_.asJson)))
         }
 
       case Method.ResourceTemplatesList =>
         served(resources, "resources") { provider =>
-          withParams[ListResourcesParams](params) { request =>
+          withParams[F, ListResourcesParams](params) { request =>
             guarded(request._meta)(provider.templates(request).map(_.asJson))
           }
         }
 
       case Method.ResourcesRead =>
         served(resources, "resources") { provider =>
-          withParams[ReadResourceParams](params)(request => guarded(request._meta)(provider.read(request).map(orInput[ReadResourceResult])))
+          withParams[F, ReadResourceParams](params)(request => guarded(request._meta)(provider.read(request).map(orInput[ReadResourceResult])))
         }
 
       case Method.PromptsList =>
         served(prompts, "prompts") { provider =>
-          withParams[ListPromptsParams](params)(request => guarded(request._meta)(provider.list(request).map(_.asJson)))
+          withParams[F, ListPromptsParams](params)(request => guarded(request._meta)(provider.list(request).map(_.asJson)))
         }
 
       case Method.PromptsGet =>
         served(prompts, "prompts") { provider =>
-          withParams[GetPromptParams](params)(request => guarded(request._meta)(provider.get(request).map(orInput[GetPromptResult])))
+          withParams[F, GetPromptParams](params)(request => guarded(request._meta)(provider.get(request).map(orInput[GetPromptResult])))
         }
 
       case Method.CompletionComplete =>
         served(completions, "completions") { provider =>
-          withParams[CompleteParams](params) { request =>
+          withParams[F, CompleteParams](params) { request =>
             guarded(request._meta)(provider.complete(request).map(_.asJson))
           }
         }
 
       case Method.SubscriptionsListen =>
         served(subscriptions, "subscriptions") { provider =>
-          withParams[SubscriptionsListenParams](params) { request =>
+          withParams[F, SubscriptionsListenParams](params) { request =>
             guarded(request._meta)(provider.listen(request).map(_.asJson))
           }
         }
@@ -175,9 +177,15 @@ final class McpServer[F[_]](
           Left(JsonRpcError(ErrorCode.MethodNotFound, s"this server does not serve $capability".assumeNonEmpty))
         )
 
-  private def withParams[P: Decoder](params: Option[Json])(
+  private def guarded(meta: RequestMeta)(run: => F[Json]): F[Either[JsonRpcError, Json]] =
+    checkVersion(meta) match
+      case Left(error) => F.pure(Left(error))
+      case Right(_)    => run.map(Right(_))
+
+object McpServer:
+  private[ironmcp] def withParams[F[_], P: Decoder](params: Option[Json])(
       run: P => F[Either[JsonRpcError, Json]]
-  ): F[Either[JsonRpcError, Json]] =
+  )(using F: Applicative[F]): F[Either[JsonRpcError, Json]] =
     params.getOrElse(Json.obj()).as[P] match
       case Right(decoded) => run(decoded)
       case Left(failure) =>
@@ -188,7 +196,7 @@ final class McpServer[F[_]](
   /** Every request carries the version envelope; a mismatch is `-32022` with
     * the supported list attached, exactly as the spec prescribes.
     */
-  private def checkVersion(meta: RequestMeta): Either[JsonRpcError, Unit] =
+  private[ironmcp] def checkVersion(meta: RequestMeta): Either[JsonRpcError, Unit] =
     if meta.protocolVersion == (LatestProtocolVersion: String) then Right(())
     else
       Left(
@@ -203,11 +211,6 @@ final class McpServer[F[_]](
           )
         )
       )
-
-  private def guarded(meta: RequestMeta)(run: => F[Json]): F[Either[JsonRpcError, Json]] =
-    checkVersion(meta) match
-      case Left(error) => F.pure(Left(error))
-      case Right(_)    => run.map(Right(_))
 
 /** Raised by a provider to answer with a specific JSON-RPC error, such as
   * `-32002` for a resource that does not exist. Tools should not raise it: a

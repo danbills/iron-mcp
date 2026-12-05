@@ -14,11 +14,34 @@ import ironmcp.protocol.*
 object Wire:
 
   def encode(message: JsonRpcMessage): String =
-    val json = message.asJson.deepDropNullValues
+    val raw = message.asJson
+    val cleaned = raw.deepDropNullValues
+    val json = message match
+      case JsonRpcMessage.Success(_, result) =>
+        cleaned.mapObject(obj => obj("result").fold(obj)(output => obj.add("result", restoreFrontmatter(result, output))))
+      case _ => cleaned
     message match
       // JSON-RPC 2.0: an error whose request id could not be read still carries "id": null, which dropping nulls removed
       case JsonRpcMessage.Failure(None, _) => json.mapObject(_.add("id", Json.Null)).noSpaces
       case _                               => json.noSpaces
+
+  /** Skills carry verbatim YAML rendered as JSON, including explicit nulls. */
+  private def restoreFrontmatter(raw: Json, cleaned: Json): Json =
+    def restore(entry: Json, output: Json): Json =
+      entry.hcursor.downField("frontmatter").focus.fold(output) { value =>
+        output.mapObject(_.add("frontmatter", value))
+      }
+
+    cleaned.mapObject { result =>
+      val single = raw.hcursor.downField("skill").focus.fold(result) { entry =>
+        result("skill").fold(result)(output => result.add("skill", restore(entry, output)))
+      }
+      val originals = raw.hcursor.downField("skills").focus.flatMap(_.asArray)
+      (originals, single("skills").flatMap(_.asArray)) match
+        case (Some(entries), Some(outputs)) =>
+          single.add("skills", Json.fromValues(entries.zip(outputs).map(restore)))
+        case _ => single
+    }
 
   def decode(raw: String): Either[JsonRpcError, JsonRpcMessage] =
     parser.parse(raw) match

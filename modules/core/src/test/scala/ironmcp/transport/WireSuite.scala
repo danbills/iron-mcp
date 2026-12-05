@@ -49,3 +49,18 @@ class WireSuite extends CatsEffectSuite:
         assertEquals(lines.size, 1)
         assertEquals(parse(lines.head).flatMap(_.hcursor.downField("error").get[Int]("code")), Right(-32700))
       }
+
+  test("skill manifest frontmatter retains explicit nulls"):
+    val frontmatter = Json.obj("custom" -> Json.Null)
+    val entry = Json.obj("frontmatter" -> frontmatter, "_meta" -> Json.Null)
+    val expected = Json.obj("frontmatter" -> frontmatter)
+    val id = RequestId.Num(1)
+    val single = JsonRpcMessage.Success(id, Json.obj("skill" -> entry))
+    val listing = JsonRpcMessage.Success(id, Json.obj("skills" -> Json.arr(entry)))
+    assertEquals(Wire.decode(Wire.encode(single)), Right(JsonRpcMessage.Success(id, Json.obj("skill" -> expected))))
+    assertEquals(Wire.decode(Wire.encode(listing)), Right(JsonRpcMessage.Success(id, Json.obj("skills" -> Json.arr(expected)))))
+
+  test("ordinary results still omit null fields"):
+    val id = RequestId.Num(1)
+    val message = JsonRpcMessage.Success(id, Json.obj("optional" -> Json.Null))
+    assertEquals(Wire.decode(Wire.encode(message)), Right(JsonRpcMessage.Success(id, Json.obj())))

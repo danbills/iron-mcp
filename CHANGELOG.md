@@ -2,6 +2,12 @@
 
 All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://semver.org); before 1.0, a minor version may break the API, and such changes are listed under **Breaking**. Artifacts are on Maven Central as `io.github.danbills:iron-mcp-*`.
 
+## Unreleased
+
+### Added
+
+- **`iron-mcp-skills`** publishes static Agent Skills on JVM and Scala Native via SEP-2640. It provides a typed catalog algebra, paginated discovery, manifest lookup, and file reads with SHA-256 manifests.
+
 ## [0.12.0] — 2026-11-22
 
 ### Added

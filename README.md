@@ -312,6 +312,13 @@ default (`403` otherwise, against DNS rebinding), and bodies over 4 MiB are
 refused unread. `McpHttp.routesFor(config)(request => ...)` builds the server per
 request, which is how an access token's claims reach the tools.
 
+### Skills over MCP
+
+Publish static Agent Skills with the optional `iron-mcp-skills` module on JVM
+and Scala Native. Register directories at startup, then serve their manifests
+through `skills/list` and `skills/get` and their files through `resources/read`.
+See the [Skills guide](docs/in/mcp-skills.md).
+
 ### MCP Apps
 
 `iron-mcp-apps` (JVM and Scala Native) links a tool to an HTML View that
