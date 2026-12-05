@@ -1,0 +1,21 @@
+@startuml
+skinparam backgroundColor #F5F7FF
+skinparam shadowing false
+skinparam defaultFontColor #172647
+skinparam defaultFontName sans-serif
+skinparam rectangleBorderColor #526897
+skinparam rectangleBackgroundColor #FFFFFF
+skinparam ArrowColor #38569C
+left to right direction
+rectangle "Typed MCP input" as Args
+rectangle "Free[Op, A]\ndescribes domain operations" as Program #DFE9FF
+rectangle "HTTP interpreter\nOp ~> IO" as Http #DDF4EB
+rectangle "Fixture interpreter\nOp ~> Either" as Test #FFF1DD
+rectangle "NASA or NWS" as Api
+rectangle "Offline assertions" as Assert
+Args --> Program
+Program --> Http : foldMap
+Program --> Test : foldMap
+Http --> Api
+Test --> Assert
+@enduml

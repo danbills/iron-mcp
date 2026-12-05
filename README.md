@@ -4,6 +4,9 @@ A **Model Context Protocol server** for Scala 3 — protocol revision
 **2026-07-28**, written from the specification with no Java SDK, no Jackson,
 and no reflection anywhere. Cross-builds to the JVM and **Scala Native**.
 
+[Read the documentation](https://danbills.github.io/iron-mcp/) for a quickstart,
+a walkthrough of schema derivation, and the NASA and weather examples.
+
 ```scala
 type Recipient = String :| (Not[Empty] DescribedAs "Who to greet")
 type Repeats   = Int :| (Interval.Closed[1, 10] DescribedAs "How many times")

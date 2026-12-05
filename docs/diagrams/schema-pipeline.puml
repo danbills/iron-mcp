@@ -1,0 +1,20 @@
+@startuml
+skinparam monochrome false
+skinparam backgroundColor #F5F7FF
+skinparam shadowing false
+skinparam defaultFontColor #172647
+skinparam defaultFontName sans-serif
+skinparam rectangleBorderColor #526897
+skinparam rectangleBackgroundColor #FFFFFF
+skinparam ArrowColor #38569C
+left to right direction
+rectangle "Scala 3 case class\nand Iron field types" as Types
+rectangle "Mirror derivation\n+ quoted constraint macro" as Derive #DFE9FF
+rectangle "tools/list\nJSON Schema" as Schema
+rectangle "Circe refined decoder" as Decode #DDF4EB
+rectangle "Tool handler\nrefined domain values" as Tool
+Types --> Derive
+Derive --> Schema
+Types --> Decode
+Decode --> Tool : validated call
+@enduml
