@@ -52,8 +52,8 @@ nav a[aria-current] { border-color: var(--blue); background: var(--wash); color:
 main { min-width: 0; overflow-wrap: anywhere; }
 h1, h2, h3 { font-family: Georgia, serif; line-height: 1.12; text-wrap: balance; }
 h1 { font-size: clamp(2.3rem, 5vw, 4.3rem); letter-spacing: -.055em; margin: .35rem 0 1.4rem; }
-.index main h1 { max-width: 12ch; font-size: clamp(3rem, 8vw, 6.5rem); }
-.index main > p:first-of-type { font-size: 1.2rem; }
+.index main h1 { font-size: clamp(1.8rem, 4vw, 3.2rem); margin-bottom: .8rem; }
+.index main > .codehilite:first-of-type { margin-top: 0; }
 h2 { font-size: 2rem; margin: 2.1rem 0 .75rem; letter-spacing: -.025em; }
 h3 { font-size: 1.45rem; margin: 1.65rem 0 .65rem; }
 p, li { max-width: 74ch; }
@@ -75,6 +75,7 @@ th, td { padding: .45rem .7rem; border: 1px solid var(--line); text-align: left;
 th { background: var(--wash); }
 @media (max-width: 700px) {
   .layout { grid-template-columns: minmax(0, 1fr); gap: 1.3rem; padding-top: 1rem; }
+  .index main { grid-row: 1; }
   nav { position: static; border-bottom: 1px solid var(--line); }
   nav ul { display: flex; flex-wrap: wrap; gap: .25rem; margin-bottom: .8rem; }
   nav a { border-left: 0; }

@@ -87,6 +87,7 @@ def main():
     for slug in labels:
         (OUTPUT / f"{slug}.html").write_text(render(slug, labels))
     shutil.copytree(ROOT / "docs/images", OUTPUT / "images", dirs_exist_ok=True)
+    shutil.copyfile(ROOT / "docs/examples/GreetingServer.scala", OUTPUT / "GreetingServer.scala")
     styles = (Path(__file__).with_name("styles.css")).read_text()
     colors = HtmlFormatter(style="friendly").get_style_defs(".codehilite")
     (OUTPUT / "styles.css").write_text(f"{colors}\n{styles}")

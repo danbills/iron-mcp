@@ -1,16 +1,46 @@
-# Your Scala types are the contract
+# A Scala 3 MCP server in one file
 
-**Build Model Context Protocol servers that make the most of Scala 3.** Write a case class, give its fields real domain constraints, and derive what the host needs to call your tool. Then write the tool as a program you can run against NASA, a local fixture, or any interpreter you can dream up.
+```scala mdoc:passthrough
+val example = java.nio.file.Files.readString(java.nio.file.Path.of("docs/examples/GreetingServer.scala"))
+println("```scala")
+print(example)
+println("```")
+```
 
-iron-mcp is a standalone MCP implementation for Scala 3. It targets protocol revision `2026-07-28` and runs its core on the JVM and Scala Native. The wire model also cross-builds to Scala.js. Bring the protocol into an existing Cats Effect application, or start with a tiny stdio server.
+[Download GreetingServer.scala](GreetingServer.scala)
 
-> Change a type, and the next build changes the contract the host sees. That delightful little feedback loop is the reason iron-mcp exists.
+## Build the Native executable
 
-## Start here
+With [Scala CLI](https://scala-cli.virtuslab.org/docs/install/) and the [Scala Native toolchain](https://scala-native.org/en/stable/user/setup.html) installed, save the file and run:
 
-- [Run your first server](quickstart.md) and see a typed greeting become an MCP tool.
+```sh
+scala-cli --power package GreetingServer.scala --native -o greeting-server
+```
+
+## Connect Claude Code
+
+Add this entry to `.mcp.json` at the root of your Claude Code project. Replace the command with the absolute path to the executable you just built.
+
+```json
+{
+  "mcpServers": {
+    "greeting": {
+      "type": "stdio",
+      "command": "/absolute/path/to/greeting-server",
+      "args": []
+    }
+  }
+}
+```
+
+Start Claude Code in that project, approve the server if prompted, and check `/mcp`. Ask **“Use the greeting tool to say hello to Halley twice.”** The call returns a structured greeting. Claude Code needs its modern MCP runtime to negotiate `2026-07-28`. [Claude Code MCP setup](https://code.claude.com/docs/en/mcp)
+
+For another coding harness, register the same executable as a local stdio server with an empty argument list. The harness needs to support MCP `2026-07-28`. [Quickstart and protocol smoke test](quickstart.md)
+
+## See how it works
+
 - [Follow the schema macro](schema.md) from Scala 3 mirrors and Iron constraints to JSON Schema.
-- [Explore the examples](examples.md) with real NASA imagery, weather forecasts, and offline Free interpreters.
+- [Explore NASA and weather](examples.md) to see Cats Free run the same typed program against live HTTP or an offline interpreter.
 
 ## Go further
 

@@ -27,39 +27,30 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_me
 
 Choose a host that speaks the server's `2026-07-28` revision. The repository's Inspector integration runs in the modern protocol era.
 
-## Write the greeting
+## Try the single-file server
 
-```scala
-import cats.effect.IO
-import io.circe.{Decoder, Encoder}
-import io.github.iltotore.iron.*
-import io.github.iltotore.iron.circe.given
-import io.github.iltotore.iron.constraint.all.*
-import ironmcp.protocol.Implementation
-import ironmcp.schema.JsonSchemaOf
-import ironmcp.server.{McpServer, McpTool, ToolSet}
-import ironmcp.transport.Stdio
+[Copy the complete Scala CLI server and Claude Code configuration](index.md), or [download the Scala source](GreetingServer.scala).
 
-type Recipient = String :| (Not[Empty] DescribedAs "Who to greet")
-type Repeats = Int :| (Interval.Closed[1, 10] DescribedAs "How many times")
+You can also smoke-test the packaged binary directly. Send a `tools/list` request with the modern protocol metadata:
 
-final case class Greet(name: Recipient, times: Repeats)
-    derives Decoder, JsonSchemaOf
-final case class Greeting(message: String)
-    derives Encoder.AsObject, JsonSchemaOf
-
-val greet = McpTool[Greet]("greet", "Say hello.") { args =>
-  IO.pure(Greeting(List.fill(args.times)(s"Hello, ${args.name}!").mkString(" ")))
-}
-
-val server = McpServer[IO](
-  Implementation("greeting", "1"),
-  tools = Some(ToolSet.of(greet))
-)
-
-val serve: IO[Unit] = Stdio.serve(server)
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' | ./greeting-server
 ```
 
-Run `serve` from a Cats Effect `IOApp.Simple`. A host can discover the tool and call it with `{"name":"Halley","times":2}`. The result has both a textual representation and a structured `Greeting`. Try `times: 11` and the refined decoder rejects it before your handler runs.
+Look for the `greet` tool with both `inputSchema` and `outputSchema`. A host can call it with `{"name":"Halley","times":2}`. Try `times: 11` and the refined decoder rejects it before your handler runs.
 
 [See exactly what gets derived](schema.md).
+
+## Register the binary in another harness
+
+For a harness that supports MCP `2026-07-28`, the local command is always the same executable. Add it using the harness's stdio settings or equivalent command:
+
+```sh
+# Codex
+codex mcp add greeting -- /absolute/path/to/greeting-server
+
+# Antigravity CLI
+agy mcp add --type stdio greeting -- /absolute/path/to/greeting-server
+```
+
+The commands register the executable. Whether it connects depends on the protocol revision your installed harness negotiates. For [Claude Code's project JSON](index.md#connect-claude-code), use the configuration on the home page.
