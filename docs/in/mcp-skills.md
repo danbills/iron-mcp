@@ -6,6 +6,7 @@ ends in the name declared in its `SKILL.md`.
 
 ```scala mdoc:compile-only
 import cats.effect.IO
+import io.github.iltotore.iron.autoRefine
 import ironmcp.protocol.Implementation
 import ironmcp.server.McpServer
 import ironmcp.skills.*

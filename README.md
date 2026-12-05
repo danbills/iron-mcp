@@ -317,7 +317,7 @@ request, which is how an access token's claims reach the tools.
 Publish static Agent Skills with the optional `iron-mcp-skills` module on JVM
 and Scala Native. Register directories at startup, then serve their manifests
 through `skills/list` and `skills/get` and their files through `resources/read`.
-See the [Skills guide](docs/in/mcp-skills.md).
+See the [Skills guide](docs/out/mcp-skills.md).
 
 ### MCP Apps
 
