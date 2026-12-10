@@ -2,6 +2,20 @@
 
 All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://semver.org); before 1.0, a minor version may break the API, and such changes are listed under **Breaking**. Artifacts are on Maven Central as `io.github.danbills:iron-mcp-*`.
 
+## [0.14.0] — 2026-12-10
+
+### Breaking
+
+- Protocol and Apps model fields use stricter Iron refinements for numbers, Base64, JSON objects, elicitation schemas, UI URIs, and host capabilities. Consumers constructing these values from runtime data must refine and handle validation failures. Task timestamps use `Iso8601Timestamp`.
+- JSON-RPC rejects requests with an explicit null ID and responses containing both a result and an error. HTTP validates POST content types and MCP headers, including on notifications.
+
+### Fixed
+
+- Wire codecs fill in defaults, omit absent optional fields, and preserve explicit nulls within payloads.
+- Tool names accept dots (SEP-986), and schema derivation includes item limits for constrained collections.
+- Task routes validate request metadata and protocol versions, expired tasks are hidden on lookup, and the polling client handles result types, polling intervals, and request IDs correctly.
+- Missing client capabilities return JSON-RPC error `-32021`. OAuth and DPoP validation, protected-resource metadata, and Apps metadata handling better match their specifications.
+
 ## [0.13.0] — 2026-12-05
 
 ### Added
@@ -163,7 +177,9 @@ Both `ext-auth` extensions (OAuth Client Credentials, Enterprise-Managed Authori
 
 First release: the MCP 2026-07-28 protocol on a cross-platform Scala 3 core (JVM and Scala Native), with JSON Schema derived at compile time from Iron constraints, and the stdio transport.
 
-[Unreleased]: https://github.com/danbills/iron-mcp/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/danbills/iron-mcp/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/danbills/iron-mcp/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/danbills/iron-mcp/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/danbills/iron-mcp/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/danbills/iron-mcp/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/danbills/iron-mcp/compare/v0.9.0...v0.10.0
