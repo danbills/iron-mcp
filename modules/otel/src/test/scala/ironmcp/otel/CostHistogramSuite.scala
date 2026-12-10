@@ -17,7 +17,7 @@ class CostHistogramSuite extends FunSuite:
     val text = "1234" // 4 chars -> 1 token
     val result = CallToolResult(content = List(
       ContentBlock.Text(text),
-      ContentBlock.Image("base64data", "image/png")
+      ContentBlock.Image("YWJjZA==", "image/png")
     ))
     assertEquals(CostHistogram.toolResultTokens(result), 1L)
 

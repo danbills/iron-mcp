@@ -11,7 +11,7 @@ extension (result: CallToolResult)
   def structuredAs[A: Decoder]: Decoder.Result[A] =
     result.structuredContent
       .toRight(DecodingFailure("the result has no structuredContent", Nil))
-      .flatMap(_.as[A])
+      .flatMap(obj => Json.fromJsonObject(obj).as[A])
 
   /** The text blocks, joined by newlines. */
   def textContent: String =

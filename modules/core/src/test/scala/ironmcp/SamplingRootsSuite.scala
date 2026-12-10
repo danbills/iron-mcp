@@ -52,7 +52,7 @@ class SamplingRootsSuite extends CatsEffectSuite:
     assertEquals(json.hcursor.get[String]("method"), Right("sampling/createMessage"))
     assertEquals(json.hcursor.downField("params").get[String]("includeContext"), Right("thisServer"))
     assertEquals(json.hcursor.downField("params").downField("messages").downArray.downField("content").get[String]("type"), Right("text"))
-    assertEquals(json.as[InputRequest].map(_.params.as[CreateMessageParams].map(_.maxTokens)), Right(Right(10)))
+    assertEquals(json.as[InputRequest].map(_.params.map(_.as[CreateMessageParams].map(_.maxTokens: Int))), Right(Some(Right(10))))
     val result = parse("""{"role":"assistant","content":{"type":"text","text":"ok"},"model":"qwen","stopReason":"endTurn"}""").fold(fail("the result is not JSON", _), identity)
     assertEquals(result.as[CreateMessageResult].map(_.model: String), Right("qwen"))
     assertEquals(Wire.json(InputRequest.listRoots.asJson), """{"method":"roots/list","params":{}}""")
@@ -75,7 +75,7 @@ class SamplingRootsSuite extends CatsEffectSuite:
       seen   <- asked.get
     yield
       assertEquals(text(result), "Summary: Cats are liquid.")
-      assertEquals(seen.map(_.maxTokens), List(50))
+      assertEquals(seen.map(_.maxTokens: Int), List(50))
       assertEquals(seen.flatMap(_.messages).map(_.content), List(ContentBlock.Text("Summarize cats in one line.")))
 
   test("a tool lists the client's roots"):
@@ -85,12 +85,22 @@ class SamplingRootsSuite extends CatsEffectSuite:
       result <- c.callToolGathering("workspace")
     yield assertEquals(text(result), "iron-mcp, file:///tmp")
 
-  test("a client without a sampling handler gets a tool error instead of a question"):
+  test("a client without a sampling handler gets -32021 instead of a question"):
     for
       c      <- McpClient[IO](ClientTransport.inProcess(server), handlers = InputHandlers.roots[IO](IO.pure(Nil)))
-      result <- c.callTool("summarize", JsonObject("topic" -> "cats".asJson))
+      result <- c.callTool("summarize", JsonObject("topic" -> "cats".asJson)).attempt
     yield result match
-      case r: CallToolResult =>
-        assertEquals(r.isError, Some(true))
-        assert(text(r).contains("sampling"), text(r))
+      case Left(McpClientError.Rpc(err)) =>
+        assertEquals(err.code, ErrorCode.MissingRequiredClientCapability)
+        assert((err.message: String).contains("sampling"), err.message)
+      case other => fail(s"unexpected $other")
+
+  test("a client without a roots handler gets -32021 instead of a question"):
+    for
+      c      <- McpClient[IO](ClientTransport.inProcess(server))
+      result <- c.callTool("workspace").attempt
+    yield result match
+      case Left(McpClientError.Rpc(err)) =>
+        assertEquals(err.code, ErrorCode.MissingRequiredClientCapability)
+        assert((err.message: String).contains("roots"), err.message)
       case other => fail(s"unexpected $other")

@@ -52,10 +52,10 @@ final case class Resource(
     description: Option[NonEmptyString] = None,
     mimeType: Option[MimeType] = None,
     annotations: Option[Annotations] = None,
-    size: Option[Long] = None,
+    size: Option[NonNegativeLong] = None,
     icons: Option[List[Icon]] = None,
     _meta: Option[MetaObject] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 /** Content blocks are a union tagged by a `type` field, which no derivation
   * scheme produces, so the codec is written out. Everything it delegates to is

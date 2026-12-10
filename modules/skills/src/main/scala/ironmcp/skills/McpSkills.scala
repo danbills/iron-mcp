@@ -15,8 +15,13 @@ object McpSkills:
   private[skills] val listMethod = "skills/list"
   private[skills] val getMethod = "skills/get"
 
-  private final case class ListParams(_meta: RequestMeta, cursor: Option[Cursor] = None) derives Codec.AsObject
-  private final case class GetParams(_meta: RequestMeta, uri: Uri) derives Codec.AsObject
+  private final case class ListParams(_meta: RequestMeta, cursor: Option[Cursor] = None)
+  private object ListParams:
+    given Codec.AsObject[ListParams] = skillsCodec[ListParams]
+
+  private final case class GetParams(_meta: RequestMeta, uri: Uri)
+  private object GetParams:
+    given Codec.AsObject[GetParams] = skillsCodec[GetParams]
 
   /** Owns the skill:// namespace. Caller-dependent interpreters use private caching. */
   def server[F[_]](

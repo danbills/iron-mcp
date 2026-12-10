@@ -195,13 +195,15 @@ object IdJagIssuer:
     def refuse(error: String, detail: String, status: Status = Status.BadRequest): F[Outcome] =
       Async[F].pure(Outcome.Refused(status, error, detail))
 
-    def audit(now: Long, ok: Boolean, reason: String, detail: Option[String], client: Option[String], id: Option[TokenClaims], resource: Option[String], requested: Set[String], granted: Set[String], jti: Option[String]) =
+    def audit(nowMillis: Long, ok: Boolean, reason: String, detail: Option[String], client: Option[String], id: Option[TokenClaims], resource: Option[String], requested: Set[String], granted: Set[String], jti: Option[String]) =
       config.audit.record(
-        AuthEvent(now, ok, reason, detail, "token-exchange", s"resource:${resource.getOrElse("-")}", id.flatMap(_.sub), client, Some(config.ssoIssuer), jti, None, requested, granted)
+        AuthEvent(nowMillis, ok, reason, detail, "token-exchange", s"resource:${resource.getOrElse("-")}", id.flatMap(_.sub), client, Some(config.ssoIssuer), jti, None, requested, granted)
       )
 
     val requested = form.get("scope").fold(Set.empty[String])(_.split(' ').filter(_.nonEmpty).toSet)
-    Async[F].realTime.map(_.toSeconds).flatMap { now =>
+    Async[F].realTime.flatMap { nowTime =>
+      val now       = nowTime.toSeconds
+      val nowMillis = nowTime.toMillis
       val shape =
         if !form.get("grant_type").contains(EnterpriseAuth.TokenExchange) then Some("unsupported_grant_type" -> s"grant_type ${form.getOrElse("grant_type", "")}")
         else if !form.get("requested_token_type").contains(EnterpriseAuth.IdJagType) then Some("invalid_request" -> "requested_token_type is not id-jag")
@@ -213,11 +215,11 @@ object IdJagIssuer:
       config.clients.authenticate(form, headers).flatMap {
         case Left(failure) =>
           val status = if failure.error == "invalid_client" then Status.Unauthorized else Status.BadRequest
-          audit(now, false, failure.error, Some(failure.detail), None, None, form.get("resource"), requested, Set.empty, None) *> refuse(failure.error, failure.detail, status)
+          audit(nowMillis, false, failure.error, Some(failure.detail), None, None, form.get("resource"), requested, Set.empty, None) *> refuse(failure.error, failure.detail, status)
         case Right(client) =>
           shape match
             case Some((error, detail)) =>
-              audit(now, false, error, Some(detail), Some(client), None, form.get("resource"), requested, Set.empty, None) *> refuse(error, detail)
+              audit(nowMillis, false, error, Some(detail), Some(client), None, form.get("resource"), requested, Set.empty, None) *> refuse(error, detail)
             case None =>
               val validator = TokenValidator.jwks[F](
                 config.ssoKeys,
@@ -225,20 +227,20 @@ object IdJagIssuer:
               )
               validator.validate(form("subject_token")).flatMap {
                 case Left(e) =>
-                  audit(now, false, "invalid_grant", Some(s"subject token: ${e.description}"), Some(client), None, form.get("resource"), requested, Set.empty, None) *>
+                  audit(nowMillis, false, "invalid_grant", Some(s"subject token: ${e.description}"), Some(client), None, form.get("resource"), requested, Set.empty, None) *>
                     refuse("invalid_grant", e.description)
                 case Right(id) if id.aud.size > 1 && !id.claim[String]("azp").contains(client) =>
-                  audit(now, false, "invalid_grant", Some("subject token: several audiences and azp is not the client"), Some(client), Some(id), form.get("resource"), requested, Set.empty, None) *>
+                  audit(nowMillis, false, "invalid_grant", Some("subject token: several audiences and azp is not the client"), Some(client), Some(id), form.get("resource"), requested, Set.empty, None) *>
                     refuse("invalid_grant", "azp")
                 case Right(id) if id.sub.isEmpty =>
                   refuse("invalid_grant", "the ID token has no sub")
                 case Right(id) =>
                   config.policy.decide(Request(id, client, form("audience"), form.get("resource"), requested, now)).flatMap {
                     case Decision.Deny(error, reason) =>
-                      audit(now, false, error, Some(reason), Some(client), Some(id), form.get("resource"), requested, Set.empty, None) *> refuse(error, reason)
+                      audit(nowMillis, false, error, Some(reason), Some(client), Some(id), form.get("resource"), requested, Set.empty, None) *> refuse(error, reason)
                     case Decision.Grant(resource, scopes, clientIdAtServer) =>
                       mint(config, id, form("audience"), resource, scopes, clientIdAtServer, now).flatMap { case (jag, jti) =>
-                        audit(now, true, "ok", None, Some(client), Some(id), Some(resource), requested, scopes, Some(jti)).as(
+                        audit(nowMillis, true, "ok", None, Some(client), Some(id), Some(resource), requested, scopes, Some(jti)).as(
                           Outcome.Issued(
                             TokenResponse(
                               access_token = jag,
@@ -301,6 +303,11 @@ object IdJagIssuer:
     def json(status: Status, body: Json) =
       Response[F](status).withEntity(body).withContentType(`Content-Type`(MediaType.application.json)).putHeaders(noStore)
     val jwksUri = config.tokenEndpoint.stripSuffix(tokenPath) + jwksPath
+    val issuerPath = scala.util.Try(new java.net.URI(config.issuer)).toOption
+      .flatMap(u => Option(u.getRawPath))
+      .map(_.stripSuffix("/"))
+      .filter(_.nonEmpty)
+    val metadataPaths = Set("/.well-known/oauth-authorization-server") ++ issuerPath.map(p => s"/.well-known/oauth-authorization-server$p")
     HttpRoutes.of[F] {
       case req if req.method == Method.POST && req.uri.path.renderString == tokenPath =>
         val isForm = req.contentType.exists(_.mediaType == MediaType.application.`x-www-form-urlencoded`)
@@ -325,7 +332,7 @@ object IdJagIssuer:
           }
       case req if req.method == Method.GET && req.uri.path.renderString == jwksPath =>
         Async[F].pure(config.signer.jwks.fold(e => json(Status.InternalServerError, Json.obj("error" -> e.asJson)), k => json(Status.Ok, k.asJson).putHeaders(`Cache-Control`(CacheDirective.`max-age`(5.minutes)))))
-      case req if req.method == Method.GET && req.uri.path.renderString == "/.well-known/oauth-authorization-server" =>
+      case req if req.method == Method.GET && metadataPaths.contains(req.uri.path.renderString) =>
         Async[F].pure(json(Status.Ok, metadata(config, jwksUri)))
     }
 

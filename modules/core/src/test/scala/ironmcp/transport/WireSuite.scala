@@ -3,9 +3,11 @@ package transport
 
 import cats.effect.IO
 import fs2.Stream
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import io.circe.parser.parse
+import io.circe.syntax.*
 import io.github.iltotore.iron.autoRefine
+import ironmcp.client.{ClientTransport, InputHandlers, McpClient}
 import ironmcp.protocol.*
 import ironmcp.server.McpServer
 import munit.CatsEffectSuite
@@ -19,6 +21,16 @@ class WireSuite extends CatsEffectSuite:
         assertEquals(error.code, ErrorCode.InvalidRequest)
         assert(error.data.exists(_.isString), error.toString)
       case Right(other) => fail(s"decoded: $other")
+
+  test("a request with null id or a response with both result and error is -32600"):
+    List(
+      """{"jsonrpc":"2.0","id":null,"method":"ping"}""",
+      """{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32600,"message":"bad"}}"""
+    ).foreach { raw =>
+      Wire.decode(raw) match
+        case Left(error)  => assertEquals(error.code, ErrorCode.InvalidRequest, raw)
+        case Right(other) => fail(s"decoded $raw as $other")
+    }
 
   test("an error before the id is known is answered against a null id"):
     val line = Wire.errorResponse(JsonRpcError(ErrorCode.ParseError, "bad"))
@@ -50,17 +62,50 @@ class WireSuite extends CatsEffectSuite:
         assertEquals(parse(lines.head).flatMap(_.hcursor.downField("error").get[Int]("code")), Right(-32700))
       }
 
-  test("skill manifest frontmatter retains explicit nulls"):
-    val frontmatter = Json.obj("custom" -> Json.Null)
-    val entry = Json.obj("frontmatter" -> frontmatter, "_meta" -> Json.Null)
-    val expected = Json.obj("frontmatter" -> frontmatter)
-    val id = RequestId.Num(1)
-    val single = JsonRpcMessage.Success(id, Json.obj("skill" -> entry))
-    val listing = JsonRpcMessage.Success(id, Json.obj("skills" -> Json.arr(entry)))
-    assertEquals(Wire.decode(Wire.encode(single)), Right(JsonRpcMessage.Success(id, Json.obj("skill" -> expected))))
-    assertEquals(Wire.decode(Wire.encode(listing)), Right(JsonRpcMessage.Success(id, Json.obj("skills" -> Json.arr(expected)))))
+  test("Wire.encode preserves intentional nulls in user payloads while protocol models omit None fields"):
+    val id      = RequestId.Num(1)
+    val metaKey: MetaKey = "custom"
+    val meta    = RequestMeta(LatestProtocolVersion, ClientCapabilities.none, extra = Map(metaKey -> Json.Null))
+    val callReq = JsonRpcMessage.Request(
+      id,
+      "tools/call",
+      Some(CallToolParams("echo", meta, arguments = Some(JsonObject("value" -> Json.Null))).asJson)
+    )
+    val callWire = parse(Wire.encode(callReq)).fold(fail("not JSON", _), identity).hcursor
+    assertEquals(callWire.downField("params").downField("arguments").downField("value").focus, Some(Json.Null))
+    assertEquals(callWire.downField("params").downField("_meta").downField("custom").focus, Some(Json.Null))
+    assertEquals(callWire.downField("params").downField("requestState").focus, None)
 
-  test("ordinary results still omit null fields"):
-    val id = RequestId.Num(1)
-    val message = JsonRpcMessage.Success(id, Json.obj("optional" -> Json.Null))
-    assertEquals(Wire.decode(Wire.encode(message)), Right(JsonRpcMessage.Success(id, Json.obj())))
+    val toolRes = JsonRpcMessage.Success(
+      id,
+      CallToolResult(
+        List(ContentBlock.Text("ok")),
+        structuredContent = Some(JsonObject("nested" -> Json.Null)),
+        _meta = Some(ResultMeta(extra = Map(metaKey -> Json.Null)))
+      ).asJson
+    )
+    val resWire = parse(Wire.encode(toolRes)).fold(fail("not JSON", _), identity).hcursor
+    assertEquals(resWire.downField("result").downField("structuredContent").downField("nested").focus, Some(Json.Null))
+    assertEquals(resWire.downField("result").downField("_meta").downField("custom").focus, Some(Json.Null))
+    assertEquals(resWire.downField("result").downField("isError").focus, None)
+
+    val errMsg = JsonRpcMessage.Failure(
+      Some(id),
+      JsonRpcError(ErrorCode.InvalidParams, "bad", Some(Json.obj("detail" -> Json.Null)))
+    )
+    val errWire = parse(Wire.encode(errMsg)).fold(fail("not JSON", _), identity).hcursor
+    assertEquals(errWire.downField("error").downField("data").downField("detail").focus, Some(Json.Null))
+
+    val elicitRes = JsonRpcMessage.Success(id, ElicitResult(ElicitAction.Accept, Some(JsonObject("note" -> Json.Null))).asJson)
+    val elicitWire = parse(Wire.encode(elicitRes)).fold(fail("not JSON", _), identity).hcursor
+    assertEquals(elicitWire.downField("result").downField("content").downField("note").focus, Some(Json.Null))
+
+  test("McpClient.answer preserves explicit nulls in ElicitResult.content"):
+    val transport = new ClientTransport[IO]:
+      def request(message: JsonRpcMessage.Request)     = IO.pure(JsonRpcMessage.Success(message.id, Json.obj()))
+      def notify(message: JsonRpcMessage.Notification) = IO.unit
+    val handlers = InputHandlers.elicitation[IO](_ => IO.pure(ElicitResult(ElicitAction.Accept, Some(JsonObject("note" -> Json.Null)))))
+    for
+      client <- McpClient[IO](transport, handlers = handlers)
+      answer <- client.answer("form", InputRequest.elicit(ElicitFormParams("hi", ObjectSchema.empty)).asJson)
+    yield assertEquals(answer.hcursor.downField("content").downField("note").focus, Some(Json.Null))

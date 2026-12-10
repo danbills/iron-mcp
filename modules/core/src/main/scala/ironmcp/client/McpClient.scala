@@ -178,13 +178,13 @@ final class McpClient[F[_]] private (
       case Left(failure) => F.raiseError(McpClientError.Malformed(s"input request '$key': ${failure.getMessage}"))
       case Right(InputRequest(method, params)) =>
         def decoded[P: Decoder]: F[P] =
-          F.fromEither(params.as[P].leftMap(f => McpClientError.Malformed(s"input request '$key': ${f.getMessage}")))
+          F.fromEither(params.getOrElse(Json.obj()).as[P].leftMap(f => McpClientError.Malformed(s"input request '$key': ${f.getMessage}")))
         val answered: Option[F[Json]] = (method: String) match
           case "elicitation/create"     => handlers.elicitation.map(h => decoded[ElicitFormParams].flatMap(h).map(_.asJson))
           case "sampling/createMessage" => handlers.sampling.map(h => decoded[CreateMessageParams].flatMap(h).map(_.asJson))
           case "roots/list"             => handlers.roots.map(_.map(roots => ListRootsResult(roots).asJson))
           case _                        => None
-        answered.fold(F.raiseError(McpClientError.UnsupportedInputRequest(key, method)))(_.map(_.deepDropNullValues))
+        answered.getOrElse(F.raiseError(McpClientError.UnsupportedInputRequest(key, method)))
 
   private def page(cursor: Option[String]): JsonObject = JsonObject.fromIterable(cursor.map("cursor" -> _.asJson))
 

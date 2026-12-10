@@ -10,23 +10,23 @@ final case class ToolAnnotations(
     destructiveHint: Option[Boolean] = None,
     idempotentHint: Option[Boolean] = None,
     openWorldHint: Option[Boolean] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class Tool(
     name: ToolName,
     inputSchema: ObjectSchema,
     title: Option[NonEmptyString] = None,
     description: Option[NonEmptyString] = None,
-    outputSchema: Option[JsonObject] = None,
+    outputSchema: Option[ObjectSchema] = None,
     annotations: Option[ToolAnnotations] = None,
     icons: Option[List[Icon]] = None,
     _meta: Option[MetaObject] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class ListToolsParams(
     _meta: RequestMeta,
     cursor: Option[Cursor] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class ListToolsResult(
     tools: List[Tool],
@@ -35,7 +35,7 @@ final case class ListToolsResult(
     nextCursor: Option[Cursor] = None,
     resultType: ResultType = ResultType.Complete,
     _meta: Option[ResultMeta] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class CallToolParams(
     name: ToolName,
@@ -43,21 +43,21 @@ final case class CallToolParams(
     arguments: Option[JsonObject] = None,
     requestState: Option[String] = None,
     inputResponses: Option[Map[String, Json]] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class CallToolResult(
     content: List[ContentBlock],
-    structuredContent: Option[Json] = None,
+    structuredContent: Option[JsonObject] = None,
     isError: Option[Boolean] = None,
     resultType: ResultType = ResultType.Complete,
     _meta: Option[ResultMeta] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 object CallToolResult:
   def text(value: String): CallToolResult =
     CallToolResult(content = List(ContentBlock.Text(value)), isError = Some(false))
 
-  def structured(value: String, json: Json): CallToolResult =
+  def structured(value: String, json: JsonObject): CallToolResult =
     CallToolResult(
       content = List(ContentBlock.Text(value)),
       structuredContent = Some(json),

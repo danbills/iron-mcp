@@ -5,8 +5,11 @@ import cats.effect.{Async, Ref, Sync}
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.circe.*
+import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.circe.parser.parse as parseJson
 import io.circe.syntax.*
+import io.github.iltotore.iron.*
+import io.github.iltotore.iron.constraint.all.*
 import ironmcp.protocol.ElicitAction
 import ironmcp.server.{Elicit, Interaction, ToolContext}
 import org.http4s.*
@@ -22,8 +25,16 @@ import javax.crypto.spec.{GCMParameterSpec, SecretKeySpec}
 import scala.concurrent.duration.*
 
 /** A user's token for a third-party API, as kept by the MCP server. */
-final case class StoredToken(accessToken: String, refreshToken: Option[String], expiresAt: Option[Long], scopes: Set[String]) derives Codec.AsObject:
+final case class StoredToken(accessToken: String, refreshToken: Option[String], expiresAt: Option[Long], scopes: Set[String]):
   override def toString = s"StoredToken(***, ${refreshToken.fold("no refresh")(_ => "***")}, $expiresAt, $scopes)"
+
+object StoredToken:
+  private given Configuration = Configuration.default.withDefaults
+  given Codec.AsObject[StoredToken] =
+    Codec.AsObject.from(
+      ConfiguredDecoder.derived[StoredToken],
+      ConfiguredEncoder.derived[StoredToken].mapJsonObject(_.filter(!_._2.isNull))
+    )
 
 /** Who a stored token belongs to: an MCP user, by issuer and subject. */
 final case class Owner(issuer: String, subject: String):
@@ -172,7 +183,13 @@ final class DownstreamAuth[F[_]] private (
             if declined then F.raiseError(new IllegalStateException(s"sign-in to ${api.name} was declined"))
             else
               ticket(owner).map { (id, url) =>
-                ctx.ask(s"$StatePrefix${api.name}")(SignInKey -> Elicit.url(s"Sign in to ${api.name} so this tool can act for you there.", url, id))
+                ctx.ask(s"$StatePrefix${api.name}")(
+                  SignInKey -> Elicit.url(
+                    s"Sign in to ${api.name} so this tool can act for you there.".refineUnsafe,
+                    url.refineUnsafe,
+                    id.refineUnsafe
+                  )
+                )
               }
         }
 
@@ -302,13 +319,13 @@ final class DownstreamAuth[F[_]] private (
     vault.put(owner, api.name, token).as(token)
 
   private def page(status: Status, message: String): F[Response[F]] =
-    val escaped = message.flatMap {
-      case '<' => "&lt;"; case '>' => "&gt;"; case '&' => "&amp;"; case '"' => "&quot;"; case c => c.toString
+    def escapeHtml(s: String): String = s.flatMap {
+      case '<' => "&lt;"; case '>' => "&gt;"; case '&' => "&amp;"; case '"' => "&quot;"; case '\'' => "&#39;"; case c => c.toString
     }
     F.pure(
       hardened(
         Response[F](status)
-          .withEntity(s"""<!doctype html><meta charset="utf-8"><title>${api.name}</title><p>$escaped</p>""")
+          .withEntity(s"""<!doctype html><meta charset="utf-8"><title>${escapeHtml(api.name)}</title><p>${escapeHtml(message)}</p>""")
           .withContentType(`Content-Type`(MediaType.text.html, Charset.`UTF-8`))
       )
     )

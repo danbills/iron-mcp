@@ -3,6 +3,8 @@ package ironmcp.apps.view
 import cats.effect.std.Dispatcher
 import cats.effect.{Async, Resource}
 import cats.syntax.all.*
+import io.github.iltotore.iron.*
+import ironmcp.protocol.NonNegativeIntC
 import org.scalajs.dom
 
 import scala.scalajs.js
@@ -28,29 +30,41 @@ object AutoResize:
         .make(F.delay {
           val html      = dom.document.documentElement.asInstanceOf[dom.HTMLElement]
           var scheduled = false
+          var rafHandle = Option.empty[Int]
+          var disposed  = false
           var last      = (0, 0)
 
           def measure(): Unit =
-            if !scheduled then
+            if !disposed && !scheduled then
               scheduled = true
-              dom.window.requestAnimationFrame { (_: Double) =>
+              val handle = dom.window.requestAnimationFrame { (_: Double) =>
                 scheduled = false
-                val original = html.style.height
-                html.style.height = "max-content"
-                val height = math.ceil(html.getBoundingClientRect().height).toInt
-                html.style.height = original
-                val width = math.ceil(dom.window.innerWidth.toDouble).toInt
-                if (width, height) != last then
-                  last = (width, height)
-                  dispatcher.unsafeRunAndForget(view.sendSizeChanged(Some(width), Some(height)))
+                rafHandle = None
+                if !disposed then
+                  val original = html.style.height
+                  html.style.height = "max-content"
+                  val height = math.max(0, math.ceil(html.getBoundingClientRect().height).toInt)
+                  html.style.height = original
+                  val width = math.max(0, math.ceil(dom.window.innerWidth.toDouble).toInt)
+                  if (width, height) != last then
+                    last = (width, height)
+                    dispatcher.unsafeRunAndForget(
+                      view.sendSizeChanged(width.refineOption[NonNegativeIntC], height.refineOption[NonNegativeIntC])
+                    )
               }
-              ()
+              if scheduled then rafHandle = Some(handle)
 
           measure()
           val observer = new dom.ResizeObserver((_: js.Array[dom.ResizeObserverEntry], _: dom.ResizeObserver) => measure())
           observer.observe(html)
-          observer.observe(dom.document.body)
-          observer
-        })(observer => F.delay(observer.disconnect()))
+          if dom.document.body != null then observer.observe(dom.document.body)
+          () => {
+            disposed = true
+            observer.disconnect()
+            rafHandle.foreach(dom.window.cancelAnimationFrame)
+            rafHandle = None
+            scheduled = false
+          }
+        })(cleanup => F.delay(cleanup()))
         .void
     }

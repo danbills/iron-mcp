@@ -18,6 +18,15 @@ import scala.quoted.*
 private[schema] object ConstraintSchemaMacros:
 
   def instanceOf[C: Type](using Quotes): Expr[ConstraintSchema[C]] =
+    val keywords = Expr(keywordsJson[C](isArray = false))
+    '{ ConstraintSchema.fromJson[C]($keywords) }
+
+  def instanceOfFor[A: Type, C: Type](using Quotes): Expr[ConstraintSchemaFor[A, C]] =
+    import quotes.reflect.*
+    val keywords = Expr(keywordsJson[C](isArray = isArrayType(TypeRepr.of[A])))
+    '{ ConstraintSchemaFor.fromJson[A, C]($keywords) }
+
+  private def keywordsJson[C: Type](isArray: Boolean)(using Quotes): String =
     import quotes.reflect.*
     val constraint = TypeRepr.of[C]
     // Only the OUTERMOST DescribedAs becomes the field description. Iron's own
@@ -28,8 +37,14 @@ private[schema] object ConstraintSchemaMacros:
     // `Interval.Closed[1, 10]` still contributes its own readable message,
     // which is true and useful to a model.
     val description = describe(constraint).map(text => "description" -> text).toList
-    val keywords    = Expr(render(description ++ read(constraint)))
-    '{ ConstraintSchema.fromJson[C]($keywords) }
+    render(description ++ read(constraint, isArray))
+
+  private def isArrayType(using Quotes)(tpe: quotes.reflect.TypeRepr): Boolean =
+    import quotes.reflect.*
+    val dealiased = tpe.dealias
+    !(dealiased <:< TypeRepr.of[String]) &&
+    !(dealiased <:< TypeRepr.of[scala.collection.Map[?, ?]]) &&
+    (dealiased <:< TypeRepr.of[IterableOnce[?]] || dealiased.typeSymbol == defn.ArrayClass)
 
   /** The message on the outermost `DescribedAs`, if there is one. */
   private def describe(using Quotes)(tpe: quotes.reflect.TypeRepr): Option[String] =
@@ -45,13 +60,13 @@ private[schema] object ConstraintSchemaMacros:
   private def render(keywords: List[(String, String)]): String =
     keywords.map((key, value) => s""""$key":$value""").mkString("{", ",", "}")
 
-  private def read(using Quotes)(tpe: quotes.reflect.TypeRepr): List[(String, String)] =
+  private def read(using Quotes)(tpe: quotes.reflect.TypeRepr, isArray: Boolean): List[(String, String)] =
     import quotes.reflect.*
 
     tpe.dealias match
       // Conjunction: every keyword on both sides applies.
       case AndType(left, right) =>
-        merge(read(left), read(right))
+        merge(read(left, isArray), read(right, isArray))
 
       // Iron spells inclusive bounds as `Greater[V] | StrictEqual[V]`.
       case OrType(left, right) =>
@@ -65,7 +80,7 @@ private[schema] object ConstraintSchemaMacros:
       case AppliedType(constructor, args) =>
         constructor.typeSymbol.name match
           // Iron's human-readable wrapper; the meaning is underneath.
-          case "DescribedAs" => read(args.head)
+          case "DescribedAs" => read(args.head, isArray)
 
           case "Greater" => literal(args.head).map(v => List("exclusiveMinimum" -> v)).getOrElse(Nil)
           case "Less"    => literal(args.head).map(v => List("exclusiveMaximum" -> v)).getOrElse(Nil)
@@ -78,13 +93,14 @@ private[schema] object ConstraintSchemaMacros:
           case "Format"  => literal(args.head).map(v => List("format" -> v)).getOrElse(Nil)
 
           // A numeric constraint applied to the *length* of the value.
-          case "Length" => asLength(read(args.head))
+          case "Length" => asLength(read(args.head, isArray = false), isArray)
 
           // The only negation with a clean schema reading is "not empty".
           case "Not" =>
-            read(args.head) match
-              case keywords if keywords.contains("minLength" -> "0") && keywords.contains("maxLength" -> "0") =>
-                List("minLength" -> "1")
+            val (minKey, maxKey) = if isArray then ("minItems", "maxItems") else ("minLength", "maxLength")
+            read(args.head, isArray) match
+              case keywords if keywords.contains(minKey -> "0") && keywords.contains(maxKey -> "0") =>
+                List(minKey -> "1")
               case _ => Nil
 
           case _ => Nil
@@ -134,13 +150,14 @@ private[schema] object ConstraintSchemaMacros:
     }
     out.append('"').toString
 
-  private def asLength(keywords: List[(String, String)]): List[(String, String)] =
+  private def asLength(keywords: List[(String, String)], isArray: Boolean): List[(String, String)] =
+    val (minKey, maxKey) = if isArray then ("minItems", "maxItems") else ("minLength", "maxLength")
     keywords.flatMap {
-      case ("minimum", value)          => List("minLength" -> value)
-      case ("maximum", value)          => List("maxLength" -> value)
-      case ("exclusiveMinimum", value) => List("minLength" -> shift(value, 1))
-      case ("exclusiveMaximum", value) => List("maxLength" -> shift(value, -1))
-      case ("const", value)            => List("minLength" -> value, "maxLength" -> value)
+      case ("minimum", value)          => List(minKey -> value)
+      case ("maximum", value)          => List(maxKey -> value)
+      case ("exclusiveMinimum", value) => List(minKey -> shift(value, 1))
+      case ("exclusiveMaximum", value) => List(maxKey -> shift(value, -1))
+      case ("const", value)            => List(minKey -> value, maxKey -> value)
       case other                       => List(other)
     }
 

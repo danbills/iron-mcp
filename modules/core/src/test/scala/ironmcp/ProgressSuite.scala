@@ -45,7 +45,7 @@ class ProgressSuite extends CatsEffectSuite:
         case other             => fail(s"unexpected $other")
       assertEquals(got.map(p => (p.progress: Double)), List(1.0, 2.0, 3.0))
       assertEquals(got.map(_.progressToken).distinct, List(ProgressToken.Text("job-1")))
-      assertEquals(got.flatMap(_.total).distinct, List(3.0))
+      assertEquals(got.flatMap(_.total).map(t => t: Double).distinct, List(3.0))
       assertEquals(got.flatMap(_.message).map(m => m: String).last, "step 3 of 3")
 
   test("without a progressToken the tool runs and emits nothing"):

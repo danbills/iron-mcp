@@ -13,9 +13,9 @@ final case class ResourceTemplate(
     annotations: Option[Annotations] = None,
     icons: Option[List[Icon]] = None,
     _meta: Option[MetaObject] = None
-) derives Codec.AsObject
+) derives WireCodec
 
-final case class ListResourcesParams(_meta: RequestMeta, cursor: Option[Cursor] = None) derives Codec.AsObject
+final case class ListResourcesParams(_meta: RequestMeta, cursor: Option[Cursor] = None) derives WireCodec
 
 final case class ListResourcesResult(
     resources: List[Resource],
@@ -24,7 +24,7 @@ final case class ListResourcesResult(
     nextCursor: Option[Cursor] = None,
     resultType: ResultType = ResultType.Complete,
     _meta: Option[ResultMeta] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class ListResourceTemplatesResult(
     resourceTemplates: List[ResourceTemplate],
@@ -33,14 +33,14 @@ final case class ListResourceTemplatesResult(
     nextCursor: Option[Cursor] = None,
     resultType: ResultType = ResultType.Complete,
     _meta: Option[ResultMeta] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class ReadResourceParams(
     uri: Uri,
     _meta: RequestMeta,
     requestState: Option[String] = None,
     inputResponses: Option[Map[String, Json]] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class ReadResourceResult(
     contents: List[ResourceContents],
@@ -48,4 +48,4 @@ final case class ReadResourceResult(
     cacheScope: CacheScope,
     resultType: ResultType = ResultType.Complete,
     _meta: Option[ResultMeta] = None
-) derives Codec.AsObject
+) derives WireCodec

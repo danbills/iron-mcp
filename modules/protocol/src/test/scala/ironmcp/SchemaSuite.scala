@@ -60,6 +60,53 @@ class SchemaSuite extends FunSuite:
     assertEquals(properties.downField("short").get[Int]("minLength"), Right(2))
     assertEquals(properties.downField("capped").get[Int]("maxLength"), Right(8))
     assertEquals(properties.downField("short").get[Int]("minimum").isLeft, true)
+    assertEquals(properties.downField("short").get[Int]("minItems").isLeft, true)
+    assertEquals(properties.downField("capped").get[Int]("maxItems").isLeft, true)
+
+  final case class CollectionBounds(
+      nonEmptyList: List[NonEmptyString] :| Not[Empty],
+      boundedList: List[Int] :| (MinLength[2] & MaxLength[5]),
+      fixedList: List[Int] :| FixedLength[3],
+      openList: List[Int] :| Length[Interval.Open[1, 5]],
+      nonEmptySeq: Seq[String] :| Not[Empty],
+      minVec: Vector[Int] :| MinLength[2],
+      maxSet: Set[String] :| MaxLength[4],
+      nonEmptyArray: Array[Int] :| Not[Empty]
+  ) derives JsonSchemaOf
+
+  test("Not[Empty] and Length constraints on collections emit minItems/maxItems, not minLength/maxLength"):
+    val props = summon[JsonSchemaOf[CollectionBounds]].schema.hcursor.downField("properties")
+
+    val nonEmptyList = props.downField("nonEmptyList")
+    assertEquals(nonEmptyList.get[String]("type"), Right("array"))
+    assertEquals(nonEmptyList.get[Int]("minItems"), Right(1))
+    assert(nonEmptyList.get[Int]("minLength").isLeft)
+    assertEquals(nonEmptyList.downField("items").get[Int]("minLength"), Right(1))
+    assert(nonEmptyList.downField("items").get[Int]("minItems").isLeft)
+
+    val boundedList = props.downField("boundedList")
+    assertEquals(boundedList.get[Int]("minItems"), Right(2))
+    assertEquals(boundedList.get[Int]("maxItems"), Right(5))
+    assert(boundedList.get[Int]("minLength").isLeft)
+    assert(boundedList.get[Int]("maxLength").isLeft)
+
+    val fixedList = props.downField("fixedList")
+    assertEquals(fixedList.get[Int]("minItems"), Right(3))
+    assertEquals(fixedList.get[Int]("maxItems"), Right(3))
+    assert(fixedList.get[Int]("minLength").isLeft)
+
+    val openList = props.downField("openList")
+    assertEquals(openList.get[Int]("minItems"), Right(2))
+    assertEquals(openList.get[Int]("maxItems"), Right(4))
+
+    assertEquals(props.downField("nonEmptySeq").get[Int]("minItems"), Right(1))
+    assert(props.downField("nonEmptySeq").get[Int]("minLength").isLeft)
+    assertEquals(props.downField("minVec").get[Int]("minItems"), Right(2))
+    assert(props.downField("minVec").get[Int]("minLength").isLeft)
+    assertEquals(props.downField("maxSet").get[Int]("maxItems"), Right(4))
+    assert(props.downField("maxSet").get[Int]("maxLength").isLeft)
+    assertEquals(props.downField("nonEmptyArray").get[Int]("minItems"), Right(1))
+    assert(props.downField("nonEmptyArray").get[Int]("minLength").isLeft)
 
   final case class Exotic(value: Int :| Multiple[7]) derives JsonSchemaOf
 

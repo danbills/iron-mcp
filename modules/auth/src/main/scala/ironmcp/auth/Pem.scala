@@ -1,6 +1,7 @@
 package ironmcp
 package auth
 
+import java.nio.charset.StandardCharsets.UTF_8
 import java.security.spec.{PKCS8EncodedKeySpec, X509EncodedKeySpec}
 import java.security.{KeyFactory, PrivateKey, PublicKey}
 import java.util.Base64
@@ -40,7 +41,7 @@ object Pem:
 
   /** PEM text for a public key, for registering it with a server. */
   def encode(key: PublicKey): String =
-    val body = Base64.getMimeEncoder(64, "\n".getBytes).encodeToString(key.getEncoded)
+    val body = Base64.getMimeEncoder(64, "\n".getBytes(UTF_8)).encodeToString(key.getEncoded)
     s"-----BEGIN PUBLIC KEY-----\n$body\n-----END PUBLIC KEY-----\n"
 
   private def firstOf[A](attempt: String => A): Option[A] =

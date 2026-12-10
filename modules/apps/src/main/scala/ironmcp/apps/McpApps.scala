@@ -2,12 +2,15 @@ package ironmcp
 package apps
 
 import io.circe.*
+import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.circe.syntax.*
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
+import io.github.iltotore.iron.circe.given
 import io.github.iltotore.iron.constraint.all.*
 import ironmcp.protocol.*
 import ironmcp.server.McpTool
+import scala.deriving.Mirror
 
 /** MCP Apps (`io.modelcontextprotocol/ui`, Handbook §7.4): a tool names an
   * HTML View, served as a `ui://` resource, that an Apps-capable host renders
@@ -37,7 +40,29 @@ object McpApps:
       .flatMap(_.get(ExtensionId))
       .flatMap(_("mimeTypes"))
       .flatMap(_.asArray)
-      .exists(_.contains(Json.fromString(MimeType)))
+      .exists(_.exists(_.asString.exists(isMcpAppMimeType)))
+
+  private def isMcpAppMimeType(raw: String): Boolean =
+    raw.split(";").toList match
+      case media :: params if media.trim.equalsIgnoreCase("text/html") =>
+        params.exists { param =>
+          val eq = param.indexOf('=')
+          if eq <= 0 then false
+          else
+            val name   = param.substring(0, eq).trim
+            val rawVal = param.substring(eq + 1).trim
+            val value =
+              if rawVal.length >= 2 && rawVal.startsWith("\"") && rawVal.endsWith("\"") then
+                rawVal.substring(1, rawVal.length - 1)
+              else rawVal
+            name.equalsIgnoreCase("profile") && value.equalsIgnoreCase("mcp-app")
+        }
+      case _ => false
+
+  private[apps] def mergeUiMeta(existing: MetaObject, patch: Json): Json =
+    (existing.get(UiKey).flatMap(_.asObject), patch.asObject) match
+      case (Some(base), Some(over)) => Json.fromJsonObject(JsonObject.fromIterable(base.toIterable ++ over.toIterable))
+      case _                        => patch
 
   /** For `McpServer(extensions = Some(Map(McpApps.serverExtension)))`, to
     * announce Apps support in `server/discover`. Hosts do not require it: they
@@ -46,7 +71,8 @@ object McpApps:
   val serverExtension: (String, JsonObject) = ExtensionId -> JsonObject.empty
 
 /** `ui://...`: the scheme the extension reserves for Views. */
-type UiUri = String :| (StartWith["ui://"] DescribedAs "A View resource URI, starting with ui://")
+type UiUriC = Match["^ui://.+$"] DescribedAs "A View resource URI, starting with ui://"
+type UiUri  = String :| UiUriC
 
 /** Who may call a tool. `App` alone keeps it from the model: the host lets
   * only the View call it.
@@ -67,18 +93,32 @@ object Visibility:
     case other   => Left(s"not a visibility: $other")
   }
 
+private[apps] val appsCodecConfig: Configuration = Configuration.default.withDefaults
+
+private[apps] inline def appsCodec[A](using Mirror.ProductOf[A]): Codec.AsObject[A] =
+  Codec.AsObject.from(
+    ConfiguredDecoder.derived[A](using appsCodecConfig),
+    ConfiguredEncoder.derived[A](using appsCodecConfig).mapJsonObject(_.filter(!_._2.isNull))
+  )
+
 /** `_meta.ui` on a tool. */
-final case class UiToolMeta(resourceUri: Option[String] = None, visibility: Option[List[Visibility]] = None) derives Codec.AsObject
+final case class UiToolMeta(resourceUri: Option[UiUri] = None, visibility: Option[List[Visibility]] = None)
+
+object UiToolMeta:
+  given Codec.AsObject[UiToolMeta] = appsCodec[UiToolMeta]
 
 /** Which origins a View may reach. Each list left out means none: the default
   * sandbox allows no network access.
   */
 final case class UiCsp(
-    connectDomains: Option[List[String]] = None,
-    resourceDomains: Option[List[String]] = None,
-    frameDomains: Option[List[String]] = None,
-    baseUriDomains: Option[List[String]] = None
-) derives Codec.AsObject
+    connectDomains: Option[List[NonEmptyString]] = None,
+    resourceDomains: Option[List[NonEmptyString]] = None,
+    frameDomains: Option[List[NonEmptyString]] = None,
+    baseUriDomains: Option[List[NonEmptyString]] = None
+)
+
+object UiCsp:
+  given Codec.AsObject[UiCsp] = appsCodec[UiCsp]
 
 /** Browser features a View asks the host to grant its iframe (the iframe's
   * `allow` attribute). Each present field is a request; the host decides.
@@ -88,9 +128,11 @@ final case class UiPermissions(
     microphone: Option[JsonObject] = None,
     geolocation: Option[JsonObject] = None,
     clipboardWrite: Option[JsonObject] = None
-) derives Codec.AsObject
+)
 
 object UiPermissions:
+  given Codec.AsObject[UiPermissions] = appsCodec[UiPermissions]
+
   private val requested = Some(JsonObject.empty)
   val camera: UiPermissions         = UiPermissions(camera = requested)
   val microphone: UiPermissions     = UiPermissions(microphone = requested)
@@ -108,18 +150,22 @@ object UiPermissions:
 final case class UiResourceMeta(
     csp: Option[UiCsp] = None,
     permissions: Option[UiPermissions] = None,
-    domain: Option[String] = None,
+    domain: Option[NonEmptyString] = None,
     prefersBorder: Option[Boolean] = None
-) derives Codec.AsObject
+)
+
+object UiResourceMeta:
+  given Codec.AsObject[UiResourceMeta] = appsCodec[UiResourceMeta]
 
 extension [F[_]](tool: McpTool[F])
   /** Links the tool to the View at `resourceUri`. With no `visibility`, the
     * host's default applies: both the model and the View may call it.
     */
   def withUi(resourceUri: UiUri, visibility: Visibility*): McpTool[F] =
-    val ui = UiToolMeta(Some(resourceUri), Option.when(visibility.nonEmpty)(visibility.toList.distinct))
-    val meta = tool.definition._meta.getOrElse(MetaObject.empty) ++ Map(
-      McpApps.UiKey                -> ui.asJson.deepDropNullValues,
+    val existing = tool.definition._meta.getOrElse(MetaObject.empty)
+    val ui       = UiToolMeta(Some(resourceUri), Option.when(visibility.nonEmpty)(visibility.toList.distinct))
+    val meta = existing ++ Map(
+      McpApps.UiKey                -> McpApps.mergeUiMeta(existing, ui.asJson),
       McpApps.LegacyResourceUriKey -> Json.fromString(resourceUri)
     )
     tool.copy(definition = tool.definition.copy(_meta = Some(meta)))
@@ -128,6 +174,7 @@ extension [F[_]](tool: McpTool[F])
     * `Visibility.App`, a tool only Views call (a View polling its server).
     */
   def withVisibility(visibility: Visibility, more: Visibility*): McpTool[F] =
-    val ui   = UiToolMeta(visibility = Some((visibility +: more).toList.distinct))
-    val meta = tool.definition._meta.getOrElse(MetaObject.empty) ++ Map(McpApps.UiKey -> ui.asJson.deepDropNullValues)
+    val existing = tool.definition._meta.getOrElse(MetaObject.empty)
+    val ui       = UiToolMeta(visibility = Some((visibility +: more).toList.distinct))
+    val meta     = existing ++ Map(McpApps.UiKey -> McpApps.mergeUiMeta(existing, ui.asJson))
     tool.copy(definition = tool.definition.copy(_meta = Some(meta)))

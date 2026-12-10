@@ -65,6 +65,7 @@ class ScopedToolsSuite extends CatsEffectSuite:
     routes.run(
       Request[IO](Method.POST, uri"/mcp")
         .withEntity(s"""{"jsonrpc":"2.0","id":1,"method":"$method","params":$params}""")
+        .withContentType(headers.`Content-Type`(MediaType.application.json))
         .putHeaders(
           Header.Raw(CIString("Authorization"), s"Bearer ${token(scopes)}"),
           Header.Raw(CIString("MCP-Protocol-Version"), "2026-07-28"),

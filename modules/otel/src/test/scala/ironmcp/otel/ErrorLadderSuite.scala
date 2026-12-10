@@ -52,5 +52,5 @@ class ErrorLadderSuite extends FunSuite:
     val custom = DudDetector((name, _) => name == "dud")
     assert(custom.isDud("dud", CallToolResult(Nil)))
     assert(!custom.isDud("ok", CallToolResult(Nil)))
-    val img = CallToolResult(List(ContentBlock.Image("abc", "image/png")))
+    val img = CallToolResult(List(ContentBlock.Image("YWJj", "image/png")))
     assert(!DudDetector.default.isDud("any", img))

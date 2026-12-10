@@ -25,7 +25,7 @@ object HostTheming:
       root.style.setProperty("color-scheme", theme.toString)
     }
     context.styles.foreach { styles =>
-      styles.variables.foreach((name, value) => root.style.setProperty(name, value))
+      styles.variables.foreach((name, value) => if name.startsWith("--") then root.style.setProperty(name, value))
       styles.fonts.foreach { css =>
         val style = Option(dom.document.getElementById(FontsId)).getOrElse {
           val created = dom.document.createElement("style")

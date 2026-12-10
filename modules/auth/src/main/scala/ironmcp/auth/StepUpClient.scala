@@ -78,11 +78,12 @@ final class StepUpClient[F[_]: Temporal] private (
     }
 
   private def hold(resp: TokenResponse, requested: Set[String]): F[Unit] =
+    val granted = resp.scope.fold(requested)(_ => resp.grantedScopes)
     Temporal[F].realTime.flatMap { now =>
       stateRef.update(
         _.copy(
           requestedScopes = requested,
-          grantedScopes = resp.grantedScopes,
+          grantedScopes = granted,
           currentToken = Some(resp.access_token),
           scheme = if resp.token_type.equalsIgnoreCase("DPoP") then "DPoP" else "Bearer",
           expiresAt = resp.expires_in.map(now.toSeconds + _)
@@ -103,10 +104,11 @@ final class StepUpClient[F[_]: Temporal] private (
               case ScopeStrategy.Union => s.requestedScopes ++ challenged
               case ScopeStrategy.Naive => challenged -- s.grantedScopes
             resp <- authorizeFn(target)
-            withheld = target -- resp.grantedScopes
+            granted = resp.scope.fold(target)(_ => resp.grantedScopes)
+            withheld = target -- granted
             _ <-
               if withheld.nonEmpty && strategy == ScopeStrategy.Union then
-                Temporal[F].raiseError[Unit](StepUpClient.NarrowerGrantException(opName, withheld, resp.grantedScopes))
+                Temporal[F].raiseError[Unit](StepUpClient.NarrowerGrantException(opName, withheld, granted))
               else hold(resp, target)
           yield ()
 

@@ -18,22 +18,22 @@ import ironmcp.schema.JsonSchemaOf
   */
 trait ToolOutput[O]:
   /** The `outputSchema` advertised in `tools/list`, when the output has a declared shape. */
-  def schema: Option[JsonObject]
+  def schema: Option[ObjectSchema]
   def result(value: O): CallToolResult
 
 object ToolOutput extends StructuredOutput:
 
   given raw: ToolOutput[CallToolResult] with
-    val schema: Option[JsonObject]               = None
+    val schema: Option[ObjectSchema]               = None
     def result(value: CallToolResult): CallToolResult = value
 
   /** Plain text: a text block and no output schema. */
   given text: ToolOutput[String] with
-    val schema: Option[JsonObject]            = None
+    val schema: Option[ObjectSchema]            = None
     def result(value: String): CallToolResult = CallToolResult.text(value)
 
   given either[O](using output: ToolOutput[O]): ToolOutput[Either[String, O]] with
-    val schema: Option[JsonObject] = output.schema
+    val schema: Option[ObjectSchema] = output.schema
     def result(value: Either[String, O]): CallToolResult = value.fold(CallToolResult.failed, output.result)
 
   /** A structured output that a `Show` renders for the text block. */
@@ -46,9 +46,10 @@ private[protocol] trait StructuredOutput:
 
   protected def structured[O](text: (O, Json) => String)(using encoder: Encoder.AsObject[O], shape: JsonSchemaOf[O]): ToolOutput[O] =
     new ToolOutput[O]:
-      val schema: Option[JsonObject] = shape.schema.asObject
+      val schema: Option[ObjectSchema] = shape.schema.as[ObjectSchema].toOption
       def result(value: O): CallToolResult =
         // An absent optional field is left out, not written as null: the schema
         // leaves it out of `required` and does not admit null.
         val json = encoder(value).deepDropNullValues
-        CallToolResult.structured(text(value, json), json)
+        val obj  = json.asObject.getOrElse(JsonObject.empty)
+        CallToolResult.structured(text(value, json), obj)

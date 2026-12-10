@@ -1,11 +1,24 @@
 package ironmcp.skills
 
 import io.circe.{Codec, Decoder, Encoder, Json, JsonObject}
+import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.circe.syntax.*
 import io.github.iltotore.iron.circe.given
 import ironmcp.protocol.*
+import scala.deriving.Mirror
 
-final case class SkillResource(uri: Uri, digest: String, size: Long) derives Codec.AsObject
+private[skills] val skillsCodecConfig: Configuration = Configuration.default.withDefaults
+
+private[skills] inline def skillsCodec[A](using Mirror.ProductOf[A]): Codec.AsObject[A] =
+  Codec.AsObject.from(
+    ConfiguredDecoder.derived[A](using skillsCodecConfig),
+    ConfiguredEncoder.derived[A](using skillsCodecConfig).mapJsonObject(_.filter(!_._2.isNull))
+  )
+
+final case class SkillResource(uri: Uri, digest: String, size: Long)
+
+object SkillResource:
+  given Codec.AsObject[SkillResource] = skillsCodec[SkillResource]
 
 enum SkillResources:
   case Static(files: List[SkillResource])
@@ -24,7 +37,9 @@ object SkillResources:
 
 /** Skill manifest. Frontmatter retains extension and author-defined keys. */
 final case class Skill(uri: Uri, frontmatter: JsonObject, resources: SkillResources, _meta: Option[MetaObject] = None)
-    derives Codec.AsObject
+
+object Skill:
+  given Codec.AsObject[Skill] = skillsCodec[Skill]
 
 final case class ListSkillsResult(
     skills: List[Skill],
@@ -32,14 +47,20 @@ final case class ListSkillsResult(
     cacheScope: CacheScope,
     nextCursor: Option[Cursor] = None,
     resultType: ResultType = ResultType.Complete
-) derives Codec.AsObject
+)
+
+object ListSkillsResult:
+  given Codec.AsObject[ListSkillsResult] = skillsCodec[ListSkillsResult]
 
 final case class GetSkillResult(
     skill: Skill,
     ttlMs: CacheTtlMs,
     cacheScope: CacheScope,
     resultType: ResultType = ResultType.Complete
-) derives Codec.AsObject
+)
+
+object GetSkillResult:
+  given Codec.AsObject[GetSkillResult] = skillsCodec[GetSkillResult]
 
 enum SkillOp[A]:
   case ListPage(cursor: Option[Cursor]) extends SkillOp[Either[JsonRpcError, ListSkillsResult]]

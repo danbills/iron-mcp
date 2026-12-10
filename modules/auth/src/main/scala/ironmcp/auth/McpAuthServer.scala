@@ -13,6 +13,8 @@ import org.http4s.circe.*
 import org.http4s.headers.`Content-Type`
 import org.typelevel.ci.CIString
 
+import java.nio.charset.StandardCharsets.US_ASCII
+
 /** An MCP endpoint as an OAuth 2.1 resource server.
   *
   * Every request goes through the same ladder, and the first failed rung
@@ -67,6 +69,7 @@ object McpAuthServer:
         resource = resource.resource,
         authorization_servers = authorizationServers,
         scopes_supported = Some(scopesSupported.getOrElse(policy.scopes).toList.sorted),
+        bearer_methods_supported = Option.when(dpop == DpopPolicy.Allowed)(List("header")),
         resource_name = resourceName,
         resource_documentation = documentation,
         dpop_signing_alg_values_supported = Some(dpopSettings.algorithms.map(_.name).toList.sorted),
@@ -152,6 +155,13 @@ object McpAuthServer:
             .withContentType(`Content-Type`(MediaType.application.json))
             .putHeaders(Header.Raw(CIString("Access-Control-Allow-Origin"), "*"))
         )
+      case req if req.method == Method.OPTIONS && paths.contains(req.uri.path.renderString) =>
+        val asked = req.headers.get(CIString("Access-Control-Request-Headers")).map(_.head.value)
+        val base = Response[F](Status.NoContent).putHeaders(
+          Header.Raw(CIString("Access-Control-Allow-Origin"), "*"),
+          Header.Raw(CIString("Access-Control-Allow-Methods"), "GET, OPTIONS")
+        )
+        Async[F].pure(asked.fold(base)(h => base.putHeaders(Header.Raw(CIString("Access-Control-Allow-Headers"), h))))
     }
 
   private val Authorization = CIString("Authorization")
@@ -202,7 +212,11 @@ object McpAuthServer:
           Dpop.verify(proof, req.method.name, config.resource.resource, Some(token), now.toSeconds, config.dpopSettings, replay).map {
             case Left(e) => Left(e)
             case Right(p) =>
-              Either.cond(java.security.MessageDigest.isEqual(p.thumbprint.getBytes, jkt.getBytes), claims, AuthError.InvalidDpopProof("the proof's key is not the token's"))
+              Either.cond(
+                java.security.MessageDigest.isEqual(p.thumbprint.getBytes(US_ASCII), jkt.getBytes(US_ASCII)),
+                claims,
+                AuthError.InvalidDpopProof("the proof's key is not the token's")
+              )
           }
         }
 

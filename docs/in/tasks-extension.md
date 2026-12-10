@@ -160,7 +160,7 @@ final case class Confirm(confirm: Boolean) derives Decoder, JsonSchemaOf
 val checkout = TaskTool[IO, Order]("checkout", "Reserves an item, asks, then buys it.") { (order, task) =>
   for {
     _      <- task.status(s"reserved ${order.item}")
-    answer <- task.ask(Map("confirm" -> Elicit.form[Confirm](s"Buy ${order.item}?")))
+    answer <- task.ask(Map("confirm" -> Elicit.form[Confirm](s"Buy ${order.item}?".refineUnsafe)))
     yes     = answer.get("confirm").flatMap(_.hcursor.downField("content").get[Boolean]("confirm").toOption).contains(true)
   } yield if (yes) s"bought ${order.item}" else s"released ${order.item}"
 }
@@ -217,7 +217,7 @@ val reserve = TaskTool[IO, Order]("reserve", "Reserves an item, asks, then buys 
   for {
     _      <- task.retain(7.days)
     held   <- task.step("reserve")(IO.pure(s"reserved ${order.item}"))
-    answer <- task.ask(Map("confirm" -> Elicit.form[Confirm](s"Buy ${order.item}?")))
+    answer <- task.ask(Map("confirm" -> Elicit.form[Confirm](s"Buy ${order.item}?".refineUnsafe)))
     yes     = answer.get("confirm").flatMap(_.hcursor.downField("content").get[Boolean]("confirm").toOption).contains(true)
     done   <- task.step("buy")(IO.pure(if (yes) s"bought ${order.item}" else s"released ${order.item}"))
   } yield s"$held, $done"
@@ -273,6 +273,8 @@ The store is built on `iron-mcp-eventlog`, which has nothing MCP in it: `EventLo
     "resultType": "task",
     "taskId": "task-18e38d0a",
     "status": "working",
+    "createdAt": "2026-10-22T14:03:07Z",
+    "lastUpdatedAt": "2026-10-22T14:03:07Z",
     "pollIntervalMs": 500,
     "ttlMs": 300000
   }
@@ -287,8 +289,8 @@ The store is built on `iron-mcp-eventlog`, which has nothing MCP in it: `EventLo
   "result": {
     "taskId": "task-18e38d0a",
     "status": "completed",
-    "createdAt": 1730847000,
-    "lastUpdatedAt": 1730847002,
+    "createdAt": "2026-10-22T14:03:07Z",
+    "lastUpdatedAt": "2026-10-22T14:03:09Z",
     "ttlMs": 300000,
     "result": {
       "content": [

@@ -21,11 +21,11 @@ import org.typelevel.log4cats.noop.NoOpLogger
   *
   * A request is answered by a JSON body or by an SSE stream scoped to it; in
   * the stream, notifications go to `onNotification` until the response with
-  * the request's id arrives. A 4xx carrying a JSON-RPC error (an unsupported
-  * version, an unknown method, a header mismatch) is that error. Any other
-  * answer that is not 2xx is [[McpClientError.Http]], with its
-  * `WWW-Authenticate` challenges, which is what a client needs to
-  * re-authorize; [[challenges]] parses them.
+  * the request's id arrives. A `400` or `404` carrying a JSON-RPC error (an
+  * unsupported version, an unknown method, a header mismatch) is that error.
+  * Any other answer that is not 2xx (including `401`, `403`, and `5xx`) is
+  * [[McpClientError.Http]], with its `WWW-Authenticate` challenges, which is
+  * what a client needs to re-authorize; [[challenges]] parses them.
   *
   * `headers` is evaluated for every request, so credentials can change between
   * calls (a step-up after `insufficient_scope`, a refreshed token).
@@ -84,15 +84,34 @@ object McpHttpClient:
               .flatMap(F.fromOption(_, McpClientError.Closed(s"the event stream ended without a response to ${message.method: String}")))
           else
             response.bodyText.compile.string.flatMap { body =>
-              Wire.decode(body) match
-                case Right(reply @ (JsonRpcMessage.Success(_, _) | JsonRpcMessage.Failure(_, _))) if response.status.isSuccess =>
-                  F.pure(reply)
+              if response.status.isSuccess then
+                Wire.decode(body) match
+                  case Right(reply @ JsonRpcMessage.Success(id, _)) if id == message.id =>
+                    F.pure(reply)
+                  case Right(reply @ JsonRpcMessage.Failure(Some(id), _)) if id == message.id =>
+                    F.pure(reply)
+                  case Right(JsonRpcMessage.Success(id, _)) =>
+                    F.raiseError(McpClientError.Malformed(s"${message.method: String}: response id $id does not match request id ${message.id}"))
+                  case Right(JsonRpcMessage.Failure(id, _)) =>
+                    F.raiseError(McpClientError.Malformed(s"${message.method: String}: response id $id does not match request id ${message.id}"))
+                  case _ =>
+                    F.raiseError(McpClientError.Malformed(s"${message.method: String}: no JSON-RPC response in the body"))
+              else if (response.status == Status.BadRequest || response.status == Status.NotFound) &&
+                response.headers.get(CIString("WWW-Authenticate")).isEmpty
+              then
                 // A modern server answers a rejected request with a JSON-RPC error
-                // body (400 -32020/-32022, 404 -32601): that is the answer.
-                case Right(reply @ JsonRpcMessage.Failure(_, _)) => F.pure(reply)
-                case _ =>
-                  if response.status.isSuccess then F.raiseError(McpClientError.Malformed(s"${message.method: String}: no JSON-RPC response in the body"))
-                  else F.raiseError(rejected(response, body))
+                // body (400 -32020/-32021/-32022, 404 -32601): that is the answer.
+                Wire.decode(body) match
+                  case Right(reply @ JsonRpcMessage.Failure(Some(id), _)) if id == message.id =>
+                    F.pure(reply)
+                  case Right(reply @ JsonRpcMessage.Failure(None, _)) if response.status == Status.BadRequest =>
+                    F.pure(reply)
+                  case Right(JsonRpcMessage.Failure(Some(id), _)) =>
+                    F.raiseError(McpClientError.Malformed(s"${message.method: String}: response id $id does not match request id ${message.id}"))
+                  case _ =>
+                    F.raiseError(rejected(response, body))
+              else
+                F.raiseError(rejected(response, body))
             }
         }
       }

@@ -74,8 +74,29 @@ class AppsSuite extends CatsEffectSuite:
       case other                           => fail(s"unexpected $other")
     }
 
-  test("a View URI must use the ui:// scheme"):
+  test("a View URI must use the ui:// scheme with a non-empty path"):
     assert(compileErrors("""val bad: UiUri = "https://example.com/view.html"""").nonEmpty)
+    assert(compileErrors("""val bare: UiUri = "ui://"""").nonEmpty)
+    assert("ui://".refineOption[UiUriC].isEmpty)
+    assert("ui://demo/view.html".refineOption[UiUriC].isDefined)
+    assert(io.circe.parser.decode[UiToolMeta]("""{"resourceUri":"ui://"}""").isLeft)
+    assert(io.circe.parser.decode[UiToolMeta]("""{"resourceUri":"https://example.com/v"}""").isLeft)
+    assertEquals(
+      io.circe.parser.decode[UiToolMeta]("""{"resourceUri":"ui://demo/view.html"}"""),
+      Right(UiToolMeta(resourceUri = Some("ui://demo/view.html")))
+    )
+
+  test("UiCsp domains and UiResourceMeta.domain reject empty strings on decode"):
+    import io.circe.parser.decode
+    assert(decode[UiCsp]("""{"connectDomains":[""]}""").isLeft)
+    assert(decode[UiCsp]("""{"resourceDomains":["https://cdn.example",""]}""").isLeft)
+    assert(decode[UiCsp]("""{"frameDomains":[""]}""").isLeft)
+    assert(decode[UiCsp]("""{"baseUriDomains":[""]}""").isLeft)
+    assert(decode[UiResourceMeta]("""{"domain":""}""").isLeft)
+    assertEquals(
+      decode[UiResourceMeta]("""{"domain":"app.example.com","csp":{"connectDomains":["https://api.example.com"]}}"""),
+      Right(UiResourceMeta(csp = Some(UiCsp(connectDomains = Some(List("https://api.example.com")))), domain = Some("app.example.com")))
+    )
 
   test("clientSupports reads the extension's mimeTypes"):
     val apps = ClientCapabilities(extensions = Some(Map(McpApps.ExtensionId -> JsonObject("mimeTypes" -> Json.arr(Json.fromString("text/html;profile=mcp-app"))))))
@@ -140,16 +161,63 @@ a::after { content: "<\/style>$1"; } /* <\/STYLE> */
     assert(decode[Visibility]("\"other\"").isLeft)
 
     val tm = UiToolMeta()
+    assertEquals(tm.asJson, Json.obj())
     assertEquals(decode[UiToolMeta](tm.asJson.noSpaces), Right(tm))
+    assertEquals(UiToolMeta(resourceUri = Some("ui://demo/view.html")).asJson, Json.obj("resourceUri" -> "ui://demo/view.html".asJson))
 
     val csp = UiCsp()
+    assertEquals(csp.asJson, Json.obj())
     assertEquals(decode[UiCsp](csp.asJson.noSpaces), Right(csp))
+    assertEquals(UiCsp(connectDomains = Some(List("https://a.example"))).asJson, Json.obj("connectDomains" -> List("https://a.example").asJson))
+
+    val perms = UiPermissions()
+    assertEquals(perms.asJson, Json.obj())
+    assertEquals(decode[UiPermissions](perms.asJson.noSpaces), Right(perms))
+    val customPerm = UiPermissions(camera = Some(JsonObject("mode" -> Json.Null)))
+    assertEquals(customPerm.asJson, Json.obj("camera" -> Json.obj("mode" -> Json.Null)))
+    assertEquals(customPerm.asJson.as[UiPermissions], Right(customPerm))
 
     val rm = UiResourceMeta()
+    assertEquals(rm.asJson, Json.obj())
     assertEquals(decode[UiResourceMeta](rm.asJson.noSpaces), Right(rm))
+    assertEquals(
+      UiResourceMeta(csp = Some(UiCsp(connectDomains = Some(List("https://a.example")))), prefersBorder = Some(true)).asJson,
+      Json.obj("csp" -> Json.obj("connectDomains" -> List("https://a.example").asJson), "prefersBorder" -> true.asJson)
+    )
 
     val res = UiResource("ui://a/b.html", "ab", "<p>hi</p>")
     assertEquals(res.meta, UiResourceMeta())
 
     val noBody = UiHtml.inlineScript("<p>hi</p>", "console.log(1)")
     assertEquals(noBody, "<p>hi</p>\n<script>\nconsole.log(1)\n</script>")
+
+  test("withUi and withVisibility merge into existing _meta.ui regardless of chaining order"):
+    val base = McpTool[NoArgs]("t", "desc")(_ => IO.pure("ok"))
+    val uiThenVis = base.withUi("ui://demo/view.html").withVisibility(Visibility.App)
+    val visThenUi = base.withVisibility(Visibility.App).withUi("ui://demo/view.html")
+    val customMeta = base.copy(definition = base.definition.copy(_meta = Some(Map(McpApps.UiKey -> Json.obj("custom" -> true.asJson)))))
+      .withUi("ui://demo/view.html")
+      .withVisibility(Visibility.Model)
+
+    for t <- List(uiThenVis, visThenUi) do
+      val meta = t.definition._meta.getOrElse(fail("missing _meta"))
+      val ui   = meta.get(McpApps.UiKey).getOrElse(fail("missing _meta.ui"))
+      assertEquals(ui.hcursor.get[String]("resourceUri"), Right("ui://demo/view.html"))
+      assertEquals(ui.hcursor.get[List[String]]("visibility"), Right(List("app")))
+      assertEquals(meta.get(McpApps.LegacyResourceUriKey), Some(Json.fromString("ui://demo/view.html")))
+
+    val customUi = customMeta.definition._meta.flatMap(_.get(McpApps.UiKey)).getOrElse(fail("missing custom _meta.ui"))
+    assertEquals(customUi.hcursor.get[Boolean]("custom"), Right(true))
+    assertEquals(customUi.hcursor.get[String]("resourceUri"), Right("ui://demo/view.html"))
+    assertEquals(customUi.hcursor.get[List[String]]("visibility"), Right(List("model")))
+
+  test("clientSupports normalizes media-type whitespace, case, and quoted parameter values"):
+    def capsWith(mimeTypes: String*) =
+      ClientCapabilities(extensions = Some(Map(McpApps.ExtensionId -> JsonObject("mimeTypes" -> Json.arr(mimeTypes.map(Json.fromString)*)))))
+    assert(McpApps.clientSupports(capsWith("text/html; profile=mcp-app")))
+    assert(McpApps.clientSupports(capsWith("TEXT/HTML ; PROFILE = mcp-app")))
+    assert(McpApps.clientSupports(capsWith("text/html; profile=\"mcp-app\"")))
+    assert(McpApps.clientSupports(capsWith("text/html; charset=utf-8; profile=mcp-app")))
+    assert(!McpApps.clientSupports(capsWith("text/html")))
+    assert(!McpApps.clientSupports(capsWith("text/plain; profile=mcp-app")))
+    assert(!McpApps.clientSupports(capsWith("text/html; profile=other")))

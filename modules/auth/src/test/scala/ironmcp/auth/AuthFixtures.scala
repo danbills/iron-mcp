@@ -91,6 +91,7 @@ object AuthFixtures:
       case _                => s"""{"_meta":$meta}"""
     Request[IO](Method.POST, path)
       .withEntity(s"""{"jsonrpc":"2.0","id":1,"method":"$method","params":$params}""")
+      .withContentType(headers.`Content-Type`(MediaType.application.json))
       .putHeaders(
         Header.Raw(CIString("MCP-Protocol-Version"), "2026-07-28"),
         Header.Raw(CIString("Mcp-Method"), method),

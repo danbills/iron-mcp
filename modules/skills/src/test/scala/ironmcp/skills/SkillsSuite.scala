@@ -2,7 +2,9 @@ package ironmcp.skills
 
 import cats.effect.{IO, Resource}
 import fs2.Stream
-import io.circe.Json
+import io.circe.{Json, JsonObject}
+import io.circe.parser.parse
+import io.circe.syntax.*
 import io.github.iltotore.iron.autoRefine
 import ironmcp.client.{ClientTransport, McpClient, McpClientError}
 import ironmcp.protocol.*
@@ -155,3 +157,40 @@ final class SkillsSuite extends CatsEffectSuite:
           case other => fail(s"Expected unsupported version, got $other")
       }
     }
+
+  test("skill codecs omit None fields, honor Scala defaults, and preserve explicit nulls in frontmatter"):
+    val fm = JsonObject(
+      "name"        -> "sample".asJson,
+      "description" -> "Example".asJson,
+      "topNull"     -> Json.Null,
+      "nested"      -> Json.obj("unset" -> Json.Null, "ok" -> true.asJson)
+    )
+    val skill = Skill(entry, fm, SkillResources.Dynamic)
+    val skillJson = skill.asJson
+    assert(skillJson.hcursor.downField("_meta").failed, s"expected _meta omitted, got $skillJson")
+    assertEquals(skillJson.hcursor.downField("frontmatter").downField("topNull").focus, Some(Json.Null))
+    assertEquals(skillJson.hcursor.downField("frontmatter").downField("nested").downField("unset").focus, Some(Json.Null))
+    assertEquals(skillJson.as[Skill], Right(skill))
+
+    val listRes = ListSkillsResult(List(skill), 0L, CacheScope.`private`)
+    val listJson = listRes.asJson
+    assert(listJson.hcursor.downField("nextCursor").failed, s"expected nextCursor omitted, got $listJson")
+    assertEquals(listJson.hcursor.downField("skills").downArray.downField("frontmatter").downField("topNull").focus, Some(Json.Null))
+    assertEquals(listJson.as[ListSkillsResult], Right(listRes))
+
+    val getRes = GetSkillResult(skill, 0L, CacheScope.`private`)
+    val getJson = getRes.asJson
+    assertEquals(getJson.hcursor.downField("skill").downField("frontmatter").downField("topNull").focus, Some(Json.Null))
+    assertEquals(getJson.as[GetSkillResult], Right(getRes))
+
+    val omittedList = parse(
+      """{"skills":[{"uri":"skill://sample/SKILL.md","frontmatter":{"name":"sample","topNull":null},"resources":"dynamic"}],"ttlMs":0,"cacheScope":"private"}"""
+    ).flatMap(_.as[ListSkillsResult])
+    assertEquals(omittedList.map(r => (r.resultType, r.nextCursor)), Right((ResultType.Complete, None)))
+    assertEquals(omittedList.map(_.skills.head.frontmatter("topNull")), Right(Some(Json.Null)))
+
+    val omittedGet = parse(
+      """{"skill":{"uri":"skill://sample/SKILL.md","frontmatter":{"name":"sample","topNull":null},"resources":"dynamic"},"ttlMs":0,"cacheScope":"private"}"""
+    ).flatMap(_.as[GetSkillResult])
+    assertEquals(omittedGet.map(_.resultType), Right(ResultType.Complete))
+    assertEquals(omittedGet.map(_.skill.frontmatter("topNull")), Right(Some(Json.Null)))

@@ -128,7 +128,7 @@ object Main extends IOApp.Simple:
         case (CompletionReference.ForPrompt(prompt, _), "style") if (prompt: String) == "greeting" =>
           List("casual", "formal").filter(_.startsWith(params.argument.value))
         case _ => Nil
-      IO.pure(CompleteResult(Completion(values, Some(values.size.toLong), Some(false))))
+      IO.pure(CompleteResult(Completion(values, Some(values.size.toLong.assume[NonNegativeLongC]), Some(false))))
 
   val server: McpServer[IO] = McpServer[IO](
     info = Implementation(name = "iron-mcp-fixture", version = "1.0.0"),

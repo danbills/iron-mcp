@@ -1,8 +1,11 @@
 package ironmcp.apps.view
 
 import io.circe.*
+import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.circe.syntax.*
-import ironmcp.protocol.{Implementation, RequestId, Tool}
+import io.github.iltotore.iron.circe.given
+import ironmcp.protocol.{Implementation, ProtocolVersion, RequestId, Tool}
+import scala.deriving.Mirror
 
 /** The types of the MCP Apps View dialect (ext-apps `spec.types.ts`, protocol
   * `2026-01-26`) that are not already MCP types in `ironmcp.protocol`.
@@ -16,8 +19,13 @@ private def stringEnum[A](values: Array[A], what: String): Codec[A] =
     Encoder[String].contramap(_.toString)
   )
 
-private def dropNulls[A](encoder: Encoder.AsObject[A]): Encoder.AsObject[A] =
-  encoder.mapJsonObject(_.filter((_, value) => !value.isNull))
+private[view] val viewCodecConfig: Configuration = Configuration.default.withDefaults
+
+private[view] inline def viewCodec[A](using Mirror.ProductOf[A]): Codec.AsObject[A] =
+  Codec.AsObject.from(
+    ConfiguredDecoder.derived[A](using viewCodecConfig),
+    ConfiguredEncoder.derived[A](using viewCodecConfig).mapJsonObject(_.filter(!_._2.isNull))
+  )
 
 enum Theme:
   case light, dark
@@ -41,8 +49,7 @@ object Platform:
 final case class ListChanged(listChanged: Option[Boolean] = None)
 
 object ListChanged:
-  given Decoder[ListChanged] = Decoder.derived
-  given Encoder.AsObject[ListChanged] = dropNulls(Encoder.AsObject.derived)
+  given Codec.AsObject[ListChanged] = viewCodec[ListChanged]
 
 /** The content kinds a host accepts in `ui/message` or `ui/update-model-context`. */
 final case class Modalities(
@@ -55,8 +62,16 @@ final case class Modalities(
 )
 
 object Modalities:
-  given Decoder[Modalities] = Decoder.derived
-  given Encoder.AsObject[Modalities] = dropNulls(Encoder.AsObject.derived)
+  given Codec.AsObject[Modalities] = viewCodec[Modalities]
+
+/** What sandbox features the host supports for the View iframe. */
+final case class SandboxCapabilities(
+    permissions: Option[JsonObject] = None,
+    csp: Option[JsonObject] = None
+)
+
+object SandboxCapabilities:
+  given Codec.AsObject[SandboxCapabilities] = viewCodec[SandboxCapabilities]
 
 /** What the host offers the View. Each field's presence is the capability. */
 final case class HostCapabilities(
@@ -66,15 +81,14 @@ final case class HostCapabilities(
     serverTools: Option[ListChanged] = None,
     serverResources: Option[ListChanged] = None,
     logging: Option[JsonObject] = None,
-    sandbox: Option[JsonObject] = None,
+    sandbox: Option[SandboxCapabilities] = None,
     updateModelContext: Option[Modalities] = None,
     message: Option[Modalities] = None,
     sampling: Option[JsonObject] = None
 )
 
 object HostCapabilities:
-  given Decoder[HostCapabilities] = Decoder.derived
-  given Encoder.AsObject[HostCapabilities] = dropNulls(Encoder.AsObject.derived)
+  given Codec.AsObject[HostCapabilities] = viewCodec[HostCapabilities]
 
 /** What the View declares in `ui/initialize`. */
 final case class AppCapabilities(
@@ -84,8 +98,7 @@ final case class AppCapabilities(
 )
 
 object AppCapabilities:
-  given Decoder[AppCapabilities] = Decoder.derived
-  given Encoder.AsObject[AppCapabilities] = dropNulls(Encoder.AsObject.derived)
+  given Codec.AsObject[AppCapabilities] = viewCodec[AppCapabilities]
 
 /** `containerDimensions`: a fixed size or a maximum, per axis. The spec's union
   * of objects flattens to four optional fields.
@@ -98,14 +111,12 @@ final case class ContainerDimensions(
 )
 
 object ContainerDimensions:
-  given Decoder[ContainerDimensions] = Decoder.derived
-  given Encoder.AsObject[ContainerDimensions] = dropNulls(Encoder.AsObject.derived)
+  given Codec.AsObject[ContainerDimensions] = viewCodec[ContainerDimensions]
 
 final case class DeviceCapabilities(touch: Option[Boolean] = None, hover: Option[Boolean] = None)
 
 object DeviceCapabilities:
-  given Decoder[DeviceCapabilities] = Decoder.derived
-  given Encoder.AsObject[DeviceCapabilities] = dropNulls(Encoder.AsObject.derived)
+  given Codec.AsObject[DeviceCapabilities] = viewCodec[DeviceCapabilities]
 
 final case class SafeAreaInsets(top: Double, right: Double, bottom: Double, left: Double) derives Codec.AsObject
 
@@ -113,8 +124,7 @@ final case class SafeAreaInsets(top: Double, right: Double, bottom: Double, left
 final case class ToolInfo(tool: Tool, id: Option[RequestId] = None)
 
 object ToolInfo:
-  given Decoder[ToolInfo] = Decoder.derived
-  given Encoder.AsObject[ToolInfo] = dropNulls(Encoder.AsObject.derived)
+  given Codec.AsObject[ToolInfo] = viewCodec[ToolInfo]
 
 /** `styles`: the host's CSS custom properties (`--color-background-primary`,
   * ...) and font CSS. A variable the host leaves undefined is left out.
@@ -130,7 +140,7 @@ object Styles:
 
   given Encoder.AsObject[Styles] = styles =>
     JsonObject(
-      "variables" -> styles.variables.asJson,
+      "variables" -> (if styles.variables.isEmpty then Json.Null else styles.variables.asJson),
       "css"       -> styles.fonts.fold(Json.Null)(fonts => Json.obj("fonts" -> fonts.asJson))
     ).filter((_, value) => !value.isNull)
 
@@ -159,10 +169,30 @@ final case class HostContext(
 ):
   /** This context with a `host-context-changed` update applied. */
   def merge(update: JsonObject): HostContext =
-    HostContext.fromJson(JsonObject.fromIterable(raw.toIterable ++ update.toIterable))
+    val merged = HostContext.mergeObjects(raw, update)
+    val withStyles = (raw("styles").orElse(styles.map(_.asJson)), update("styles")) match
+      case (Some(base), Some(over)) => merged.add("styles", HostContext.mergeStyles(base, over))
+      case _                        => merged
+    HostContext.fromJson(withStyles)
 
 object HostContext:
   val empty: HostContext = HostContext()
+
+  private def mergeObjects(base: JsonObject, over: JsonObject): JsonObject =
+    JsonObject.fromIterable(base.toIterable ++ over.toIterable)
+
+  private def mergeStyles(base: Json, over: Json): Json =
+    (base.asObject, over.asObject) match
+      case (Some(b), Some(o)) =>
+        val merged = mergeObjects(b, o)
+        val withVars = (b("variables").flatMap(_.asObject), o("variables").flatMap(_.asObject)) match
+          case (Some(bv), Some(ov)) => merged.add("variables", Json.fromJsonObject(mergeObjects(bv, ov)))
+          case _                    => merged
+        val withCss = (b("css").flatMap(_.asObject), o("css").flatMap(_.asObject)) match
+          case (Some(bc), Some(oc)) => withVars.add("css", Json.fromJsonObject(mergeObjects(bc, oc)))
+          case _                    => withVars
+        Json.fromJsonObject(withCss)
+      case _ => over
 
   def fromJson(json: JsonObject): HostContext =
     val cursor = Json.fromJsonObject(json).hcursor
@@ -172,7 +202,7 @@ object HostContext:
       theme = field[Theme]("theme"),
       styles = field[Styles]("styles"),
       displayMode = field[DisplayMode]("displayMode"),
-      availableDisplayModes = field[List[DisplayMode]]("availableDisplayModes"),
+      availableDisplayModes = field[List[Json]]("availableDisplayModes").map(_.flatMap(_.as[DisplayMode].toOption)),
       containerDimensions = field[ContainerDimensions]("containerDimensions"),
       locale = field[String]("locale"),
       timeZone = field[String]("timeZone"),
@@ -207,7 +237,7 @@ object HostContext:
 
 /** The host's answer to `ui/initialize`. */
 final case class InitializeResult(
-    protocolVersion: String,
+    protocolVersion: ProtocolVersion,
     hostInfo: Implementation,
     hostCapabilities: HostCapabilities,
     hostContext: HostContext
@@ -216,10 +246,11 @@ final case class InitializeResult(
 object InitializeResult:
   given Decoder[InitializeResult] = Decoder.instance: cursor =>
     for
-      version      <- cursor.get[String]("protocolVersion")
+      version      <- cursor.get[ProtocolVersion]("protocolVersion")
       hostInfo     <- cursor.get[Implementation]("hostInfo")
       capabilities <- cursor.get[Option[HostCapabilities]]("hostCapabilities")
       context      <- cursor.get[Option[HostContext]]("hostContext")
     yield InitializeResult(version, hostInfo, capabilities.getOrElse(HostCapabilities()), context.getOrElse(HostContext.empty))
 
-  given Encoder.AsObject[InitializeResult] = Encoder.AsObject.derived
+  given Encoder.AsObject[InitializeResult] =
+    ConfiguredEncoder.derived[InitializeResult](using viewCodecConfig).mapJsonObject(_.filter(!_._2.isNull))

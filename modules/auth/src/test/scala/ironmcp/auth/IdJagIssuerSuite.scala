@@ -117,6 +117,7 @@ class IdJagIssuerSuite extends CatsEffectSuite:
       assertEquals(c.claim[String]("acr"), Some("1"))
       assert(c.claim[List[String]]("groups").isEmpty, "only the listed claims are copied")
       assertEquals(events.map(e => (e.allowed, e.reason, e.subject, e.clientId, e.granted)), List((true, "ok", Some("ada"), Some("desktop"), Set("mcp:read"))))
+      assert(events.forall(_.at >= 1_000_000_000_000L), s"AuthEvent.at must be in milliseconds, got ${events.map(_.at)}")
       assert(!events.asJson.noSpaces.contains(jag.access_token.take(40)), "the audit never holds a token")
 
   test("scopes beyond the rule are narrowed away; nothing left is invalid_scope"):
@@ -262,3 +263,46 @@ class IdJagIssuerSuite extends CatsEffectSuite:
                   Json.fromFields(List("iss" -> ssoIssuer.asJson, "sub" -> "ada".asJson, "aud" -> "desktop".asJson, "typ" -> "ID".asJson, "iat" -> (now - 3600).asJson, "exp" -> (now + 3600).asJson) ++ engineering))
       r      <- exchange(http, tokenExchange(old), basic)
     yield assertEquals(error(r), Some("invalid_grant"))
+
+  test("IdJagIssuer serves RFC 8414 metadata at path-inserted well-known path and root fallback"):
+    val pathIssuer = "http://idp.localhost/corp/sso"
+    for
+      audit  <- Ref.of[IO, List[AuthEvent]](Nil)
+      base   <- issuer(audit)
+      config  = base.copy(issuer = pathIssuer, tokenEndpoint = s"$pathIssuer/token")
+      http    = Client.fromHttpApp(IdJagIssuer.routes[IO](config).orNotFound)
+      pathMeta <- http.expect[Json]("http://idp.localhost/.well-known/oauth-authorization-server/corp/sso")
+      rootMeta <- http.expect[Json]("http://idp.localhost/.well-known/oauth-authorization-server")
+    yield
+      assertEquals(pathMeta.hcursor.get[String]("issuer"), Right(pathIssuer))
+      assertEquals(rootMeta.hcursor.get[String]("issuer"), Right(pathIssuer))
+
+  test("ClientRegistry rejects private_key_jwt assertions with future nbf or iat beyond skew"):
+    def signedAssertion(extra: List[(String, Json)]): Map[String, String] =
+      val payload = Json.fromFields(
+        List(
+          "iss" -> "kiosk".asJson,
+          "sub" -> "kiosk".asJson,
+          "aud" -> idpIssuer.asJson,
+          "exp" -> (now + 120).asJson,
+          "jti" -> java.util.UUID.randomUUID.toString.asJson
+        ) ++ extra
+      )
+      val jwt = Jwt.sign(JwsAlgorithm.RS256, clientKey.getPrivate, JsonObject("kid" -> "kiosk-1".asJson, "typ" -> "JWT".asJson), payload)
+      Map("client_assertion_type" -> ClientRegistry.AssertionType, "client_assertion" -> jwt)
+
+    for
+      replay <- ReplayCache.inMemory[IO]()
+      reg = ClientRegistry[IO](
+        Map("kiosk" -> ClientCredential.Keys(KeySet.of(vkey(clientKey, "kiosk-1")))),
+        idpIssuer,
+        endpoint,
+        replay
+      )
+      futureNbf <- reg.authenticate(signedAssertion(List("nbf" -> (now + 120).asJson)), Headers.empty)
+      futureIat <- reg.authenticate(signedAssertion(List("iat" -> (now + 120).asJson)), Headers.empty)
+      withinSkew <- reg.authenticate(signedAssertion(List("nbf" -> (now + 30).asJson, "iat" -> (now + 30).asJson)), Headers.empty)
+    yield
+      assertEquals(futureNbf.left.map(_.error), Left("invalid_client"))
+      assertEquals(futureIat.left.map(_.error), Left("invalid_client"))
+      assertEquals(withinSkew, Right("kiosk"))

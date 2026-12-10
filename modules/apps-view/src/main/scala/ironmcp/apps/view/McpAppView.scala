@@ -9,6 +9,8 @@ import fs2.concurrent.{Signal, SignallingRef}
 import io.circe.*
 import io.circe.syntax.*
 import io.github.iltotore.iron.*
+import io.github.iltotore.iron.autoRefine
+import io.github.iltotore.iron.circe.given
 import ironmcp.protocol.*
 
 /** A View's connection to its host: the View side of MCP Apps
@@ -19,7 +21,7 @@ import ironmcp.protocol.*
   * which has done the `ui/initialize` handshake by the time it yields.
   */
 trait McpAppView[F[_]]:
-  def protocolVersion: String
+  def protocolVersion: ProtocolVersion
   def hostInfo: Implementation
   def hostCapabilities: HostCapabilities
 
@@ -33,14 +35,14 @@ trait McpAppView[F[_]]:
   def events: Stream[F, HostEvent]
 
   /** Calls a tool on the View's own server, through the host. */
-  def callServerTool[A: Encoder.AsObject](name: String, arguments: A): F[CallToolResult]
-  def callServerTool(name: String): F[CallToolResult]
+  def callServerTool[A: Encoder.AsObject](name: ToolName, arguments: A): F[CallToolResult]
+  def callServerTool(name: ToolName): F[CallToolResult]
 
   /** Reads a resource on the View's own server, through the host. */
-  def readServerResource(uri: String): F[ReadResourceResult]
+  def readServerResource(uri: Uri): F[ReadResourceResult]
 
   /** Lists the resources of the View's own server, through the host. */
-  def listServerResources(cursor: Option[String] = None): F[ListResourcesResult]
+  def listServerResources(cursor: Option[Cursor] = None): F[ListResourcesResult]
 
   /** Asks the host's model for a completion (`sampling/createMessage`). The
     * host may show it to the user first, or refuse; check
@@ -49,10 +51,10 @@ trait McpAppView[F[_]]:
   def createSamplingMessage(params: CreateMessageParams): F[CreateMessageResult]
 
   /** Asks the host to open a URL (the sandbox blocks navigation). False if it refused. */
-  def openLink(url: String): F[Boolean]
+  def openLink(url: Uri): F[Boolean]
 
   /** Asks the host to save files: `Embedded` or `Link` content blocks. False if it refused. */
-  def downloadFile(contents: List[ContentBlock]): F[Boolean]
+  def downloadFile(contents: List[ContentBlock.Embedded | ContentBlock.Link]): F[Boolean]
 
   /** Sends a message to the conversation, as the user. False if the host refused. */
   def sendMessage(content: List[ContentBlock]): F[Boolean]
@@ -64,7 +66,7 @@ trait McpAppView[F[_]]:
   def requestDisplayMode(mode: DisplayMode): F[DisplayMode]
 
   /** Tells the host the View's content size, in pixels. See [[AutoResize]]. */
-  def sendSizeChanged(width: Option[Int], height: Option[Int]): F[Unit]
+  def sendSizeChanged(width: Option[NonNegativeInt] = None, height: Option[NonNegativeInt] = None): F[Unit]
 
   /** Asks the host to close the View. */
   def requestTeardown: F[Unit]
@@ -75,7 +77,7 @@ trait McpAppView[F[_]]:
 object McpAppView:
 
   /** ext-apps' `LATEST_PROTOCOL_VERSION`. */
-  val ProtocolVersion: String = "2026-01-26"
+  val ProtocolVersion: ironmcp.protocol.ProtocolVersion = "2026-01-26"
 
   /** Connects in a browser: `postMessage` with `window.parent`. */
   def inWindow[F[_]](using F: Async[F])(
@@ -123,7 +125,7 @@ object McpAppView:
                   .request(
                     "ui/initialize",
                     Json.obj(
-                      "appInfo"         -> appInfo.asJson.deepDropNullValues,
+                      "appInfo"         -> appInfo.asJson,
                       "appCapabilities" -> declared.asJson,
                       "protocolVersion" -> ProtocolVersion.asJson
                     )
@@ -170,12 +172,9 @@ object McpAppView:
 
   /** An object without its absent fields: hosts validate with schemas that
     * accept a missing optional field but not a `null` one. Only the View's own
-    * fields are cleaned; tool arguments and structured content go as given.
+    * fields are cleaned; tool arguments, metadata and structured content go as given.
     */
   private def fields(entries: (String, Json)*): Json = Json.fromFields(entries.filterNot(_._2.isNull))
-
-  /** MCP values (content blocks), whose codecs write `None` as `null`. */
-  private def clean[A: Encoder](value: A): Json = value.asJson.deepDropNullValues
 
   /** Everything the host sends. */
   private final case class Inbound[F[_]](
@@ -189,13 +188,36 @@ object McpAppView:
   )(using F: Concurrent[F]):
 
     def handle(json: Json): F[Unit] =
-      json.as[JsonRpcMessage].toOption.fold(F.unit) {
-        case JsonRpcMessage.Success(id, result)          => wire.answer(id, Right(result))
-        case JsonRpcMessage.Failure(Some(id), error)     => wire.answer(id, Left(error))
-        case JsonRpcMessage.Failure(None, _)             => F.unit
-        case JsonRpcMessage.Request(id, method, params)  => start(id, request(id, method, params))
-        case JsonRpcMessage.Notification(method, params) => notification(method, params)
-      }
+      json.as[JsonRpcMessage] match
+        case Right(JsonRpcMessage.Success(id, result))          => wire.answer(id, Right(result))
+        case Right(JsonRpcMessage.Failure(Some(id), error))     => wire.answer(id, Left(error))
+        case Right(JsonRpcMessage.Failure(None, _))             => F.unit
+        case Right(JsonRpcMessage.Request(id, method, params))  => start(id, request(id, method, params))
+        case Right(JsonRpcMessage.Notification(method, params)) => notification(method, params)
+        case Left(failure) =>
+          val cursor = json.hcursor
+          if !cursor.get[String]("jsonrpc").contains("2.0") || cursor.downField("method").succeeded then F.unit
+          else
+            cursor.get[RequestId]("id").toOption.fold(F.unit) { id =>
+              val rpcError = decodeLenientError(cursor).getOrElse {
+                val reason = s"malformed JSON-RPC response: ${failure.getMessage}"
+                val msg: NonEmptyString =
+                  if reason.nonEmpty then reason.refineUnsafe else "malformed JSON-RPC response".refineUnsafe
+                JsonRpcError(ErrorCode.InvalidRequest, msg, Some(json))
+              }
+              wire.answer(id, Left(rpcError))
+            }
+
+    private def decodeLenientError(cursor: HCursor): Option[JsonRpcError] =
+      if cursor.downField("result").succeeded then None
+      else
+        val err = cursor.downField("error")
+        err.get[Int]("code").toOption.map { code =>
+          val rawMsg = err.get[String]("message").toOption.getOrElse("")
+          val msg: NonEmptyString =
+            if rawMsg.nonEmpty then rawMsg.refineUnsafe else "unspecified host error".refineUnsafe
+          JsonRpcError(ErrorCode.fromInt(code), msg, err.downField("data").focus)
+        }
 
     /** Runs a host request on its own fiber, kept by id until it ends so
       * `notifications/cancelled` can stop it. The gate keeps a quick request
@@ -210,21 +232,25 @@ object McpAppView:
       yield ()
 
     private def request(id: RequestId, method: String, params: Option[Json]): F[Unit] =
-      val reply: F[Either[JsonRpcError, Json]] = (method, tools) match
-        case ("ui/resource-teardown", _) => onTeardown.attempt.as(Right(Json.obj()))
-        case ("ping", _)                 => F.pure(Right(Json.obj()))
-        case ("tools/list", Some(provider)) =>
-          provider.list.map(list => Right(Json.obj("tools" -> Json.arr(list.map(clean(_))*))))
-        case ("tools/call", Some(provider)) =>
-          val cursor = params.getOrElse(Json.obj()).hcursor
-          cursor.get[String]("name") match
-            case Left(_) => F.pure(Left(invalid("tools/call needs a tool name")))
-            case Right(name) =>
-              provider
-                .call(name, cursor.get[JsonObject]("arguments").getOrElse(JsonObject.empty))
-                .map(_.toRight(invalid(s"Unknown tool: $name")).map(toolResult))
-        case (other, _) =>
-          F.pure(Left(JsonRpcError(ErrorCode.MethodNotFound, s"Method not found: $other".refineUnsafe)))
+      val computed: F[Either[JsonRpcError, Json]] =
+        try
+          (method, tools) match
+            case ("ui/resource-teardown", _) => onTeardown.attempt.as(Right(Json.obj()))
+            case ("ping", _)                 => F.pure(Right(Json.obj()))
+            case ("tools/list", Some(provider)) =>
+              provider.list.map(list => Right(Json.obj("tools" -> Json.arr(list.map(_.asJson)*))))
+            case ("tools/call", Some(provider)) =>
+              val cursor = params.getOrElse(Json.obj()).hcursor
+              cursor.get[String]("name") match
+                case Left(_) => F.pure(Left(invalid("tools/call needs a tool name")))
+                case Right(name) =>
+                  provider
+                    .call(name, cursor.get[JsonObject]("arguments").getOrElse(JsonObject.empty))
+                    .map(_.toRight(invalid(s"Unknown tool: $name")).map(toolResult))
+            case (other, _) =>
+              F.pure(Left(JsonRpcError(ErrorCode.MethodNotFound, s"Method not found: $other".refineUnsafe)))
+        catch case scala.util.control.NonFatal(e) => F.raiseError(e)
+      val reply = computed.handleError(_ => Left(JsonRpcError(ErrorCode.InternalError, "internal error".refineUnsafe)))
       reply.flatMap {
         case Right(result) => wire.send(JsonRpcMessage.Success(id, result))
         case Left(error)   => wire.send(JsonRpcMessage.Failure(Some(id), error))
@@ -237,7 +263,7 @@ object McpAppView:
       */
     private def toolResult(result: CallToolResult): Json =
       fields(
-        "content"           -> clean(result.content),
+        "content"           -> result.content.asJson,
         "structuredContent" -> result.structuredContent.asJson,
         "isError"           -> result.isError.asJson,
         "_meta"             -> result._meta.asJson
@@ -271,40 +297,40 @@ object McpAppView:
   )(using F: Concurrent[F])
       extends McpAppView[F]:
 
-    def protocolVersion: String             = init.protocolVersion
-    def hostInfo: Implementation            = init.hostInfo
-    def hostCapabilities: HostCapabilities  = init.hostCapabilities
-    def events: Stream[F, HostEvent]        = Stream.fromQueueUnterminated(queue)
+    def protocolVersion: ironmcp.protocol.ProtocolVersion = init.protocolVersion
+    def hostInfo: Implementation                        = init.hostInfo
+    def hostCapabilities: HostCapabilities              = init.hostCapabilities
+    def events: Stream[F, HostEvent]                    = Stream.fromQueueUnterminated(queue)
 
-    def callServerTool[A: Encoder.AsObject](name: String, arguments: A): F[CallToolResult] =
+    def callServerTool[A: Encoder.AsObject](name: ToolName, arguments: A): F[CallToolResult] =
       wire
         .request("tools/call", Json.obj("name" -> name.asJson, "arguments" -> arguments.asJson))
         .flatMap(json => F.fromEither(Lenient.callToolResult(json)))
 
-    def callServerTool(name: String): F[CallToolResult] = callServerTool(name, JsonObject.empty)
+    def callServerTool(name: ToolName): F[CallToolResult] = callServerTool(name, JsonObject.empty)
 
-    def readServerResource(uri: String): F[ReadResourceResult] =
+    def readServerResource(uri: Uri): F[ReadResourceResult] =
       wire.request("resources/read", Json.obj("uri" -> uri.asJson)).flatMap(json => F.fromEither(Lenient.readResourceResult(json)))
 
-    def listServerResources(cursor: Option[String]): F[ListResourcesResult] =
+    def listServerResources(cursor: Option[Cursor]): F[ListResourcesResult] =
       wire.request("resources/list", fields("cursor" -> cursor.asJson)).flatMap(json => F.fromEither(Lenient.listResourcesResult(json)))
 
     def createSamplingMessage(params: CreateMessageParams): F[CreateMessageResult] =
-      wire.request("sampling/createMessage", clean(params)).flatMap(json => F.fromEither(json.as[CreateMessageResult]))
+      wire.request("sampling/createMessage", params.asJson).flatMap(json => F.fromEither(json.as[CreateMessageResult]))
 
-    def openLink(url: String): F[Boolean] = accepted("ui/open-link", Json.obj("url" -> url.asJson))
+    def openLink(url: Uri): F[Boolean] = accepted("ui/open-link", Json.obj("url" -> url.asJson))
 
-    def downloadFile(contents: List[ContentBlock]): F[Boolean] =
-      accepted("ui/download-file", Json.obj("contents" -> clean(contents)))
+    def downloadFile(contents: List[ContentBlock.Embedded | ContentBlock.Link]): F[Boolean] =
+      accepted("ui/download-file", Json.obj("contents" -> (contents: List[ContentBlock]).asJson))
 
     def sendMessage(content: List[ContentBlock]): F[Boolean] =
-      accepted("ui/message", Json.obj("role" -> "user".asJson, "content" -> clean(content)))
+      accepted("ui/message", Json.obj("role" -> "user".asJson, "content" -> content.asJson))
 
     def updateModelContext(content: List[ContentBlock], structuredContent: Option[JsonObject]): F[Unit] =
       wire
         .request(
           "ui/update-model-context",
-          fields("content" -> Option.when(content.nonEmpty)(clean(content)).asJson, "structuredContent" -> structuredContent.asJson)
+          fields("content" -> Option.when(content.nonEmpty)(content.asJson).asJson, "structuredContent" -> structuredContent.asJson)
         )
         .void
 
@@ -313,13 +339,13 @@ object McpAppView:
         .request("ui/request-display-mode", Json.obj("mode" -> mode.asJson))
         .flatMap(json => F.fromEither(json.hcursor.get[DisplayMode]("mode")))
 
-    def sendSizeChanged(width: Option[Int], height: Option[Int]): F[Unit] =
+    def sendSizeChanged(width: Option[NonNegativeInt], height: Option[NonNegativeInt]): F[Unit] =
       wire.notify("ui/notifications/size-changed", fields("width" -> width.asJson, "height" -> height.asJson))
 
     def requestTeardown: F[Unit] = wire.notify("ui/notifications/request-teardown", Json.obj())
 
     def log(level: LoggingLevel, data: Json, logger: Option[String]): F[Unit] =
-      wire.notify("notifications/message", fields("level" -> level.asJson, "logger" -> logger.asJson, "data" -> data))
+      wire.notify("notifications/message", Json.fromFields(List("level" -> level.asJson, "data" -> data) ++ logger.map(l => "logger" -> l.asJson)))
 
     /** `{isError?: boolean}` results: true unless the host says it refused. */
     private def accepted(method: String, params: Json): F[Boolean] =

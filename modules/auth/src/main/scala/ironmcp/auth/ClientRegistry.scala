@@ -108,15 +108,20 @@ final class ClientRegistry[F[_]: Sync](
         aud = c.downField("aud").as[List[String]].orElse(c.get[String]("aud").map(List(_))).getOrElse(Nil)
         _   <- Either.cond(aud.exists(a => a == issuer || a == endpoint), (), Failure("invalid_client", s"assertion aud ${aud.mkString(" ")} names neither $issuer nor $endpoint"))
         exp <- c.get[Long]("exp").leftMap(_ => Failure("invalid_client", "assertion has no exp"))
+        nbf <- c.get[Option[Long]]("nbf").leftMap(_ => Failure("invalid_client", "assertion nbf is not a number"))
+        iat <- c.get[Option[Long]]("iat").leftMap(_ => Failure("invalid_client", "assertion iat is not a number"))
         jti <- c.get[String]("jti").leftMap(_ => Failure("invalid_client", "assertion has no jti"))
-      yield (id, exp, jti)
+      yield (id, exp, nbf, iat, jti)
     checked match
       case Left(f) => Sync[F].pure(Left(f))
-      case Right((id, exp, jti)) =>
+      case Right((id, exp, nbf, iat, jti)) =>
         Sync[F].realTime.map(_.toSeconds).flatMap { now =>
-          if exp + clockSkew.toSeconds < now then Sync[F].pure(Left(Failure("invalid_client", "assertion expired")))
+          val skew = clockSkew.toSeconds
+          if exp + skew < now then Sync[F].pure(Left(Failure("invalid_client", "assertion expired")))
           else if exp - now > (maxAssertionLifetime + clockSkew).toSeconds then Sync[F].pure(Left(Failure("invalid_client", s"assertion lives longer than $maxAssertionLifetime")))
-          else replay.firstUse(s"client-assertion:$id:$jti", exp + clockSkew.toSeconds).map(first => Either.cond(first, id, Failure("invalid_client", "assertion replayed")))
+          else if nbf.exists(_ - skew > now) then Sync[F].pure(Left(Failure("invalid_client", "assertion is not yet valid")))
+          else if iat.exists(_ - skew > now) then Sync[F].pure(Left(Failure("invalid_client", "assertion issued in the future")))
+          else replay.firstUse(s"client-assertion:$id:$jti", exp + skew).map(first => Either.cond(first, id, Failure("invalid_client", "assertion replayed")))
         }
 
   private def decode(s: String) = URLDecoder.decode(s, UTF_8)

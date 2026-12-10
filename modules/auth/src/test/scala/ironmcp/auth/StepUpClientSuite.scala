@@ -199,3 +199,37 @@ class StepUpClientSuite extends CatsEffectSuite:
         case other =>
           fail(s"Expected NarrowerGrantException, got $other")
     yield ()
+
+  test("RFC 6749 §5.1: omitted scope in TokenResponse is treated as equal to requested scopes during step-up"):
+    def quietAs(requested: Set[String]): IO[TokenResponse] = IO.pure(
+      TokenResponse(
+        access_token = mintToken(requested),
+        token_type = "Bearer",
+        expires_in = Some(3600),
+        scope = None
+      )
+    )
+
+    for
+      stepUp <- StepUpClient.create[IO](quietAs, strategy = ScopeStrategy.Union)
+      _ <- stepUp.initialAuthorize(Set("reports:read"))
+      st1 <- stepUp.state
+      _ = assertEquals(st1.grantedScopes, Set("reports:read"))
+      transport = McpHttpClient.transport[IO](
+        httpClient,
+        Uri.unsafeFromString(mcpResource),
+        stepUp.authHeaders,
+        _ => IO.unit
+      )
+      client <- McpClient[IO](transport, Implementation(name = "test-agent", version = "1.0.0"))
+      res <- stepUp.callTool(client, "export_full_data")
+      st2 <- stepUp.state
+    yield
+      val txt = res match
+        case r: CallToolResult =>
+          r.content.head match
+            case ironmcp.protocol.ContentBlock.Text(t, _, _) => t
+            case _ => ""
+        case _ => ""
+      assertEquals(txt, "export.csv: 4,812 rows.")
+      assertEquals(st2.grantedScopes, Set("reports:read", "reports:export"))

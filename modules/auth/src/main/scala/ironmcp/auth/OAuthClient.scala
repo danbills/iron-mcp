@@ -5,6 +5,7 @@ import cats.effect.{Async, Ref}
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.circe.Codec
+import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import ironmcp.client.McpClientError
 import org.http4s.*
 import org.http4s.circe.CirceEntityDecoder.*
@@ -34,7 +35,15 @@ final case class AuthorizationServerMetadata(
     authorization_response_iss_parameter_supported: Option[Boolean] = None,
     client_id_metadata_document_supported: Option[Boolean] = None,
     authorization_grant_profiles_supported: Option[List[String]] = None
-) derives Codec.AsObject
+)
+
+object AuthorizationServerMetadata:
+  private given Configuration = Configuration.default.withDefaults
+  given Codec.AsObject[AuthorizationServerMetadata] =
+    Codec.AsObject.from(
+      ConfiguredDecoder.derived[AuthorizationServerMetadata],
+      ConfiguredEncoder.derived[AuthorizationServerMetadata].mapJsonObject(_.filter(!_._2.isNull))
+    )
 
 /** What discovery found: the protected resource and its authorization server. */
 final case class Discovered(resource: ProtectedResourceMetadata, authorizationServer: AuthorizationServerMetadata)
@@ -249,26 +258,31 @@ final class OAuthClient[F[_]](http: Client[F], random: SecureRandom[F], trust: S
     * opens the URL and returns what the redirect brought back.
     */
   def authorizer(discovered: Discovered, client: ClientAuth, redirectUri: String, userAgent: Uri => F[AuthorizationResponse]): F[Set[String] => F[TokenResponse]] =
-    Ref.of[F, Option[TokenResponse]](None).map { held => (scopes: Set[String]) =>
-      def authorize: F[TokenResponse] =
+    Ref.of[F, Option[(TokenResponse, Set[String])]](None).map { held => (scopes: Set[String]) =>
+      def authorize: F[(TokenResponse, Set[String])] =
         for
           (uri, pkce, state) <- authorizationRequest(discovered, client, redirectUri, scopes)
           response           <- userAgent(uri)
           _                  <- checkResponse(discovered, response, state).liftTo[F]
           tokens             <- exchangeCode(discovered, client, redirectUri, response.code, pkce.verifier)
-        yield tokens
+        yield (tokens, tokens.scope.fold(scopes)(_ => tokens.grantedScopes))
 
       held.get
-        .map(_.flatMap(previous => previous.refresh_token.map(previous -> _)))
+        .map(_.flatMap { case (previous, previousGranted) => previous.refresh_token.map((previous, previousGranted, _)) })
         .flatMap {
-          case Some((previous, refreshToken)) if scopes.subsetOf(previous.grantedScopes) =>
+          case Some((previous, previousGranted, refreshToken)) if scopes.subsetOf(previousGranted) =>
             refresh(discovered, client, refreshToken, scopes)
               // A rotated refresh token replaces the old one; an expired or revoked one sends the user back.
-              .map(fresh => fresh.copy(refresh_token = fresh.refresh_token.orElse(previous.refresh_token)))
+              .map { fresh =>
+                val kept    = fresh.copy(refresh_token = fresh.refresh_token.orElse(previous.refresh_token))
+                val granted = fresh.scope.fold(if scopes.isEmpty then previousGranted else scopes)(_ => fresh.grantedScopes)
+                (kept, granted)
+              }
               .handleErrorWith(_ => authorize)
           case _ => authorize
         }
-        .flatTap(tokens => held.set(Some(tokens)))
+        .flatTap(entry => held.set(Some(entry)))
+        .map(_._1)
     }
 
   private def token(discovered: Discovered, client: ClientAuth, params: List[(String, String)]): F[TokenResponse] =
@@ -289,7 +303,13 @@ final class OAuthClient[F[_]](http: Client[F], random: SecureRandom[F], trust: S
   private def secure(url: String): F[Unit] = ResourceIdentity.requireSecure(url).leftMap(OAuthError.Insecure(_)).liftTo[F]
 
   private def origin(url: String): Option[String] =
-    scala.util.Try(new URI(url)).toOption.map(u => s"${u.getScheme.toLowerCase}://${u.getHost.toLowerCase}:${u.getPort}")
+    scala.util.Try(new URI(url)).toOption.filter(u => u.getScheme != null && u.getHost != null).map { u =>
+      val scheme = u.getScheme.toLowerCase
+      val port = (scheme, u.getPort) match
+        case (_, -1) | ("https", 443) | ("http", 80) => ""
+        case (_, p)                                   => s":$p"
+      s"$scheme://${u.getHost.toLowerCase}$port"
+    }
 
   private def normalize(url: String): String = url.stripSuffix("/")
 

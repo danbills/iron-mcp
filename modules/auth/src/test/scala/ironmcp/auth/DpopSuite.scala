@@ -137,11 +137,93 @@ class DpopSuite extends CatsEffectSuite:
       assert(parsed.head.param("algs").exists(_.contains("ES256")))
       val m = parser.parse(meta).fold(e => fail(e.toString), identity).hcursor
       assertEquals(m.get[Boolean]("dpop_bound_access_tokens_required"), Right(true))
+      assert(m.downField("bearer_methods_supported").failed, "bearer_methods_supported must be omitted when DPoP is required")
 
   test("DPoP allowed: an unbound Bearer token still works, and challenges offer both schemes"):
     for
-      ok  <- server(DpopPolicy.Allowed).run(request("Bearer", hs(claims(scope = "mcp:read"))))
-      no  <- server(DpopPolicy.Allowed).run(mcp("tools/call", Some("read_summary")))
+      ok   <- server(DpopPolicy.Allowed).run(request("Bearer", hs(claims(scope = "mcp:read"))))
+      no   <- server(DpopPolicy.Allowed).run(mcp("tools/call", Some("read_summary")))
+      meta <- server(DpopPolicy.Allowed).run(Request[IO](Method.GET, uri"/.well-known/oauth-protected-resource/mcp")).flatMap(_.as[String])
     yield
       assertEquals(ok.status, Status.Ok)
       assertEquals(AuthChallenge.parse(no.headers.get(CIString("WWW-Authenticate")).toList.flatMap(_.toList.map(_.value))).map(_.scheme), List("Bearer", "DPoP"))
+      val m = parser.parse(meta).fold(e => fail(e.toString), identity).hcursor
+      assertEquals(m.get[List[String]]("bearer_methods_supported"), Right(List("header")))
+
+  test("RFC 9449 §4.2/§4.3: proof htu with query or fragment is rejected; trailing slash aligns with ResourceIdentity"):
+    for
+      withQuery    <- rawProof(key, JsonObject("htu" -> s"$htu?x=1".asJson))
+      emptyQuery   <- rawProof(key, JsonObject("htu" -> s"$htu?".asJson))
+      withFragment <- rawProof(key, JsonObject("htu" -> s"$htu#sec".asJson))
+      emptyFrag    <- rawProof(key, JsonObject("htu" -> s"$htu#".asJson))
+      trailing     <- rawProof(key, JsonObject("htu" -> s"$htu/".asJson))
+      rootSlash    <- rawProof(key, JsonObject("htu" -> "http://localhost:5309/".asJson))
+    yield
+      assert(Dpop.check(withQuery, "POST", htu, Some("tok"), now, settings).isLeft, "proof htu with ?query must be rejected")
+      assert(Dpop.check(emptyQuery, "POST", htu, Some("tok"), now, settings).isLeft, "proof htu with empty ? must be rejected")
+      assert(Dpop.check(withFragment, "POST", htu, Some("tok"), now, settings).isLeft, "proof htu with #fragment must be rejected")
+      assert(Dpop.check(emptyFrag, "POST", htu, Some("tok"), now, settings).isLeft, "proof htu with empty # must be rejected")
+      assert(Dpop.check(trailing, "POST", htu, Some("tok"), now, settings).isRight, "non-root trailing slash aligns with ResourceIdentity")
+      assert(Dpop.check(rootSlash, "POST", "http://localhost:5309", Some("tok"), now, settings).isRight, "root path stays /")
+
+  test("Dpop.client parses WWW-Authenticate properly and caches DPoP-Nonce per origin"):
+    for
+      seen <- cats.effect.Ref.of[IO, List[(String, Option[String])]](Nil)
+      app = HttpApp[IO] { req =>
+        val host = req.uri.authority.map(_.renderString).getOrElse("")
+        val proofNonce = req.headers.get(Dpop.HeaderName).map(_.head.value).flatMap { p =>
+          Jwt.parse(p).toOption.flatMap(_.payload.hcursor.get[String]("nonce").toOption)
+        }
+        seen.update(_ :+ (host -> proofNonce)) >> {
+          if host == "a.localhost" || host == "a.localhost:80" then
+            if proofNonce.contains("nonce-a") then IO.pure(Response[IO](Status.Ok))
+            else
+              IO.pure(
+                Response[IO](Status.Unauthorized).putHeaders(
+                  Header.Raw(AuthChallenge.HeaderName, """DPoP error="use_dpop_nonce""""),
+                  Header.Raw(Dpop.NonceHeader, "nonce-a")
+                )
+              )
+          else if host == "b.localhost" then
+            if proofNonce.contains("nonce-b") then IO.pure(Response[IO](Status.Ok))
+            else
+              IO.pure(
+                Response[IO](Status.Unauthorized).putHeaders(
+                  Header.Raw(AuthChallenge.HeaderName, """DPoP error="use_dpop_nonce""""),
+                  Header.Raw(Dpop.NonceHeader, "nonce-b")
+                )
+              )
+          else
+            // False-positive text in error_description on a Bearer challenge must NOT trigger a retry.
+            IO.pure(
+              Response[IO](Status.Unauthorized).putHeaders(
+                Header.Raw(AuthChallenge.HeaderName, """Bearer error="invalid_token", error_description="use_dpop_nonce""""),
+                Header.Raw(Dpop.NonceHeader, "nonce-c")
+              )
+            )
+        }
+      }
+      http <- Dpop.client[IO](Client.fromHttpApp(app), key)
+      rA   <- http.run(Request[IO](Method.POST, uri"http://a.localhost/mcp").putHeaders(Header.Raw(CIString("Authorization"), "DPoP tok"))).use(r => IO.pure(r.status))
+      rB   <- http.run(Request[IO](Method.POST, uri"http://b.localhost/mcp").putHeaders(Header.Raw(CIString("Authorization"), "DPoP tok"))).use(r => IO.pure(r.status))
+      rA2  <- http.run(Request[IO](Method.POST, uri"http://a.localhost:80/mcp").putHeaders(Header.Raw(CIString("Authorization"), "DPoP tok"))).use(r => IO.pure(r.status))
+      rC   <- http.run(Request[IO](Method.POST, uri"http://c.localhost/mcp").putHeaders(Header.Raw(CIString("Authorization"), "DPoP tok"))).use(r => IO.pure(r.status))
+      log  <- seen.get
+    yield
+      assertEquals(rA, Status.Ok)
+      assertEquals(rB, Status.Ok)
+      assertEquals(rA2, Status.Ok)
+      assertEquals(rC, Status.Unauthorized)
+      // a.localhost: initial None -> retried with nonce-a; b.localhost: initial None (NOT nonce-a!) -> retried with nonce-b;
+      // a.localhost:80 reuses cached nonce-a; c.localhost does not retry on Bearer challenge.
+      assertEquals(
+        log,
+        List(
+          "a.localhost"    -> None,
+          "a.localhost"    -> Some("nonce-a"),
+          "b.localhost"    -> None,
+          "b.localhost"    -> Some("nonce-b"),
+          "a.localhost:80" -> Some("nonce-a"),
+          "c.localhost"    -> None
+        )
+      )

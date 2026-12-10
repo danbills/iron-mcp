@@ -11,7 +11,7 @@ import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
 import io.github.iltotore.iron.constraint.all.*
 import ironmcp.protocol.*
-import ironmcp.server.{McpException, NotificationSink, OnUnhandled, ServerHandler}
+import ironmcp.server.{McpException, McpServer, NotificationSink, OnUnhandled, ServerHandler}
 import ironmcp.tasks.TaskModels.*
 
 /** Server wrapper implementing the Tasks Extension (SEP-2663, Handbook §7.3).
@@ -88,41 +88,54 @@ final class TaskServer[F[_]: {Temporal, ApplicativeThrow}] (
   ): F[Option[JsonRpcMessage]] =
     OnUnhandled.recover(message, hook)(handleEmitting(message, emit))
 
+  private def withTaskParams[P: Decoder](id: RequestId, params: Option[Json])(
+      run: P => F[Option[JsonRpcMessage]]
+  ): F[Option[JsonRpcMessage]] =
+    val raw = params.getOrElse(Json.obj())
+    val decoded = for
+      meta <- raw.hcursor.get[RequestMeta]("_meta")
+      p    <- raw.as[P]
+    yield (meta, p)
+    decoded match
+      case Left(failure) =>
+        val rawMsg = failure.getMessage
+        val msg: NonEmptyString =
+          if rawMsg.isEmpty then "Invalid params" else rawMsg.assume[Not[Empty]]
+        Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, msg, Some(rawMsg.asJson)))))
+      case Right((meta, p)) =>
+        McpServer.checkVersion(meta) match
+          case Left(error) => Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(id), error)))
+          case Right(_)    => run(p)
+
   private def handleGetTask(id: RequestId, params: Option[Json]): F[Option[JsonRpcMessage]] =
-    params.flatMap(_.as[GetTaskParams].toOption) match
-      case None =>
-        Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, "Invalid tasks/get params"))))
-      case Some(p) =>
-        store.get(p.taskId, owner).map {
-          case Some(snapshot) =>
-            Some(JsonRpcMessage.Success(id, snapshot.asJson))
-          case None =>
-            Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, s"Task '${p.taskId}' not found".assume[Not[Empty]])))
-        }
+    withTaskParams[GetTaskParams](id, params) { p =>
+      store.get(p.taskId, owner).map {
+        case Some(snapshot) =>
+          Some(JsonRpcMessage.Success(id, snapshot.asJson))
+        case None =>
+          Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, s"Task '${p.taskId}' not found".assume[Not[Empty]])))
+      }
+    }
 
   private def handleCancelTask(id: RequestId, params: Option[Json]): F[Option[JsonRpcMessage]] =
-    params.flatMap(_.as[CancelTaskParams].toOption) match
-      case None =>
-        Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, "Invalid tasks/cancel params"))))
-      case Some(p) =>
-        store.cancel(p.taskId, owner).map {
-          case Some(res) =>
-            Some(JsonRpcMessage.Success(id, res.asJson))
-          case None =>
-            Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, s"Task '${p.taskId}' not found".assume[Not[Empty]])))
-        }
+    withTaskParams[CancelTaskParams](id, params) { p =>
+      store.cancel(p.taskId, owner).map {
+        case Some(res) =>
+          Some(JsonRpcMessage.Success(id, res.asJson))
+        case None =>
+          Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, s"Task '${p.taskId}' not found".assume[Not[Empty]])))
+      }
+    }
 
   private def handleUpdateTask(id: RequestId, params: Option[Json]): F[Option[JsonRpcMessage]] =
-    params.flatMap(_.as[UpdateTaskParams].toOption) match
-      case None =>
-        Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, "Invalid tasks/update params"))))
-      case Some(p) =>
-        store.update(p.taskId, p.inputResponses, owner).map {
-          case Some(res) =>
-            Some(JsonRpcMessage.Success(id, res.asJson))
-          case None =>
-            Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, s"Task '${p.taskId}' not found".assume[Not[Empty]])))
-        }
+    withTaskParams[UpdateTaskParams](id, params) { p =>
+      store.update(p.taskId, p.inputResponses, owner).map {
+        case Some(res) =>
+          Some(JsonRpcMessage.Success(id, res.asJson))
+        case None =>
+          Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, s"Task '${p.taskId}' not found".assume[Not[Empty]])))
+      }
+    }
 
   private def handleToolsCall(req: JsonRpcMessage.Request, emit: NotificationSink[F]): F[Option[JsonRpcMessage]] =
     val toolName = req.params.flatMap(_.hcursor.get[String]("name").toOption).getOrElse("")

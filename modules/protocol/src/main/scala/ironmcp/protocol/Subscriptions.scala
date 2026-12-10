@@ -13,12 +13,12 @@ final case class SubscriptionFilter(
     promptsListChanged: Option[Boolean] = None,
     resourcesListChanged: Option[Boolean] = None,
     resourceSubscriptions: Option[List[Uri]] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class SubscriptionsListenParams(
     notifications: SubscriptionFilter,
     _meta: RequestMeta
-) derives Codec.AsObject
+) derives WireCodec
 
 /** The subscription id is mandatory here, so it is a plain field rather than an
   * optional buried in `_meta`; the encoder puts it where the spec wants it.

@@ -1,11 +1,13 @@
 package ironmcp
 package tasks
 
-import cats.effect.{Async, Concurrent, Deferred, Ref, Resource, Temporal}
+import cats.effect.{Async, Clock, Concurrent, Deferred, Ref, Resource, Temporal}
 import cats.syntax.all.*
 import io.circe.Json
+import io.github.iltotore.iron.*
+import io.github.iltotore.iron.constraint.all.*
 import ironmcp.eventlog.EventLog
-import ironmcp.protocol.{CallToolParams, CallToolResult, JsonRpcError}
+import ironmcp.protocol.{CacheTtlMsC, CallToolParams, CallToolResult, Iso8601Timestamp, JsonRpcError, PositiveLongC}
 import ironmcp.tasks.TaskModels.*
 
 /** Storage and state machine for background MCP tasks.
@@ -124,7 +126,7 @@ object TaskStore:
       live: Ref[F, Map[String, Live[F]]],
       defaultPollIntervalMs: Long,
       defaultTtlMs: Long
-  )(using F: Concurrent[F])
+  )(using F: Concurrent[F], clock: Clock[F])
       extends TaskStore[F]:
 
     /** Decides a change, then does what its events ask of this process. */
@@ -140,7 +142,10 @@ object TaskStore:
       case _                             => F.unit
 
     def get(taskId: String, owner: Option[String]): F[Option[GetTaskResult]] =
-      log.state.map(_.tasks.get(taskId).filter(_.visibleTo(owner)).map(_.toGetResult))
+      (log.state, clock.realTime).mapN { (state, now) =>
+        val nowMs = now.toMillis
+        state.tasks.get(taskId).filter(t => t.visibleTo(owner) && !t.expired(nowMs)).map(_.toGetResult)
+      }
 
     def create(
         taskId: String,
@@ -152,13 +157,27 @@ object TaskStore:
     ): F[CreateTaskResult] =
       val poll = if pollIntervalMs > 0 then pollIntervalMs else defaultPollIntervalMs
       val ttl  = if ttlMs > 0 then ttlMs else defaultTtlMs
-      live.update(_.updated(taskId, Live(cancelHook, None))) *>
-        change { (s, now) =>
+      for
+        refinedId <- F.fromEither(
+          taskId.refineEither[Not[Empty]].leftMap(e => IllegalArgumentException(s"taskId must not be empty: $e"))
+        )
+        _ <- live.update(_.updated(refinedId, Live(cancelHook, None)))
+        createdAtMs <- change { (s, now) =>
           // Finished tasks past their TTL go, so the state cannot grow without bound.
           val expired = s.expired(now)
           val purge   = if expired.isEmpty then Nil else List(TaskEvent.Purged(expired))
-          (purge :+ TaskEvent.Created(taskId, call, owner, poll, ttl, now), ())
-        }.as(CreateTaskResult(taskId = taskId, status = TaskStatus.Working, pollIntervalMs = Some(poll), ttlMs = Some(ttl)))
+          (purge :+ TaskEvent.Created(refinedId, call, owner, poll, ttl, now), now)
+        }
+      yield
+        val ts = Iso8601Timestamp.fromEpochMillis(createdAtMs)
+        CreateTaskResult(
+          taskId = refinedId,
+          status = TaskStatus.Working,
+          pollIntervalMs = poll.refineOption[PositiveLongC],
+          ttlMs = ttl.refineOption[CacheTtlMsC],
+          createdAt = Some(ts),
+          lastUpdatedAt = Some(ts)
+        )
 
     def attach(taskId: String, cancelHook: F[Unit]): F[Unit] =
       live.update(m => m.updated(taskId, m.get(taskId).fold(Live(cancelHook, None))(_.copy(cancelHook = cancelHook))))
@@ -215,23 +234,29 @@ object TaskStore:
       round
 
     def cancel(taskId: String, owner: Option[String]): F[Option[CancelTaskResult]] =
-      change { (s, now) =>
-        s.tasks.get(taskId).filter(_.visibleTo(owner)) match
-          case Some(t) if t.running => (List(TaskEvent.Cancelled(taskId, now)), Some(CancelTaskResult(taskId, TaskStatus.Cancelled)))
-          case Some(t)              => (Nil, Some(CancelTaskResult(taskId, t.status)))
-          case None                 => (Nil, None)
-      }.flatTap {
-        case Some(CancelTaskResult(_, TaskStatus.Cancelled)) =>
-          live.modify(m => (m - taskId, m.get(taskId))).flatMap(_.traverse_(_.cancelHook))
-        case _ => F.unit
-      }
+      taskId.refineOption[Not[Empty]] match
+        case None => F.pure(None)
+        case Some(id) =>
+          change { (s, now) =>
+            s.tasks.get(id).filter(_.visibleTo(owner)) match
+              case Some(t) if t.running => (List(TaskEvent.Cancelled(id, now)), Some(CancelTaskResult(id, TaskStatus.Cancelled)))
+              case Some(t)              => (Nil, Some(CancelTaskResult(id, t.status)))
+              case None                 => (Nil, None)
+          }.flatTap {
+            case Some(CancelTaskResult(_, TaskStatus.Cancelled)) =>
+              live.modify(m => (m - id, m.get(id))).flatMap(_.traverse_(_.cancelHook))
+            case _ => F.unit
+          }
 
     def update(taskId: String, inputResponses: Map[String, Json], owner: Option[String]): F[Option[UpdateTaskResult]] =
-      change { (s, now) =>
-        s.tasks.get(taskId).filter(_.visibleTo(owner)) match
-          case Some(t) if t.status == TaskStatus.InputRequired =>
-            // Back to working; the answers wait in the task until it takes them.
-            (List(TaskEvent.Answered(taskId, inputResponses, now)), Some(UpdateTaskResult(taskId, TaskStatus.Working)))
-          case Some(t) => (Nil, Some(UpdateTaskResult(taskId, t.status)))
-          case None    => (Nil, None)
-      }
+      taskId.refineOption[Not[Empty]] match
+        case None => F.pure(None)
+        case Some(id) =>
+          change { (s, now) =>
+            s.tasks.get(id).filter(_.visibleTo(owner)) match
+              case Some(t) if t.status == TaskStatus.InputRequired =>
+                // Back to working; the answers wait in the task until it takes them.
+                (List(TaskEvent.Answered(id, inputResponses, now)), Some(UpdateTaskResult(id, TaskStatus.Working)))
+              case Some(t) => (Nil, Some(UpdateTaskResult(id, t.status)))
+              case None    => (Nil, None)
+          }

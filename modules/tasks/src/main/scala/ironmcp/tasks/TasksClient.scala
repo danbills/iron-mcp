@@ -54,16 +54,15 @@ final class TasksClient[F[_]: {Temporal, MonadThrow}] (
         method.refineEither[Not[Empty]].leftMap(_ => McpClientError.Malformed("empty method name"))
       )
       message = new JsonRpcMessage.Request(
-        RequestId.Num(id),
+        RequestId.Text(s"task-$id".assume[Not[Empty]]),
         methodName,
         Some(Json.fromJsonObject(params.add("_meta", metaJson)))
       )
       reply <- transport.request(message)
       result <- reply match
         case JsonRpcMessage.Success(_, json) =>
-          val completedJson = json.mapObject(obj => if obj.contains("resultType") then obj else obj.add("resultType", Json.fromString("complete")))
           MonadThrow[F].fromEither(
-            completedJson.as[R].leftMap(f => McpClientError.Malformed(s"$method: ${f.getMessage}"))
+            json.as[R].leftMap(f => McpClientError.Malformed(s"$method: ${f.getMessage}"))
           )
         case JsonRpcMessage.Failure(_, error) =>
           MonadThrow[F].raiseError(McpClientError.Rpc(error))
@@ -82,7 +81,8 @@ final class TasksClient[F[_]: {Temporal, MonadThrow}] (
       if resultType.contains("task") then
         MonadThrow[F].fromEither(json.as[CreateTaskResult].leftMap(f => McpClientError.Malformed(s"tools/call: ${f.getMessage}")))
       else
-        MonadThrow[F].fromEither(json.as[CallToolResult].leftMap(f => McpClientError.Malformed(s"tools/call: ${f.getMessage}")))
+        val completed = json.mapObject(obj => if obj.contains("resultType") then obj else obj.add("resultType", Json.fromString("complete")))
+        MonadThrow[F].fromEither(completed.as[CallToolResult].leftMap(f => McpClientError.Malformed(s"tools/call: ${f.getMessage}")))
     }
 
   /** Polls the status of an ongoing task. */
@@ -109,37 +109,43 @@ final class TasksClient[F[_]: {Temporal, MonadThrow}] (
       defaultPollInterval: FiniteDuration = 100.millis,
       maxPolls: Int = 300
   ): F[CallToolResult] =
+    val fallbackInterval = if defaultPollInterval > Duration.Zero then defaultPollInterval else 100.millis
     callToolAsTask(name, arguments).flatMap {
       case res: CallToolResult =>
         Temporal[F].pure(res)
       case created: CreateTaskResult =>
         pollUntilTerminal(
           created.taskId,
-          created.pollIntervalMs.map(ms => ms.millis).getOrElse(defaultPollInterval),
+          nextPollInterval(created.pollIntervalMs, fallbackInterval),
+          maxPolls,
           maxPolls
         )
     }
 
+  private def nextPollInterval(serverMs: Option[PositiveLong], current: FiniteDuration): FiniteDuration =
+    serverMs.fold(current)(ms => (ms: Long).millis)
+
   private def pollUntilTerminal(
       taskId: String,
       interval: FiniteDuration,
+      maxPolls: Int,
       pollsLeft: Int
   ): F[CallToolResult] =
     if pollsLeft <= 0 then
-      MonadThrow[F].raiseError(McpClientError.RetryBudgetExhausted(300))
+      MonadThrow[F].raiseError(McpClientError.RetryBudgetExhausted(maxPolls))
     else
       Temporal[F].sleep(interval) *> getTask(taskId).flatMap { snapshot =>
         snapshot.status match
           case TaskStatus.Working =>
-            val nextInterval = snapshot.pollIntervalMs.map(ms => ms.millis).getOrElse(interval)
-            pollUntilTerminal(taskId, nextInterval, pollsLeft - 1)
+            val nextInterval = nextPollInterval(snapshot.pollIntervalMs, interval)
+            pollUntilTerminal(taskId, nextInterval, maxPolls, pollsLeft - 1)
           case TaskStatus.InputRequired =>
             // Answered with this client's handlers; a request none can answer fails the call.
-            val nextInterval = snapshot.pollIntervalMs.map(ms => ms.millis).getOrElse(interval)
+            val nextInterval = nextPollInterval(snapshot.pollIntervalMs, interval)
             snapshot.inputRequests.getOrElse(Map.empty).toList
               .traverse((key, request) => client.answer(key, request).map(key -> _))
               .flatMap(answers => updateTask(taskId, answers.toMap))
-              .flatMap(_ => pollUntilTerminal(taskId, nextInterval, pollsLeft - 1))
+              .flatMap(_ => pollUntilTerminal(taskId, nextInterval, maxPolls, pollsLeft - 1))
           case TaskStatus.Completed =>
             snapshot.result match
               case Some(callResult) => MonadThrow[F].pure(callResult)

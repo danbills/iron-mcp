@@ -173,7 +173,7 @@ class DownstreamAuthSuite extends CatsEffectSuite:
       anonymous <- SessionTools.whoami[IO](None, policy).run(CallToolParams("whoami", meta), Emit.none[IO])
     yield
       def session(r: CallToolResult | InputRequiredResult) = r match
-        case c: CallToolResult => c.structuredContent.flatMap(_.asObject).getOrElse(fail(s"no structured content in $c"))
+        case c: CallToolResult => c.structuredContent.getOrElse(fail(s"no structured content in $c"))
         case other             => fail(other.toString)
       val s = session(signedIn)
       assertEquals(s("unlocked").flatMap(_.asArray).map(_.flatMap(_.asString)), Some(Vector("read", "sign_out", "whoami")))
@@ -198,3 +198,16 @@ class DownstreamAuthSuite extends CatsEffectSuite:
     val s      = SessionTools.session(Some(reader), policy)
     assertEquals(s.locked.map(l => l.name -> l.unlockWith), List("admin" -> None, "export" -> Some("unlock_export")))
     assertEquals(Access.of(unlock.definition), Some(Access.Scopes(Set("mcp:read", "mcp:export"))))
+
+  test("DownstreamAuth HTML-escapes api.name in the response page title"):
+    val hostile = api.copy(name = """gh</title><script>alert("x")</script>""")
+    for
+      challenges <- Ref.of[IO, Map[String, String]](Map.empty)
+      vault      <- TokenVault.inMemory[IO](vaultKey)
+      auth       <- DownstreamAuth[IO](thirdParty(challenges), hostile, vault, ticketKey, "http://mcp.localhost/oauth/downstream/gh/start")
+      res        <- auth.routes.orNotFound.run(Request[IO](Method.GET, Uri.unsafeFromString("http://mcp.localhost/oauth/downstream/gh/start?ticket=invalid")))
+      body       <- res.as[String]
+    yield
+      assertEquals(res.status, Status.BadRequest)
+      assert(!body.contains("<script>"), body)
+      assert(body.contains("<title>gh&lt;/title&gt;&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;</title>"), body)

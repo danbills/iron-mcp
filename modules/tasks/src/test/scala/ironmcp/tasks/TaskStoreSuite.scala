@@ -4,7 +4,7 @@ package tasks
 import cats.effect.{IO, Ref}
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.constraint.all.*
-import ironmcp.protocol.{CallToolResult, ContentBlock, JsonRpcError}
+import ironmcp.protocol.{CallToolResult, ContentBlock, Iso8601TimestampC, JsonRpcError}
 import ironmcp.tasks.TaskModels.*
 import munit.CatsEffectSuite
 
@@ -16,9 +16,12 @@ class TaskStoreSuite extends CatsEffectSuite:
       created <- store.create("task-1", pollIntervalMs = 500L, ttlMs = 60000L, cancelHook = IO.unit, owner = None)
       _ = assertEquals(created.taskId, "task-1")
       _ = assertEquals(created.status, TaskStatus.Working)
+      _ = assert(created.createdAt.isDefined)
+      _ = assertEquals(created.lastUpdatedAt, created.createdAt)
 
       initialSnap <- store.get("task-1", None)
       _ = assertEquals(initialSnap.map(_.status), Some(TaskStatus.Working))
+      _ = assertEquals(initialSnap.flatMap(_.createdAt), created.createdAt)
 
       callRes = CallToolResult(content = List(ContentBlock.Text("Done!")))
       _ <- store.complete("task-1", callRes)
@@ -26,6 +29,9 @@ class TaskStoreSuite extends CatsEffectSuite:
       completedSnap <- store.get("task-1", None)
       _ = assertEquals(completedSnap.map(_.status), Some(TaskStatus.Completed))
       _ = assertEquals(completedSnap.flatMap(_.result), Some(callRes))
+      _ = assertEquals(completedSnap.flatMap(_.createdAt), created.createdAt)
+      _ = assert(completedSnap.flatMap(_.lastUpdatedAt).exists(u => (u: String).endsWith("Z")))
+      _ = assert(completedSnap.flatMap(_.lastUpdatedAt).exists(u => (u: String).refineEither[Iso8601TimestampC].isRight))
     yield ()
 
   test("TaskStore cancellation triggers cancelHook and sets status to Cancelled"):
@@ -99,8 +105,8 @@ class TaskStoreSuite extends CatsEffectSuite:
       _     <- store.create("t-new", pollIntervalMs = 100L, ttlMs = 100L, cancelHook = IO.unit, owner = None)
       evicted <- store.get("t-def", None)
     yield
-      assertEquals(c0.pollIntervalMs, Some(250L))
-      assertEquals(c0.ttlMs, Some(1L))
+      assertEquals(c0.pollIntervalMs: Option[Long], Some(250L))
+      assertEquals(c0.ttlMs: Option[Long], Some(1L))
       assertEquals(g1.map(_.status), Some(TaskStatus.InputRequired))
       assertEquals(u1.map(_.status), Some(TaskStatus.Working))
       assertEquals(u2.map(_.status), Some(TaskStatus.Working))
@@ -108,3 +114,36 @@ class TaskStoreSuite extends CatsEffectSuite:
       assertEquals(cMiss, None)
       assertEquals(uMiss, None)
       assertEquals(evicted, None)
+
+  test("store.get returns None for expired finished tasks without waiting for store.create"):
+    import scala.concurrent.duration.*
+    for
+      store <- TaskStore.inMemory[IO](defaultPollIntervalMs = 100L, defaultTtlMs = 20L)
+      _     <- store.create("t-done", pollIntervalMs = 100L, ttlMs = 20L, cancelHook = IO.unit, owner = None)
+      _     <- store.create("t-running", pollIntervalMs = 100L, ttlMs = 20L, cancelHook = IO.unit, owner = None)
+      _     <- store.complete("t-done", CallToolResult(content = Nil))
+      _     <- IO.sleep(50.millis)
+      // No store.create called after expiry: store.get itself checks current clock
+      expiredDone <- store.get("t-done", None)
+      stillRun    <- store.get("t-running", None)
+    yield
+      assertEquals(expiredDone, None)
+      assertEquals(stillRun.map(_.status), Some(TaskStatus.Working))
+
+  test("TaskStore rejects empty taskId on create, returns None for empty taskId on cancel/update, and clears empty statusMessage"):
+    for
+      store      <- TaskStore.inMemory[IO]()
+      badCreate  <- store.create("", pollIntervalMs = 100L, ttlMs = 1000L, cancelHook = IO.unit, owner = None).attempt
+      badCancel  <- store.cancel("", None)
+      badUpdate  <- store.update("", Map.empty, None)
+      _          <- store.create("t-msg", pollIntervalMs = 100L, ttlMs = 1000L, cancelHook = IO.unit, owner = None)
+      _          <- store.setStatusMessage("t-msg", "working hard")
+      withMsg    <- store.get("t-msg", None)
+      _          <- store.setStatusMessage("t-msg", "")
+      clearedMsg <- store.get("t-msg", None)
+    yield
+      assert(badCreate.left.exists(_.isInstanceOf[IllegalArgumentException]), badCreate)
+      assertEquals(badCancel, None)
+      assertEquals(badUpdate, None)
+      assertEquals(withMsg.flatMap(_.statusMessage).map(identity[String]), Some("working hard"))
+      assertEquals(clearedMsg.flatMap(_.statusMessage), None)

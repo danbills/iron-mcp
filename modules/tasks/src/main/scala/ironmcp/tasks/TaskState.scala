@@ -2,12 +2,18 @@ package ironmcp
 package tasks
 
 import io.circe.{Codec, Json}
+import io.circe.derivation.{ConfiguredDecoder, ConfiguredEncoder}
+import io.github.iltotore.iron.*
+import io.github.iltotore.iron.constraint.all.*
 import ironmcp.eventlog.{EventJournal, Evolve, JournalFailed}
-import ironmcp.protocol.{CallToolParams, CallToolResult, JsonRpcError}
+import ironmcp.protocol.{CacheTtlMsC, CallToolParams, CallToolResult, Iso8601Timestamp, JsonRpcError, PositiveLongC}
 import ironmcp.tasks.TaskModels.*
 
 /** Answers a `tasks/update` brought for the requests keyed `asked`, which the task has not taken yet. */
-final case class Answers(asked: Set[String], responses: Map[String, Json]) derives Codec.AsObject
+final case class Answers(asked: Set[String], responses: Map[String, Json])
+
+object Answers:
+  given Codec.AsObject[Answers] = TaskModels.wireCodec[Answers]
 
 /** A task as the store keeps it. Times are epoch milliseconds.
   *
@@ -31,7 +37,7 @@ final case class TaskRecord(
     answers: Option[Answers] = None,
     statusMessage: Option[String] = None,
     checkpoints: Map[String, Json] = Map.empty
-) derives Codec.AsObject:
+):
 
   /** An owned task is visible to its owner only. */
   def visibleTo(caller: Option[String]): Boolean = owner.forall(o => caller.contains(o))
@@ -43,22 +49,25 @@ final case class TaskRecord(
 
   def toGetResult: GetTaskResult =
     GetTaskResult(
-      taskId = taskId,
+      taskId = taskId.refineEither[Not[Empty]].fold(e => throw IllegalArgumentException(s"Invalid taskId in TaskRecord: $e"), identity),
       status = status,
-      pollIntervalMs = Some(pollIntervalMs),
-      ttlMs = Some(ttlMs),
-      createdAt = Some(createdAt / 1000),
-      lastUpdatedAt = Some(lastUpdatedAt / 1000),
+      pollIntervalMs = pollIntervalMs.refineOption[PositiveLongC],
+      ttlMs = ttlMs.refineOption[CacheTtlMsC],
+      createdAt = Some(Iso8601Timestamp.fromEpochMillis(createdAt)),
+      lastUpdatedAt = Some(Iso8601Timestamp.fromEpochMillis(lastUpdatedAt)),
       result = result,
       error = error,
       inputRequests = inputRequests,
-      statusMessage = statusMessage
+      statusMessage = statusMessage.flatMap(_.refineOption[Not[Empty]])
     )
+
+object TaskRecord:
+  given Codec.AsObject[TaskRecord] = TaskModels.wireCodec[TaskRecord]
 
 /** What happened to a task: the store's only writes, and what its journal keeps. Each carries its own time, so
   * replaying them reads no clock.
   */
-enum TaskEvent derives Codec.AsObject:
+enum TaskEvent:
   case Created(
       taskId: String,
       call: Option[CallToolParams],
@@ -78,14 +87,26 @@ enum TaskEvent derives Codec.AsObject:
   case Cancelled(taskId: String, at: Long)
   case Purged(taskIds: List[String])
 
+object TaskEvent:
+  // Only `Created` carries Option fields directly (`call`, `owner`); `Checkpointed.value` is a required Json
+  // that may legitimately be `Json.Null`, so we only strip nulls from `Created`'s object.
+  given Codec.AsObject[TaskEvent] = Codec.AsObject.from(
+    ConfiguredDecoder.derived[TaskEvent](using TaskModels.codecConfig),
+    ConfiguredEncoder.derived[TaskEvent](using TaskModels.codecConfig).mapJsonObject { obj =>
+      obj("Created").flatMap(_.asObject) match
+        case Some(created) => obj.add("Created", Json.fromJsonObject(created.filter(!_._2.isNull)))
+        case None          => obj
+    }
+  )
+
 /** Every task, as the events so far leave them. Applying an event is pure, and the only way the state changes. */
-final case class TaskState(tasks: Map[String, TaskRecord]) derives Codec.AsObject:
+final case class TaskState(tasks: Map[String, TaskRecord]):
 
   def apply(event: TaskEvent): TaskState = event match
     case TaskEvent.Created(id, call, owner, poll, ttl, at) =>
       TaskState(tasks.updated(id, TaskRecord(id, call, owner, TaskStatus.Working, poll, ttl, at, at)))
     case TaskEvent.StatusMessageSet(id, message, at) =>
-      running(id, at)(_.copy(statusMessage = Some(message)))
+      running(id, at)(_.copy(statusMessage = Option.when(message.nonEmpty)(message)))
     case TaskEvent.InputRequested(id, requests, at) =>
       running(id, at)(_.copy(status = TaskStatus.InputRequired, inputRequests = Some(requests), answers = None))
     case TaskEvent.Answered(id, responses, at) =>
@@ -125,6 +146,8 @@ final case class TaskState(tasks: Map[String, TaskRecord]) derives Codec.AsObjec
 
 object TaskState:
   val empty: TaskState = TaskState(Map.empty)
+
+  given Codec.AsObject[TaskState] = TaskModels.wireCodec[TaskState]
 
   given Evolve[TaskState, TaskEvent] with
     def initial: TaskState                                  = empty

@@ -38,10 +38,10 @@ final class Emit[F[_]] private (val progressToken: Option[ProgressToken], sink: 
         val params = ProgressParams(
           progressToken = token,
           progress = progress.max(0.0).assume[GreaterEqual[0.0]],
-          total = total,
+          total = total.map(_.max(0.0).assume[GreaterEqual[0.0]]),
           message = message.filter(_.nonEmpty).map(_.assume[Not[Empty]])
         )
-        sink(JsonRpcMessage.Notification("notifications/progress", Some(params.asJson.deepDropNullValues)))
+        sink(JsonRpcMessage.Notification("notifications/progress", Some(params.asJson)))
 
 object Emit:
 

@@ -44,7 +44,11 @@ object TraceApp:
       status: String,
       errorMessage: Option[String],
       attributes: Map[String, Json]
-  ) derives Encoder.AsObject, JsonSchemaOf
+  ) derives JsonSchemaOf
+
+  object TraceSpanView:
+    given Encoder.AsObject[TraceSpanView] =
+      Encoder.AsObject.derived[TraceSpanView].mapJsonObject(_.filter(!_._2.isNull))
 
   final case class TraceReport(
       serviceName: String,
@@ -134,7 +138,7 @@ object TraceApp:
     name        = "MCP Server Trace Viewer",
     html        = html,
     description = Some("Interactive waterfall timeline, latency breakdown, and Perfetto/OTLP exporter for MCP server traces."),
-    meta        = UiResourceMeta(prefersBorder = Some(true))
+    meta        = UiResourceMeta(permissions = Some(UiPermissions.clipboardWrite), prefersBorder = Some(true))
   )
 
   val html: String =
@@ -337,14 +341,23 @@ object TraceApp:
       |      m.error ? reject(new Error(m.error.message || "RPC error")) : resolve(m.result);
       |      return;
       |    }
-      |    if (m.method === "ui/notifications/tool-input" && m.params && m.params.toolName) toolName = m.params.toolName;
       |    if (m.method === "ui/notifications/tool-result" && m.params && m.params.structuredContent) render(m.params.structuredContent);
-      |    if (m.method === "ui/notifications/host-context-changed" && m.params && m.params.theme) document.documentElement.setAttribute("data-theme", m.params.theme);
+      |    if (m.method === "ui/notifications/host-context-changed" && m.params) {
+      |      if (m.params.theme) document.documentElement.setAttribute("data-theme", m.params.theme);
+      |      if (m.params.toolInfo && m.params.toolInfo.tool && m.params.toolInfo.tool.name) toolName = m.params.toolInfo.tool.name;
+      |    }
       |    if (m.method === "ui/resource-teardown" && m.id !== undefined) host.postMessage({ jsonrpc: "2.0", id: m.id, result: {} }, "*");
       |  });
       |  new ResizeObserver(reportSize).observe(document.body);
       |  rpc("ui/initialize", { appInfo: { name: "iron-mcp-trace-viewer", version: "0.1.0" }, appCapabilities: {}, protocolVersion: "2026-01-26" })
-      |    .then(() => { host.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*"); reportSize(); })
+      |    .then((res) => {
+      |      if (res && res.hostContext) {
+      |        if (res.hostContext.toolInfo && res.hostContext.toolInfo.tool && res.hostContext.toolInfo.tool.name) toolName = res.hostContext.toolInfo.tool.name;
+      |        if (res.hostContext.theme) document.documentElement.setAttribute("data-theme", res.hostContext.theme);
+      |      }
+      |      host.postMessage({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} }, "*");
+      |      reportSize();
+      |    })
       |    .catch(() => {});
       |})();
       |</script>

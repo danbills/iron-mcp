@@ -189,3 +189,14 @@ class ServerTraceSuite extends CatsEffectSuite:
     val hex = "^[0-9a-f]+$".r
     assert(List.fill(50)(TraceRecorder.randomHex16()).forall(id => id.length == 16 && hex.matches(id)))
     assert(List.fill(50)(TraceRecorder.randomHex32()).forall(id => id.length == 32 && hex.matches(id)))
+
+  test("TraceSpan omits absent parentSpanId and target while preserving null attributes"):
+    val rendered = TraceRenderer.renderJson(
+      ServerTrace("svc", "1", List(span(Map("empty" -> Json.Null, "ok" -> Json.True)))),
+      TraceFormat.Json
+    )
+    val entry = rendered.hcursor.downField("spans").downN(0)
+    assertEquals(entry.downField("parentSpanId").focus, None)
+    assertEquals(entry.downField("target").focus, None)
+    assertEquals(entry.downField("attributes").downField("empty").focus, Some(Json.Null))
+    assertEquals(entry.downField("attributes").downField("ok").focus, Some(Json.True))

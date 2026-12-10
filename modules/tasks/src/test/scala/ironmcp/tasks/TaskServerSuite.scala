@@ -7,6 +7,7 @@ import io.circe.*
 import io.circe.syntax.*
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
+import io.github.iltotore.iron.circe.given
 import io.github.iltotore.iron.constraint.all.*
 import ironmcp.protocol.*
 import ironmcp.schema.JsonSchemaOf
@@ -124,6 +125,8 @@ class TaskServerSuite extends CatsEffectSuite:
       _ = assertEquals(json.hcursor.get[String]("resultType"), Right("task"))
       taskId = json.hcursor.get[String]("taskId").fold(fail("the result has no taskId", _), identity)
       _ = assertEquals(json.hcursor.get[TaskStatus]("status"), Right(TaskStatus.Working))
+      _ = assert(json.hcursor.get[Iso8601Timestamp]("createdAt").isRight)
+      _ = assert(json.hcursor.get[Iso8601Timestamp]("lastUpdatedAt").isRight)
 
       // Wait a moment for the background fiber to complete
       _ <- IO.sleep(500.millis)
@@ -138,6 +141,8 @@ class TaskServerSuite extends CatsEffectSuite:
       _ = assert(getRes.isDefined)
       getJson = resultOf(getRes)
       _ = assertEquals(getJson.hcursor.get[TaskStatus]("status"), Right(TaskStatus.Completed))
+      _ = assertEquals(getJson.hcursor.get[Iso8601Timestamp]("createdAt"), json.hcursor.get[Iso8601Timestamp]("createdAt"))
+      _ = assert(getJson.hcursor.get[Iso8601Timestamp]("lastUpdatedAt").isRight)
       text = getJson.hcursor.downField("result").downField("content").downArray.get[String]("text")
       _ = assertEquals(text, Right("Report generated after 0s."))
     yield ()
@@ -243,12 +248,12 @@ class TaskServerSuite extends CatsEffectSuite:
       )
       badGet    <- server.handle(JsonRpcMessage.Request(RequestId.Num(1), "tasks/get", Some(Json.obj())))
       badCancel <- server.handle(JsonRpcMessage.Request(RequestId.Num(2), "tasks/cancel", Some(Json.obj())))
-      missCancel<- server.handle(JsonRpcMessage.Request(RequestId.Num(3), "tasks/cancel", Some(Json.obj("taskId" -> "nope".asJson))))
+      missCancel<- server.handle(JsonRpcMessage.Request(RequestId.Num(3), "tasks/cancel", Some(Json.obj("taskId" -> "nope".asJson, "_meta" -> tasksMeta))))
       badUpdate <- server.handle(JsonRpcMessage.Request(RequestId.Num(4), "tasks/update", Some(Json.obj())))
-      missUpdate<- server.handle(JsonRpcMessage.Request(RequestId.Num(5), "tasks/update", Some(Json.obj("taskId" -> "nope".asJson, "inputResponses" -> Json.obj()))))
+      missUpdate<- server.handle(JsonRpcMessage.Request(RequestId.Num(5), "tasks/update", Some(Json.obj("taskId" -> "nope".asJson, "inputResponses" -> Json.obj(), "_meta" -> tasksMeta))))
       _         <- store.create("t-upd", 50L, 10000L, IO.unit, None)
       _         <- store.requireInput("t-upd", Map.empty)
-      okUpdate  <- server.handle(JsonRpcMessage.Request(RequestId.Num(6), "tasks/update", Some(Json.obj("taskId" -> "t-upd".asJson, "inputResponses" -> Json.obj()))))
+      okUpdate  <- server.handle(JsonRpcMessage.Request(RequestId.Num(6), "tasks/update", Some(Json.obj("taskId" -> "t-upd".asJson, "inputResponses" -> Json.obj(), "_meta" -> tasksMeta))))
       disc      <- server.handleRecovering(JsonRpcMessage.Request(RequestId.Num(7), "initialize", None))
       notif     <- server.handle(JsonRpcMessage.Notification("notifications/cancelled", None))
       otherReq  <- server.handle(JsonRpcMessage.Request(RequestId.Num(8), "ping", None))
@@ -287,3 +292,48 @@ class TaskServerSuite extends CatsEffectSuite:
     yield
       assert(resultOf(d1).hcursor.downField("capabilities").downField("extensions").downField(CapabilityName).succeeded)
       assertEquals(d2, None)
+
+  test("tasks/get, tasks/cancel, and tasks/update validate _meta and protocolVersion matching McpServer"):
+    val oldMeta = RequestMeta(
+      protocolVersion = "2025-11-25",
+      clientCapabilities = ClientCapabilities(extensions = Some(Map(CapabilityName -> JsonObject.empty)))
+    ).asJson
+
+    def errorCodeOf(reply: Option[JsonRpcMessage]): Option[Int] = reply match
+      case Some(JsonRpcMessage.Failure(_, err)) => Some(err.code.code)
+      case _                                    => None
+
+    for
+      server <- setupServer
+      _      <- server.store.create("t-meta", 50L, 60000L, IO.unit, None)
+      _      <- server.store.requireInput("t-meta", Map.empty)
+      // Missing _meta -> -32602
+      noMetaGet    <- server.handle(JsonRpcMessage.Request(RequestId.Num(1), "tasks/get", Some(Json.obj("taskId" -> "t-meta".asJson))))
+      noMetaCancel <- server.handle(JsonRpcMessage.Request(RequestId.Num(2), "tasks/cancel", Some(Json.obj("taskId" -> "t-meta".asJson))))
+      noMetaUpdate <- server.handle(JsonRpcMessage.Request(RequestId.Num(3), "tasks/update", Some(Json.obj("taskId" -> "t-meta".asJson))))
+      // Unsupported protocolVersion -> -32022
+      badVerGet    <- server.handle(JsonRpcMessage.Request(RequestId.Num(4), "tasks/get", Some(Json.obj("taskId" -> "t-meta".asJson, "_meta" -> oldMeta))))
+      badVerCancel <- server.handle(JsonRpcMessage.Request(RequestId.Num(5), "tasks/cancel", Some(Json.obj("taskId" -> "t-meta".asJson, "_meta" -> oldMeta))))
+      badVerUpdate <- server.handle(JsonRpcMessage.Request(RequestId.Num(6), "tasks/update", Some(Json.obj("taskId" -> "t-meta".asJson, "_meta" -> oldMeta))))
+      // Valid _meta with omitted inputResponses succeeds
+      okUpdate     <- server.handle(JsonRpcMessage.Request(RequestId.Num(7), "tasks/update", Some(Json.obj("taskId" -> "t-meta".asJson, "_meta" -> tasksMeta))))
+      // Empty taskId -> -32602 (InvalidParams)
+      emptyGet     <- server.handle(JsonRpcMessage.Request(RequestId.Num(8), "tasks/get", Some(Json.obj("taskId" -> "".asJson, "_meta" -> tasksMeta))))
+      emptyCancel  <- server.handle(JsonRpcMessage.Request(RequestId.Num(9), "tasks/cancel", Some(Json.obj("taskId" -> "".asJson, "_meta" -> tasksMeta))))
+      emptyUpdate  <- server.handle(JsonRpcMessage.Request(RequestId.Num(10), "tasks/update", Some(Json.obj("taskId" -> "".asJson, "_meta" -> tasksMeta))))
+    yield
+      assertEquals(errorCodeOf(noMetaGet), Some(-32602))
+      assertEquals(errorCodeOf(noMetaCancel), Some(-32602))
+      assertEquals(errorCodeOf(noMetaUpdate), Some(-32602))
+      assertEquals(errorCodeOf(emptyGet), Some(-32602))
+      assertEquals(errorCodeOf(emptyCancel), Some(-32602))
+      assertEquals(errorCodeOf(emptyUpdate), Some(-32602))
+      assertEquals(errorCodeOf(badVerGet), Some(-32022))
+      assertEquals(errorCodeOf(badVerCancel), Some(-32022))
+      assertEquals(errorCodeOf(badVerUpdate), Some(-32022))
+      badVerGet match
+        case Some(JsonRpcMessage.Failure(_, err)) =>
+          assertEquals(err.data.flatMap(_.hcursor.get[String]("requested").toOption), Some("2025-11-25"))
+          assertEquals(err.data.flatMap(_.hcursor.get[List[String]]("supported").toOption), Some(List(LatestProtocolVersion: String)))
+        case other => fail(s"expected Failure, got $other")
+      assertEquals(resultOf(okUpdate).hcursor.get[TaskStatus]("status"), Right(TaskStatus.Working))

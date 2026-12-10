@@ -36,7 +36,7 @@ class TaskInputSuite extends CatsEffectSuite:
                      _      <- reserved.update(_ + 1)
                      _      <- task.status(s"reserved $item")
                      _      <- gate.fold(IO.unit)(_.get)
-                     answer <- task.ask(Map("confirm" -> Elicit.form[Confirm](s"Buy $item?")))
+                     answer <- task.ask(Map("confirm" -> Elicit.form[Confirm](s"Buy $item?".assume[Not[Empty]])))
                      yes     = answer.get("confirm").flatMap(_.as[ElicitResult].toOption)
                                  .exists(r => r.action == ElicitAction.Accept && r.content.flatMap(_("confirm")).flatMap(_.asBoolean).contains(true))
                    yield if yes then s"bought $item" else s"released $item"
@@ -87,7 +87,7 @@ class TaskInputSuite extends CatsEffectSuite:
       val asked = waiting.inputRequests.getOrElse(Map.empty)
       assertEquals(asked.keySet, Set("confirm"))
       assertEquals(asked("confirm").hcursor.get[String]("method"), Right("elicitation/create"))
-      assertEquals(waiting.statusMessage, Some("reserved lamp"))
+      assertEquals(waiting.statusMessage: Option[String], Some("reserved lamp"))
       assertEquals(done.status, TaskStatus.Completed)
       assertEquals(done.result.map(text), Some("bought lamp"))
       assertEquals(done.inputRequests, None)

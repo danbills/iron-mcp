@@ -259,3 +259,58 @@ class OAuthClientSuite extends CatsEffectSuite:
       _      <- stepUp.initialAuthorize(Set("reports:read"))
       result <- stepUp.executeWithRetry(IO.raiseError[String](greedy), "x", 1).attempt
     yield assert(result.left.exists(_.isInstanceOf[StepUpClient.ScopeNotAllowed]), result.toString)
+
+  test("discovery normalizes default ports when checking resource_metadata origin"):
+    val explicitPort = McpClientError.Http(
+      401,
+      List("""Bearer resource_metadata="http://mcp.localhost:80/.well-known/oauth-protected-resource/mcp""""),
+      ""
+    )
+    val wrongPort = McpClientError.Http(
+      401,
+      List("""Bearer resource_metadata="http://mcp.localhost:8080/.well-known/oauth-protected-resource/mcp""""),
+      ""
+    )
+    for
+      (http, _) <- world()
+      client    <- oauth(http)
+      ok        <- client.discover(explicitPort, resource)
+      bad       <- client.discover(wrongPort, resource).attempt
+    yield
+      assertEquals(ok.resource.resource, resource)
+      assert(bad.left.exists(_.isInstanceOf[OAuthError.NoResourceMetadata]), bad.toString)
+
+  test("RFC 6749 §5.1: omitted scope in TokenResponse is treated as requested scopes, so authorizer refreshes instead of re-authorizing"):
+    for
+      seen <- Ref.of[IO, Seen](Seen())
+      app = HttpRoutes.of[IO] {
+        case GET -> Root / ".well-known" / "oauth-protected-resource" / "mcp" =>
+          Ok(ProtectedResourceMetadata(resource, List(issuer)).asJson)
+        case GET -> Root / ".well-known" / "oauth-authorization-server" / "realms" / "mcp" =>
+          Ok(asMetadata(issuer).asJson)
+        case req @ POST -> Root / "realms" / "mcp" / "protocol" / "openid-connect" / "token" =>
+          req.as[UrlForm].flatMap { form =>
+            val get = (k: String) => form.getFirst(k).getOrElse("")
+            get("grant_type") match
+              case "authorization_code" =>
+                seen.update(s => s.copy(exchanges = s.exchanges + 1)) >>
+                  Ok(TokenResponse("access-1", "Bearer", Some(300), Some("refresh-1"), scope = None).asJson)
+              case "refresh_token" if get("refresh_token") == "refresh-1" =>
+                seen.update(s => s.copy(refreshes = s.refreshes + 1)) >>
+                  Ok(TokenResponse("access-refreshed", "Bearer", Some(300), None, scope = None).asJson)
+              case _ => BadRequest("""{"error":"unsupported_grant_type"}""")
+          }
+      }
+      http      = Client.fromHttpApp(app.orNotFound)
+      client   <- oauth(http)
+      found    <- client.discover(unauthorized, resource)
+      authorize <- client.authorizer(found, ClientAuth.Public("mcp-client"), redirect, approve(seen))
+      first    <- authorize(Set("reports:read"))
+      again    <- authorize(Set("reports:read"))
+      wider    <- authorize(Set("reports:read", "reports:export"))
+      after    <- seen.get
+    yield
+      assertEquals(first.access_token, "access-1")
+      assertEquals(again.access_token, "access-refreshed")
+      assertEquals(wider.access_token, "access-1")
+      assertEquals((after.exchanges, after.refreshes), (2, 1))

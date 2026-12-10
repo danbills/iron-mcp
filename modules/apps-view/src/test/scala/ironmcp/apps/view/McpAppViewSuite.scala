@@ -227,10 +227,10 @@ class McpAppViewSuite extends CatsEffectSuite:
 
   test("structuredAs rejects data that does not decode"):
     final case class Health(healthy: Int) derives Decoder
-    val result = CallToolResult.structured("x", Json.obj("healthy" -> "lots".asJson))
+    val result = CallToolResult.structured("x", JsonObject("healthy" -> "lots".asJson))
     assert(result.structuredAs[Health].isLeft)
     assert(CallToolResult.text("x").structuredAs[Health].isLeft)
-    assertEquals(CallToolResult.structured("x", Json.obj("healthy" -> 3.asJson)).structuredAs[Health], Right(Health(3)))
+    assertEquals(CallToolResult.structured("x", JsonObject("healthy" -> 3.asJson)).structuredAs[Health], Right(Health(3)))
 
   private final case class NoArgs() derives Decoder, JsonSchemaOf
   private final case class SetAllocation(categoryId: String, percent: Double) derives Decoder, JsonSchemaOf
@@ -291,7 +291,7 @@ class McpAppViewSuite extends CatsEffectSuite:
   test("a tool result's structured content keeps its nulls"):
     final case class Info(code: Option[String], height: Int) derives Encoder.AsObject, JsonSchemaOf
     val tool = ViewTool[NoArgs]("get-scene-info", "Scene info.")(_ =>
-      IO.pure(CallToolResult(List(ContentBlock.Text("info")), Some(Json.obj("code" -> Json.Null, "height" -> 400.asJson))))
+      IO.pure(CallToolResult(List(ContentBlock.Text("info")), Some(JsonObject("code" -> Json.Null, "height" -> 400.asJson))))
     )
     ViewTools.of[IO](tool).flatMap { tools =>
       session(tools = Some(tools)).use { s =>
@@ -405,3 +405,301 @@ class McpAppViewSuite extends CatsEffectSuite:
       ViewAuth.classify(CallToolResult(List(ContentBlock.Text("'export' is not permitted for this caller")), isError = Some(true))),
       Some(ViewAuth.Outcome.Forbidden("'export' is not permitted for this caller"))
     )
+
+  test("malformed host response with a matching id fails the pending call instead of hanging"):
+    session().use { s =>
+      for
+        _          <- s.host.fromView
+        call1      <- s.view.callServerTool("empty_err").attempt.start
+        req1       <- s.host.fromView
+        id1         = req1.hcursor.downField("id").focus.getOrElse(fail("missing id1"))
+        // Host error with empty message fails strict JsonRpcMessage decoding
+        _          <- s.host.toView(Json.obj("jsonrpc" -> "2.0".asJson, "id" -> id1, "error" -> Json.obj("code" -> (-32603).asJson, "message" -> "".asJson)))
+        res1       <- call1.joinWithNever.timeout(2.seconds)
+        call2      <- s.view.callServerTool("broken_resp").attempt.start
+        req2       <- s.host.fromView
+        id2         = req2.hcursor.downField("id").focus.getOrElse(fail("missing id2"))
+        // Malformed response missing both result and error
+        _          <- s.host.toView(Json.obj("jsonrpc" -> "2.0".asJson, "id" -> id2))
+        res2       <- call2.joinWithNever.timeout(2.seconds)
+      yield
+        res1 match
+          case Left(McpAppViewError("tools/call", err)) =>
+            assertEquals(err.code, ErrorCode.InternalError)
+          case other => fail(s"expected McpAppViewError(-32603), got $other")
+        res2 match
+          case Left(McpAppViewError("tools/call", err)) =>
+            assertEquals(err.code, ErrorCode.InvalidRequest)
+          case other => fail(s"expected McpAppViewError(-32600), got $other")
+    }
+
+  test("unhandled errors from ViewToolProvider reply with -32603 instead of hanging the host"):
+    val brokenProvider = new ViewToolProvider[IO]:
+      def list: IO[List[Tool]] = IO.raiseError(RuntimeException("list exploded"))
+      def call(name: String, arguments: JsonObject): IO[Option[CallToolResult]] =
+        if name == "sync" then throw RuntimeException("sync throw")
+        else IO.raiseError(RuntimeException("call exploded"))
+      def changes: fs2.Stream[IO, Unit] = fs2.Stream.empty
+
+    session(tools = Some(brokenProvider)).use { s =>
+      for
+        _         <- s.host.fromView
+        _         <- s.host.toView(hostRequest(11, "tools/list", Json.obj()))
+        listReply <- s.host.fromView.timeout(2.seconds)
+        _         <- s.host.toView(call(12, "async"))
+        callReply <- s.host.fromView.timeout(2.seconds)
+        _         <- s.host.toView(call(13, "sync"))
+        syncReply <- s.host.fromView.timeout(2.seconds)
+      yield
+        assertEquals(errorCode(listReply), Some(-32603))
+        assertEquals(errorCode(callReply), Some(-32603))
+        assertEquals(errorCode(syncReply), Some(-32603))
+    }
+
+  test("View tool result cleans _meta so Implementation optionals do not emit nulls"):
+    val metaTool = ViewTool[NoArgs]("with-meta", "Returns result with _meta.")(_ =>
+      IO.pure(
+        CallToolResult(
+          content = List(ContentBlock.Text("ok")),
+          _meta = Some(ResultMeta(serverInfo = Some(Implementation(name = "view-srv", version = "1.0"))))
+        )
+      )
+    )
+    ViewTools.of[IO](metaTool).flatMap { tools =>
+      session(tools = Some(tools)).use { s =>
+        for
+          _     <- s.host.fromView
+          _     <- s.host.toView(call(1, "with-meta"))
+          reply <- s.host.fromView
+        yield
+          val meta = reply.hcursor.downField("result").downField("_meta")
+          val info = meta.downField("io.modelcontextprotocol/serverInfo")
+          assertEquals(info.focus, Some(Json.obj("name" -> "view-srv".asJson, "version" -> "1.0".asJson)))
+      }
+    }
+
+  test("HostContext.merge deep-merges styles.variables and styles.css, and filters unknown availableDisplayModes"):
+    val initial = HostContext.fromJson(
+      JsonObject(
+        "styles" -> Json.obj(
+          "variables" -> Json.obj("--color-text-primary" -> "#eee".asJson, "--color-bg" -> "#111".asJson),
+          "css"       -> Json.obj("fonts" -> "@import url(a);".asJson)
+        ),
+        "availableDisplayModes" -> Json.arr("inline".asJson, "future-mode".asJson, "fullscreen".asJson)
+      )
+    )
+    assertEquals(initial.availableDisplayModes, Some(List(DisplayMode.`inline`, DisplayMode.fullscreen)))
+
+    val updatedVars = initial.merge(
+      JsonObject("styles" -> Json.obj("variables" -> Json.obj("--color-text-primary" -> "#000".asJson, "--accent" -> "#09f".asJson)))
+    )
+    assertEquals(
+      updatedVars.styles,
+      Some(Styles(Map("--color-text-primary" -> "#000", "--color-bg" -> "#111", "--accent" -> "#09f"), Some("@import url(a);")))
+    )
+
+    val updatedFonts = updatedVars.merge(
+      JsonObject("styles" -> Json.obj("css" -> Json.obj("fonts" -> "@import url(b);".asJson)))
+    )
+    assertEquals(
+      updatedFonts.styles,
+      Some(Styles(Map("--color-text-primary" -> "#000", "--color-bg" -> "#111", "--accent" -> "#09f"), Some("@import url(b);")))
+    )
+
+  test("HostTheming only sets CSS custom properties starting with --"):
+    import scala.scalajs.js
+    val g = js.Dynamic.global.globalThis
+    val prevDoc = g.document
+    val props = scala.collection.mutable.ListBuffer.empty[(String, String)]
+    val fakeStyle = js.Dynamic.literal(
+      setProperty = (k: String, v: String) => { props += ((k, v)); () }
+    )
+    val fakeRoot = js.Dynamic.literal(
+      style = fakeStyle,
+      setAttribute = (_: String, _: String) => ()
+    )
+    g.document = js.Dynamic.literal(documentElement = fakeRoot)
+    val ctx = HostContext(
+      styles = Some(Styles(Map("--color-bg" -> "#fff", "display" -> "none", "-webkit-foo" -> "bar")))
+    )
+    HostTheming[IO](ctx).guarantee(IO(g.document = prevDoc)).map { _ =>
+      assertEquals(props.toList, List(("--color-bg", "#fff")))
+    }
+
+  test("AutoResize guards null document.body and cancels pending requestAnimationFrame on release"):
+    import scala.scalajs.js
+    val g = js.Dynamic.global.globalThis
+    val prevDoc = g.document
+    val prevWin = g.window
+    val prevRO  = g.ResizeObserver
+    var cancelledHandle = Option.empty[Int]
+    var observedCount   = 0
+    var disconnected    = false
+    var pendingCb       = Option.empty[js.Function1[Double, Unit]]
+    val fakeRoot = js.Dynamic.literal(
+      style = js.Dynamic.literal(height = ""),
+      getBoundingClientRect = () => js.Dynamic.literal(height = 100.0)
+    )
+    g.document = js.Dynamic.literal(documentElement = fakeRoot, body = null)
+    g.window = js.Dynamic.literal(
+      innerWidth = 400.0,
+      requestAnimationFrame = (cb: js.Function1[Double, Unit]) => { pendingCb = Some(cb); 42 },
+      cancelAnimationFrame = (h: Int) => { cancelledHandle = Some(h); () }
+    )
+    g.ResizeObserver = js.eval(
+      """(function(onObs, onDisc) {
+        |  return function ResizeObserver() {
+        |    this.observe = function() { onObs(); };
+        |    this.disconnect = function() { onDisc(); };
+        |  };
+        |})""".stripMargin
+    ).asInstanceOf[js.Function2[js.Function0[Unit], js.Function0[Unit], js.Any]](
+      () => { observedCount += 1 },
+      () => { disconnected = true }
+    )
+
+    session()
+      .use { s =>
+        for
+          _ <- s.host.fromView
+          _ <- AutoResize[IO](s.view).use_
+          // Even if a stale callback were invoked after release, it must not throw or send
+          _ = pendingCb.foreach(_(0.0))
+        yield ()
+      }
+      .guarantee(IO {
+        g.document = prevDoc
+        g.window = prevWin
+        g.ResizeObserver = prevRO
+      })
+      .map { _ =>
+        assertEquals(observedCount, 1, "only html observed when body is null")
+        assert(disconnected)
+        assertEquals(cancelledHandle, Some(42))
+      }
+
+  test("ViewTypes omit None fields and empty Styles.variables, and honor defaults on decode"):
+    assertEquals(Styles().asJson, Json.obj())
+    assertEquals(Styles(fonts = Some("@import url(x);")).asJson, Json.obj("css" -> Json.obj("fonts" -> "@import url(x);".asJson)))
+    assertEquals(Styles(Map("--a" -> "1")).asJson, Json.obj("variables" -> Json.obj("--a" -> "1".asJson)))
+    assertEquals(Json.obj().as[Styles], Right(Styles()))
+
+    assertEquals(ListChanged().asJson, Json.obj())
+    assertEquals(Json.obj().as[ListChanged], Right(ListChanged()))
+    assertEquals(Modalities().asJson, Json.obj())
+    assertEquals(Json.obj().as[Modalities], Right(Modalities()))
+    assertEquals(HostCapabilities(openLinks = Some(JsonObject("extra" -> Json.Null))).asJson, Json.obj("openLinks" -> Json.obj("extra" -> Json.Null)))
+    assertEquals(Json.obj().as[HostCapabilities], Right(HostCapabilities()))
+    assertEquals(AppCapabilities().asJson, Json.obj())
+    assertEquals(Json.obj().as[AppCapabilities], Right(AppCapabilities()))
+    assertEquals(ContainerDimensions(width = Some(100)).asJson, Json.obj("width" -> 100.0.asJson))
+    assertEquals(Json.obj().as[ContainerDimensions], Right(ContainerDimensions()))
+    assertEquals(DeviceCapabilities(touch = Some(true)).asJson, Json.obj("touch" -> true.asJson))
+    assertEquals(Json.obj().as[DeviceCapabilities], Right(DeviceCapabilities()))
+
+    val tool = Tool(name = "ping", inputSchema = ObjectSchema.empty)
+    val infoJson = ToolInfo(tool).asJson
+    assert(infoJson.hcursor.downField("id").failed, s"expected id omitted, got $infoJson")
+    assert(infoJson.hcursor.downField("tool").downField("description").failed, s"expected tool.description omitted, got $infoJson")
+    val initJson = InitializeResult("2026-01-26", Implementation("h", "1"), HostCapabilities(), HostContext.empty).asJson
+    assert(initJson.hcursor.downField("hostInfo").downField("title").failed, s"expected hostInfo.title omitted, got $initJson")
+
+  test("callServerTool and createSamplingMessage preserve intentional nulls in arguments and metadata"):
+    session().use { s =>
+      for
+        _        <- s.host.fromView
+        call     <- s.view.callServerTool("patch", JsonObject("remove" -> Json.Null, "nested" -> Json.obj("x" -> Json.Null))).start
+        callReq  <- s.host.fromView
+        _        <- s.host.toView(respond(callReq, Json.obj("content" -> Json.arr())))
+        _        <- call.joinWithNever
+        sample   <- s.view.createSamplingMessage(
+                      CreateMessageParams(
+                        messages = List(SamplingMessage(Role.user, ContentBlock.Text("Hi"))),
+                        maxTokens = 50,
+                        metadata = Some(JsonObject("clear" -> Json.Null, "nested" -> Json.obj("k" -> Json.Null)))
+                      )
+                    ).start
+        sampleReq <- s.host.fromView
+        _        <- s.host.toView(
+                      respond(sampleReq, Json.obj("role" -> "assistant".asJson, "content" -> Json.obj("type" -> "text".asJson, "text" -> "ok".asJson), "model" -> "m".asJson))
+                    )
+        _        <- sample.joinWithNever
+      yield
+        val args = callReq.hcursor.downField("params").downField("arguments")
+        assertEquals(args.downField("remove").focus, Some(Json.Null))
+        assertEquals(args.downField("nested").downField("x").focus, Some(Json.Null))
+        val sp = sampleReq.hcursor.downField("params")
+        assert(sp.downField("systemPrompt").failed, s"expected systemPrompt omitted, got ${sp.focus}")
+        assertEquals(sp.downField("metadata").downField("clear").focus, Some(Json.Null))
+        assertEquals(sp.downField("metadata").downField("nested").downField("k").focus, Some(Json.Null))
+    }
+
+  test("InitializeResult rejects invalid protocolVersion; HostCapabilities.sandbox decodes typed permissions and csp"):
+    val badVersion = Json.obj(
+      "protocolVersion" -> "not-a-date".asJson,
+      "hostInfo"        -> Json.obj("name" -> "h".asJson, "version" -> "1.0".asJson)
+    )
+    assert(badVersion.as[InitializeResult].isLeft)
+    val emptyVersion = Json.obj(
+      "protocolVersion" -> "".asJson,
+      "hostInfo"        -> Json.obj("name" -> "h".asJson, "version" -> "1.0".asJson)
+    )
+    assert(emptyVersion.as[InitializeResult].isLeft)
+
+    val capsJson = Json.obj(
+      "sandbox" -> Json.obj(
+        "permissions" -> Json.obj("clipboardWrite" -> Json.obj()),
+        "csp"         -> Json.obj("connectDomains" -> Json.arr("https://api.example.com".asJson)),
+        "futureField" -> true.asJson
+      )
+    )
+    val decoded = capsJson.as[HostCapabilities].fold(fail("sandbox decode failed", _), identity)
+    assertEquals(
+      decoded.sandbox,
+      Some(
+        SandboxCapabilities(
+          permissions = Some(JsonObject("clipboardWrite" -> Json.obj())),
+          csp = Some(JsonObject("connectDomains" -> Json.arr("https://api.example.com".asJson)))
+        )
+      )
+    )
+    assertEquals(SandboxCapabilities().asJson, Json.obj())
+    assertEquals(Json.obj().as[SandboxCapabilities], Right(SandboxCapabilities()))
+
+  test("sendSizeChanged enforces NonNegativeInt and downloadFile accepts Embedded and Link blocks"):
+    assert(compileErrors("""val v: McpAppView[IO] = ???; v.sendSizeChanged(Some(-1), None)""").nonEmpty)
+    assert(compileErrors("""val v: McpAppView[IO] = ???; v.downloadFile(List(new ContentBlock.Text("nope")))""").nonEmpty)
+    assert(compileErrors("""val v: McpAppView[IO] = ???; v.callServerTool("")""").nonEmpty)
+    assert(compileErrors("""val v: McpAppView[IO] = ???; v.readServerResource("")""").nonEmpty)
+    assert(compileErrors("""val v: McpAppView[IO] = ???; v.openLink("")""").nonEmpty)
+    assert(compileErrors("""val v: McpAppView[IO] = ???; v.listServerResources(Some(""))""").nonEmpty)
+
+    session().use { s =>
+      val embedded: ContentBlock.Embedded = new ContentBlock.Embedded(ResourceContents.Text("file:///report.txt", "hello", Some("text/plain")))
+      val link: ContentBlock.Link         = new ContentBlock.Link(ironmcp.protocol.Resource("file:///other.txt", "other.txt"))
+      for
+        _        <- s.host.fromView
+        _        <- s.view.sendSizeChanged(width = Some(0), height = Some(320))
+        sizeMsg  <- s.host.fromView
+        dl       <- s.view.downloadFile(List(embedded, link)).start
+        dlReq    <- s.host.fromView
+        _        <- s.host.toView(respond(dlReq, Json.obj()))
+        dlOk     <- dl.joinWithNever
+        ol       <- s.view.openLink("https://modelcontextprotocol.io/").start
+        olReq    <- s.host.fromView
+        _        <- s.host.toView(respond(olReq, Json.obj()))
+        olOk     <- ol.joinWithNever
+        list     <- s.view.listServerResources(Some("cursor-1")).start
+        listReq  <- s.host.fromView
+        _        <- s.host.toView(respond(listReq, Json.obj("resources" -> Json.arr())))
+        _        <- list.joinWithNever
+      yield
+        assertEquals(sizeMsg.hcursor.downField("params").focus, Some(Json.obj("width" -> 0.asJson, "height" -> 320.asJson)))
+        assertEquals(method(dlReq), Some("ui/download-file"))
+        assertEquals(dlReq.hcursor.downField("params").downField("contents").as[List[Json]].map(_.size), Right(2))
+        assert(dlOk)
+        assertEquals(method(olReq), Some("ui/open-link"))
+        assertEquals(olReq.hcursor.downField("params").get[String]("url"), Right("https://modelcontextprotocol.io/"))
+        assert(olOk)
+        assertEquals(listReq.hcursor.downField("params").get[String]("cursor"), Right("cursor-1"))
+    }

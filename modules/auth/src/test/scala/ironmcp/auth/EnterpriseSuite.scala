@@ -189,9 +189,67 @@ class EnterpriseSuite extends CatsEffectSuite:
   test("client credentials: a method or algorithm the server does not list is refused up front"):
     val hmacOnly = asMetadata.copy(token_endpoint_auth_methods_supported = Some(List("client_secret_basic")))
     val rsOnly   = asMetadata.copy(token_endpoint_auth_signing_alg_values_supported = Some(List("RS256")))
+    val noGrants = asMetadata.copy(grant_types_supported = None)
     for
       http <- world()
     yield
       assert(ClientCredentials.authorizer[IO](http, hmacOnly, ClientAuth.PrivateKeyJwt("robot", machine.getPrivate), audience).isLeft)
       assert(ClientCredentials.authorizer[IO](http, rsOnly, ClientAuth.PrivateKeyJwt("robot", machine.getPrivate), audience).isLeft)
       assert(ClientCredentials.authorizer[IO](http, asMetadata, ClientAuth.SecretPost("robot", "s"), audience).isLeft)
+      assertEquals(
+        ClientCredentials.authorizer[IO](http, noGrants, ClientAuth.PrivateKeyJwt("robot", machine.getPrivate), audience).left.map(_.getClass.getSimpleName),
+        Left("GrantUnsupported")
+      )
+
+  test("ID-JAG without resource claim is refused by both checkIdJag and verifyIdJag"):
+    val jagWithoutResource = Jwt.sign(
+      JwsAlgorithm.EdDSA,
+      idpKey.getPrivate,
+      JsonObject("typ" -> EnterpriseAuth.IdJagTyp.asJson, "kid" -> "idp".asJson),
+      Json.obj(
+        "iss"       -> idpIssuer.asJson,
+        "sub"       -> "alice".asJson,
+        "aud"       -> asIssuer.asJson,
+        "client_id" -> "desktop".asJson,
+        "jti"       -> java.util.UUID.randomUUID.toString.asJson,
+        "iat"       -> now.asJson,
+        "exp"       -> (now + 300).asJson
+      )
+    )
+    assert(EnterpriseAuth.checkIdJag(config, jagWithoutResource, now).isLeft, "checkIdJag must require resource")
+    for
+      replay <- ReplayCache.inMemory[IO]()
+      trusted = Map(idpIssuer -> JwksProvider.static[IO](KeySet.of(vkey(idpKey, "idp"))))
+      res    <- EnterpriseAuth.verifyIdJag[IO](jagWithoutResource, asIssuer, trusted, "desktop", Set(audience), replay)
+    yield assertEquals(res, Left(AuthError.MissingClaim("resource")))
+
+  test("ClientMetadataDocument validates strict client_id rules and decodes omitted optional defaulted fields"):
+    def doc(id: String) = ClientMetadataDocument(id, "App", List("http://127.0.0.1/cb"))
+    assert(doc("https://app.example/client.json").validate.isRight)
+    assert(doc("https://app.example/.well-known/client.json").validate.isRight)
+    assert(doc("https://app.example/client.json?a=1").validate.isLeft, "query rejected")
+    assert(doc("https://app.example/client.json#frag").validate.isLeft, "fragment rejected")
+    assert(doc("https://user@app.example/client.json").validate.isLeft, "userinfo rejected")
+    assert(doc("https://app.example/a/../client.json").validate.isLeft, "dot-segment .. rejected")
+    assert(doc("https://app.example/./client.json").validate.isLeft, "dot-segment . rejected")
+    assert(doc("https://app.example/a/%2e%2e/client.json").validate.isLeft, "percent-encoded .. rejected")
+    assert(doc("https://127.0.0.1/client.json").validate.isLeft, "IPv4 literal rejected")
+    assert(doc("https://192.168.1.1/client.json").validate.isLeft, "IPv4 literal rejected")
+    assert(doc("https://[::1]/client.json").validate.isLeft, "IPv6 literal rejected")
+    assert(doc("https://[2001:db8::1]/client.json").validate.isLeft, "IPv6 literal rejected")
+
+    val minimalJson = """{"client_id":"https://app.example/client.json","client_name":"App","redirect_uris":["http://127.0.0.1/cb"]}"""
+    val decoded = io.circe.parser.decode[ClientMetadataDocument](minimalJson)
+    assertEquals(
+      decoded,
+      Right(
+        ClientMetadataDocument(
+          client_id = "https://app.example/client.json",
+          client_name = "App",
+          redirect_uris = List("http://127.0.0.1/cb"),
+          grant_types = List("authorization_code", "refresh_token"),
+          response_types = List("code"),
+          token_endpoint_auth_method = "none"
+        )
+      )
+    )

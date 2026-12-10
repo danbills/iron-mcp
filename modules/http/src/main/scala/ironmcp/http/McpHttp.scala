@@ -71,10 +71,18 @@ object McpHttp:
   object Loopback:
     private val names = Set("localhost", "127.0.0.1", "[::1]", "::1")
 
+    private def validPortSuffix(suffix: String): Boolean =
+      suffix.isEmpty || (suffix.startsWith(":") && suffix.length > 1 && suffix.drop(1).forall(_.isDigit))
+
     /** `localhost:5000`, `127.0.0.1`, `[::1]:5000`, ... */
     def host(value: String): Boolean =
-      val name = if value.startsWith("[") then value.takeWhile(_ != ']') + "]" else value.takeWhile(_ != ':')
-      names.contains(name.toLowerCase)
+      if value.startsWith("[") then
+        val close = value.indexOf(']')
+        close > 0 && validPortSuffix(value.substring(close + 1)) && names.contains(value.substring(0, close + 1).toLowerCase)
+      else
+        val colon          = value.indexOf(':')
+        val (name, suffix) = if colon < 0 then (value, "") else (value.substring(0, colon), value.substring(colon))
+        validPortSuffix(suffix) && names.contains(name.toLowerCase)
 
     def origin(value: String): Boolean =
       Uri.fromString(value).toOption.flatMap(_.host).exists(h => names.contains(h.value.toLowerCase))
@@ -84,6 +92,22 @@ object McpHttp:
   val ProtocolVersionHeader: CIString = McpHeaders.ProtocolVersion
   val MethodHeader: CIString          = McpHeaders.Method
   val NameHeader: CIString            = McpHeaders.Name
+
+  private val protocolVersionHeader: Header.Raw = Header.Raw(ProtocolVersionHeader, supported)
+
+  private enum SingleHeader:
+    case Missing
+    case Single(value: String)
+    case Duplicate
+
+  private def singleHeader[F[_]](request: Request[F], name: CIString): SingleHeader =
+    request.headers.get(name).map(_.toList) match
+      case None           => SingleHeader.Missing
+      case Some(h :: Nil) => SingleHeader.Single(h.value)
+      case Some(_)        => SingleHeader.Duplicate
+
+  private def withProtocolVersion[F[_]](response: Response[F]): Response[F] =
+    response.putHeaders(protocolVersionHeader)
 
   /** Routes for a server that is the same for every request. */
   def routes[F[_]: Concurrent](server: ServerHandler[F], config: Config): HttpRoutes[F] =
@@ -103,7 +127,7 @@ object McpHttp:
             case org.http4s.Method.POST => post(request, config, serverFor).map(Cors.reply(origin))
             case org.http4s.Method.OPTIONS if config.cors => F.pure(Cors.preflight(request, origin))
             case _ =>
-              F.pure(Response[F](Status.MethodNotAllowed).putHeaders(Header.Raw(CIString("Allow"), "POST")))
+              F.pure(Response[F](Status.MethodNotAllowed).putHeaders(Header.Raw(CIString("Allow"), "POST"), protocolVersionHeader))
         }
     }
 
@@ -114,10 +138,13 @@ object McpHttp:
   private object Cors:
     private val exposed = "WWW-Authenticate, MCP-Protocol-Version"
 
-    /** The request's `Origin`, if CORS is on and the origin is allowed. */
+    /** The request's `Origin`, if CORS is on and the single origin is allowed. */
     def origin[F[_]](request: Request[F], config: Config): Option[String] =
       if !config.cors then None
-      else request.headers.get(CIString("Origin")).map(_.head.value).filter(config.allowOrigin)
+      else
+        singleHeader(request, CIString("Origin")) match
+          case SingleHeader.Single(o) if config.allowOrigin(o) => Some(o)
+          case _                                               => None
 
     def reply[F[_]](origin: Option[String])(response: Response[F]): Response[F] =
       origin.fold(response)(o =>
@@ -167,34 +194,59 @@ object McpHttp:
         .build
     }
 
+  private def isJsonContentType[F[_]](request: Request[F]): Boolean =
+    singleHeader(request, CIString("Content-Type")) match
+      case SingleHeader.Single(_) =>
+        request.contentType.exists(ct =>
+          ct.mediaType.mainType.equalsIgnoreCase("application") && ct.mediaType.subType.equalsIgnoreCase("json")
+        )
+      case _ => false
+
   private def post[F[_]](
       request: Request[F],
       config: Config,
       serverFor: Request[F] => F[Either[Response[F], ServerHandler[F]]]
   )(using F: Concurrent[F]): F[Response[F]] =
-    val origin = request.headers.get(CIString("Origin")).map(_.head.value)
-    val host   = request.headers.get(CIString("Host")).map(_.head.value)
-    if origin.exists(o => !config.allowOrigin(o)) then F.pure(failure(Status.Forbidden, None, ErrorCode.InvalidRequest, "origin not allowed"))
-    else if host.exists(h => !config.allowHost(h)) then F.pure(failure(Status.Forbidden, None, ErrorCode.InvalidRequest, "host not allowed"))
-    else
-      request.body.take(config.maxBodyBytes.toLong + 1).compile.to(Array).flatMap { bytes =>
-        if bytes.length > config.maxBodyBytes then
-          F.pure(failure(Status.PayloadTooLarge, None, ErrorCode.InvalidRequest, "request body too large"))
-        else
-          Wire.decode(String(bytes, UTF_8)) match
-            case Left(error) => F.pure(failure(Status.BadRequest, None, error))
-            case Right(JsonRpcMessage.Notification(_, _)) => F.pure(Response[F](Status.Accepted))
-            case Right(JsonRpcMessage.Success(_, _) | JsonRpcMessage.Failure(_, _)) =>
-              F.pure(failure(Status.BadRequest, None, ErrorCode.InvalidRequest, "a client does not send responses"))
-            case Right(message @ JsonRpcMessage.Request(id, method, params)) =>
-              headerProblem(request, method, params) match
-                case Some(error) => F.pure(failure(Status.BadRequest, Some(id), error))
-                case None =>
-                  serverFor(request).flatMap {
-                    case Left(response) => F.pure(response)
-                    case Right(server) => answer(server, message, request)
-                  }
-      }
+    singleHeader(request, CIString("Origin")) match
+      case SingleHeader.Duplicate =>
+        F.pure(failure(Status.BadRequest, None, ErrorCode.InvalidRequest, "duplicate Origin header"))
+      case SingleHeader.Single(o) if !config.allowOrigin(o) =>
+        F.pure(failure(Status.Forbidden, None, ErrorCode.InvalidRequest, "origin not allowed"))
+      case _ =>
+        singleHeader(request, CIString("Host")) match
+          case SingleHeader.Duplicate =>
+            F.pure(failure(Status.BadRequest, None, ErrorCode.InvalidRequest, "duplicate Host header"))
+          case SingleHeader.Single(h) if !config.allowHost(h) =>
+            F.pure(failure(Status.Forbidden, None, ErrorCode.InvalidRequest, "host not allowed"))
+          case _ =>
+            if !isJsonContentType(request) then
+              F.pure(failure(Status.UnsupportedMediaType, None, ErrorCode.InvalidRequest, "Content-Type must be application/json"))
+            else
+              request.body.take(config.maxBodyBytes.toLong + 1).compile.to(Array).flatMap { bytes =>
+                if bytes.length > config.maxBodyBytes then
+                  F.pure(failure(Status.PayloadTooLarge, None, ErrorCode.InvalidRequest, "request body too large"))
+                else
+                  Wire.decode(String(bytes, UTF_8)) match
+                    case Left(error) => F.pure(failure(Status.BadRequest, None, error))
+                    case Right(JsonRpcMessage.Success(_, _) | JsonRpcMessage.Failure(_, _)) =>
+                      F.pure(failure(Status.BadRequest, None, ErrorCode.InvalidRequest, "a client does not send responses"))
+                    case Right(notification @ JsonRpcMessage.Notification(method, params)) =>
+                      headerProblem(request, method, params) match
+                        case Some(error) => F.pure(failure(Status.BadRequest, None, error))
+                        case None =>
+                          serverFor(request).flatMap {
+                            case Left(response) => F.pure(withProtocolVersion(response))
+                            case Right(server)  => server.handleRecovering(notification).as(accepted)
+                          }
+                    case Right(message @ JsonRpcMessage.Request(id, method, params)) =>
+                      headerProblem(request, method, params) match
+                        case Some(error) => F.pure(failure(Status.BadRequest, Some(id), error))
+                        case None =>
+                          serverFor(request).flatMap {
+                            case Left(response) => F.pure(withProtocolVersion(response))
+                            case Right(server)  => answer(server, message, request)
+                          }
+              }
 
   /** Answers one validated request with `server`: plain JSON, or an SSE stream
     * when the request emits notifications and `request` accepts one. For
@@ -204,12 +256,28 @@ object McpHttp:
     if acceptsEventStream(request) then streamed(server, message)
     else server.handleRecovering(message).map(replied)
 
+  private def accepted[F[_]]: Response[F] =
+    Response[F](Status.Accepted).putHeaders(protocolVersionHeader)
+
   private def replied[F[_]](reply: Option[JsonRpcMessage]): Response[F] = reply match
     case Some(message) => json(statusOf(message), Wire.encode(message))
-    case None          => Response[F](Status.Accepted)
+    case None          => accepted
+
+  private def mediaRangeSpecificity(range: MediaRange): Int =
+    if range.mainType == "*" then 0
+    else if range.satisfiedBy(MediaType.text.plain) then 1
+    else 2
 
   private def acceptsEventStream[F[_]](request: Request[F]): Boolean =
-    request.headers.get[headers.Accept].exists(_.values.exists(_.mediaRange.satisfiedBy(MediaType.`text/event-stream`)))
+    val matches = request.headers
+      .get[headers.Accept]
+      .toList
+      .flatMap(_.values.toList)
+      .filter(_.mediaRange.satisfiedBy(MediaType.`text/event-stream`))
+    matches
+      .map(m => mediaRangeSpecificity(m.mediaRange))
+      .maxOption
+      .exists(best => matches.exists(m => mediaRangeSpecificity(m.mediaRange) == best && m.qValue > QValue.Zero))
 
   /** Runs the request with a sink, and answers with SSE only once a
     * notification arrives ahead of the reply. One queue carries both, in order,
@@ -229,20 +297,17 @@ object McpHttp:
           case Right(Some(reply)) => ServerSentEvent(data = Some(Wire.encode(reply)))
         }
         // A client that hangs up stops the request with it.
-        Response[F](Status.Ok).withEntity(events.onFinalize(fiber.cancel))
+        Response[F](Status.Ok).putHeaders(protocolVersionHeader).withEntity(events.onFinalize(fiber.cancel))
 
   /** The header checks of "Server Validation", in the order the spec lists them. */
   private def headerProblem[F[_]](request: Request[F], method: String, params: Option[Json]): Option[JsonRpcError] =
-    def header(name: CIString) = request.headers.get(name).map(_.head.value)
-    val bodyVersion            = params.flatMap(_.hcursor.downField("_meta").get[String](ReservedMeta.ProtocolVersion).toOption)
-    val bodyName = method match
-      case "tools/call" | "prompts/get" => params.flatMap(_.hcursor.get[String]("name").toOption).map(Some(_))
-      case "resources/read"             => params.flatMap(_.hcursor.get[String]("uri").toOption).map(Some(_))
-      case _                            => Some(None)
+    val bodyVersion  = params.flatMap(_.hcursor.downField("_meta").get[String](ReservedMeta.ProtocolVersion).toOption)
+    val expectedName = McpHeaders.nameParam(method).flatMap(field => params.flatMap(_.hcursor.get[String](field).toOption))
 
-    (header(ProtocolVersionHeader), bodyVersion) match
-      case (None, _) => Some(mismatch("the MCP-Protocol-Version header is required"))
-      case (Some(version), _) if version != supported =>
+    (singleHeader(request, ProtocolVersionHeader), bodyVersion) match
+      case (SingleHeader.Duplicate, _) => Some(mismatch("duplicate MCP-Protocol-Version header"))
+      case (SingleHeader.Missing, _)   => Some(mismatch("the MCP-Protocol-Version header is required"))
+      case (SingleHeader.Single(version), _) if version != supported =>
         Some(
           JsonRpcError(
             ErrorCode.UnsupportedProtocolVersion,
@@ -250,24 +315,28 @@ object McpHttp:
             Some(Json.obj("supported" -> Json.arr(Json.fromString(supported)), "requested" -> Json.fromString(version)))
           )
         )
-      case (Some(version), Some(body)) if body != version =>
+      case (SingleHeader.Single(version), Some(body)) if body != version =>
         Some(mismatch(s"MCP-Protocol-Version header '$version' does not match the body's '$body'"))
-      case (Some(_), _) =>
-        header(MethodHeader) match
-          case None                         => Some(mismatch("the Mcp-Method header is required"))
-          case Some(value) if value != method => Some(mismatch(s"Mcp-Method header '$value' does not match body method '$method'"))
-          case Some(_) =>
-            bodyName match
-              case Some(None) => None
-              // The body has no name/uri to mirror; the server will report the missing param.
-              case None => None
-              case Some(Some(expected)) =>
-                header(NameHeader).map(McpHeaders.decode) match
-                  case None => Some(mismatch("the Mcp-Name header is required"))
-                  case Some(None) => Some(mismatch("the Mcp-Name header is not valid base64"))
-                  case Some(Some(value)) if value != expected =>
+      case (SingleHeader.Single(_), _) =>
+        singleHeader(request, MethodHeader) match
+          case SingleHeader.Duplicate => Some(mismatch("duplicate Mcp-Method header"))
+          case SingleHeader.Missing   => Some(mismatch("the Mcp-Method header is required"))
+          case SingleHeader.Single(value) if value != method =>
+            Some(mismatch(s"Mcp-Method header '$value' does not match body method '$method'"))
+          case SingleHeader.Single(_) =>
+            (expectedName, singleHeader(request, NameHeader)) match
+              case (_, SingleHeader.Duplicate)  => Some(mismatch("duplicate Mcp-Name header"))
+              case (None, SingleHeader.Missing) => None
+              case (None, SingleHeader.Single(_)) =>
+                Some(mismatch(s"unexpected Mcp-Name header for method '$method'"))
+              case (Some(_), SingleHeader.Missing) =>
+                Some(mismatch("the Mcp-Name header is required"))
+              case (Some(expected), SingleHeader.Single(raw)) =>
+                McpHeaders.decode(raw) match
+                  case None => Some(mismatch("the Mcp-Name header is not valid base64"))
+                  case Some(value) if value != expected =>
                     Some(mismatch(s"Mcp-Name header value '$value' does not match body value '$expected'"))
-                  case Some(Some(_)) => None
+                  case Some(_) => None
 
   private def mismatch(message: String): JsonRpcError =
     JsonRpcError(ErrorCode.HeaderMismatch, message.asInstanceOf[NonEmptyString])
@@ -292,3 +361,4 @@ object McpHttp:
     Response[F](status)
       .withEntity(body)
       .withContentType(`Content-Type`(MediaType.application.json))
+      .putHeaders(protocolVersionHeader)

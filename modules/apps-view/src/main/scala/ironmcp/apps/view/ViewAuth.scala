@@ -3,7 +3,9 @@ package ironmcp.apps.view
 import cats.MonadThrow
 import cats.syntax.all.*
 import io.circe.*
-import ironmcp.protocol.{CallToolResult, ContentBlock, ErrorCode}
+import io.github.iltotore.iron.*
+import io.github.iltotore.iron.autoRefine
+import ironmcp.protocol.{CallToolResult, ContentBlock, ErrorCode, ToolName, ToolNameC}
 
 /** Who is signed in, as the server's `whoami` tool reports it (iron-mcp-auth's
   * `SessionTools`). A View never sees a token: the host holds it, as the MCP
@@ -28,7 +30,9 @@ object ViewSession:
   /** A tool the caller may not call yet, the scopes it needs, and the tool
     * that asks the host for them without doing anything else.
     */
-  final case class Locked(name: String, needs: List[String], unlockWith: Option[String] = None) derives Decoder
+  final case class Locked(name: String, needs: List[String], unlockWith: Option[String] = None)
+  object Locked:
+    given Decoder[Locked] = io.circe.derivation.ConfiguredDecoder.derived[Locked](using viewCodecConfig)
 
   given Decoder[ViewSession] = Decoder.instance { c =>
     for
@@ -73,25 +77,32 @@ object ViewAuth:
     case Failed(error: Throwable)
 
   /** The session, from the server's `whoami` tool. */
-  def session[F[_]: MonadThrow](view: McpAppView[F], whoami: String = "whoami"): F[ViewSession] =
+  def session[F[_]: MonadThrow](view: McpAppView[F], whoami: ToolName = "whoami"): F[ViewSession] =
     view.callServerTool(whoami).flatMap { result =>
-      result.structuredContent.toRight(new IllegalStateException(s"$whoami returned no structured content")).flatMap(_.as[ViewSession]).liftTo[F]
+      result.structuredContent
+        .toRight(new IllegalStateException(s"$whoami returned no structured content"))
+        .flatMap(obj => Json.fromJsonObject(obj).as[ViewSession])
+        .liftTo[F]
     }
 
   /** Asks the host for what `locked` needs, through its `unlockWith` tool,
     * then returns the new session; or why it could not.
     */
-  def unlock[F[_]: MonadThrow](view: McpAppView[F], locked: ViewSession.Locked, whoami: String = "whoami"): F[Either[Outcome, ViewSession]] =
+  def unlock[F[_]: MonadThrow](view: McpAppView[F], locked: ViewSession.Locked, whoami: ToolName = "whoami"): F[Either[Outcome, ViewSession]] =
     locked.unlockWith match
       case None => (Outcome.Forbidden(s"nothing unlocks ${locked.name}"): Outcome).asLeft[ViewSession].pure[F]
       case Some(tool) =>
-        view.callServerTool(tool).attempt.flatMap {
-          case Left(error) => classify(error).asLeft[ViewSession].pure[F]
-          case Right(r) =>
-            classify(r) match
-              case Some(outcome) => outcome.asLeft[ViewSession].pure[F]
-              case None          => session(view, whoami).map(_.asRight[Outcome])
-        }
+        tool.refineEither[ToolNameC] match
+          case Left(err) =>
+            (Outcome.Failed(new IllegalArgumentException(s"invalid unlock tool name '$tool': $err")): Outcome).asLeft[ViewSession].pure[F]
+          case Right(toolName) =>
+            view.callServerTool(toolName).attempt.flatMap {
+              case Left(error) => classify(error).asLeft[ViewSession].pure[F]
+              case Right(r) =>
+                classify(r) match
+                  case Some(outcome) => outcome.asLeft[ViewSession].pure[F]
+                  case None          => session(view, whoami).map(_.asRight[Outcome])
+            }
 
   /** What an error from a server call means, as far as one can tell: hosts
     * relay a refused call in their own words, so this reads the JSON-RPC

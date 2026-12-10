@@ -24,3 +24,17 @@ object ConstraintSchema:
     val keywords: Json = parser.parse(raw).getOrElse(Json.obj())
 
   inline given derived[C]: ConstraintSchema[C] = ${ ConstraintSchemaMacros.instanceOf[C] }
+
+/** Like [[ConstraintSchema]], also aware of the refined base type `A` so
+  * length constraints emit `minItems`/`maxItems` for collections and arrays
+  * while keeping `minLength`/`maxLength` for strings.
+  */
+trait ConstraintSchemaFor[A, C]:
+  def keywords: Json
+
+object ConstraintSchemaFor:
+
+  def fromJson[A, C](raw: String): ConstraintSchemaFor[A, C] = new ConstraintSchemaFor[A, C]:
+    val keywords: Json = parser.parse(raw).getOrElse(Json.obj())
+
+  inline given derived[A, C]: ConstraintSchemaFor[A, C] = ${ ConstraintSchemaMacros.instanceOfFor[A, C] }

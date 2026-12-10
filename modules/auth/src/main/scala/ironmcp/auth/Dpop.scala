@@ -95,7 +95,8 @@ object Dpop:
       val port = (scheme, u.getPort) match
         case (_, -1) | ("https", 443) | ("http", 80) => ""
         case (_, p)                                   => s":$p"
-      val path = Option(u.getRawPath).filter(_.nonEmpty).getOrElse("/")
+      val rawPath = Option(u.getRawPath).filter(_.nonEmpty).getOrElse("/")
+      val path    = if rawPath.length > 1 then rawPath.stripSuffix("/") else rawPath
       s"$scheme://${u.getHost.toLowerCase}$port$path"
     }
 
@@ -123,6 +124,8 @@ object Dpop:
       m     <- c.get[String]("htm").leftMap(_ => bad("no htm"))
       _     <- Either.cond(m == htm, (), bad(s"htm '$m' is not '$htm'"))
       u     <- c.get[String]("htu").leftMap(_ => bad("no htu"))
+      uUri  <- scala.util.Try(new URI(u)).toEither.leftMap(_ => bad("htu is not a valid URI"))
+      _     <- Either.cond(uUri.getRawQuery == null && uUri.getRawFragment == null, (), bad("htu must not contain query or fragment"))
       _     <- Either.cond(normalizeHtu(u).isDefined && normalizeHtu(u) == normalizeHtu(htu), (), bad("htu does not name this resource"))
       iat   <- c.get[Long]("iat").leftMap(_ => bad("no iat"))
       _     <- Either.cond(iat <= now + settings.clockSkew.toSeconds, (), bad("iat is in the future"))
@@ -204,7 +207,7 @@ object Dpop:
     * more with that nonce, and the nonce is kept for later requests.
     */
   def client[F[_]: Async](underlying: Client[F], key: Key): F[Client[F]] =
-    Ref.of[F, Option[String]](None).map { nonce =>
+    Ref.of[F, Map[String, String]](Map.empty).map { nonces =>
       Client[F] { request =>
         val token = request.headers.get(CIString("Authorization")).map(_.head.value).collect {
           case v if v.regionMatches(true, 0, "DPoP ", 0, 5) => v.drop(5).trim
@@ -212,20 +215,30 @@ object Dpop:
         token match
           case None => underlying.run(request)
           case Some(t) =>
+            val targetOrigin = originOf(request.uri)
             def send(n: Option[String]) =
               cats.effect.Resource.eval(key.proof[F](request.method.name, urlOf(request.uri), Some(t), n)).flatMap { proof =>
                 underlying.run(request.putHeaders(Header.Raw(HeaderName, proof)))
               }
-            cats.effect.Resource.eval(nonce.get).flatMap(send).flatMap { response =>
+            cats.effect.Resource.eval(nonces.get.map(_.get(targetOrigin))).flatMap(send).flatMap { response =>
               val asked = response.headers.get(NonceHeader).map(_.head.value)
+              val challenges = AuthChallenge.parse(response.headers.get(AuthChallenge.HeaderName).toList.flatMap(_.toList.map(_.value)))
               val wantsNonce = response.status.code == 401 &&
-                response.headers.get(AuthChallenge.HeaderName).exists(_.toList.exists(_.value.contains("use_dpop_nonce")))
+                challenges.exists(c => c.scheme.equalsIgnoreCase("DPoP") && c.error.contains("use_dpop_nonce"))
               asked match
-                case Some(n) if wantsNonce => cats.effect.Resource.eval(nonce.set(Some(n))) >> send(Some(n))
-                case Some(n)               => cats.effect.Resource.eval(nonce.set(Some(n))).as(response)
+                case Some(n) if wantsNonce => cats.effect.Resource.eval(nonces.update(_.updated(targetOrigin, n))) >> send(Some(n))
+                case Some(n)               => cats.effect.Resource.eval(nonces.update(_.updated(targetOrigin, n))).as(response)
                 case None                  => cats.effect.Resource.pure(response)
             }
       }
     }
+
+  private def originOf(uri: Uri): String =
+    val scheme = uri.scheme.map(_.value.toLowerCase).getOrElse("")
+    val host   = uri.authority.map(_.host.value.toLowerCase).getOrElse("")
+    val port = (scheme, uri.authority.flatMap(_.port)) match
+      case (_, None) | ("https", Some(443)) | ("http", Some(80)) => ""
+      case (_, Some(p))                                          => s":$p"
+    s"$scheme://$host$port"
 
   private def urlOf(uri: Uri): String = uri.copy(query = org.http4s.Query.empty, fragment = None).renderString

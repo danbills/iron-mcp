@@ -30,7 +30,10 @@ final case class TraceSpan(
     durationNs: Long,
     status: TraceStatus,
     attributes: Map[String, Json]
-) derives Encoder.AsObject
+)
+
+object TraceSpan:
+  given Encoder.AsObject[TraceSpan] = WireCodec.encoder[TraceSpan]
 
 final case class ServerTrace(
     serviceName: String,

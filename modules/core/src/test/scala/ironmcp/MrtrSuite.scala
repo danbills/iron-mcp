@@ -31,7 +31,7 @@ class MrtrSuite extends CatsEffectSuite:
   private val book = McpTool.interactive[Args]("book_meeting", "Books a room after asking for details.") { (args, ctx) =>
     val room: String = args.room
     IO.pure(ctx.requestState match
-      case None => ctx.ask("details")("details" -> Elicit.form[Details](s"Booking $room."))
+      case None => ctx.ask("details")("details" -> Elicit.form[Details](s"Booking $room.".refineUnsafe))
       case Some("details") =>
         ctx.accepted[Details]("details") match
           case None          => Interaction.done(s"$room not booked.")
@@ -45,17 +45,17 @@ class MrtrSuite extends CatsEffectSuite:
 
   private val server = McpServer[IO](info = Implementation(name = "mrtr", version = "0.1.0"), tools = Some(ToolSet.of(book)))
 
-  private def meta(elicitation: Boolean): Json =
+  private def meta(elicitation: Option[ElicitationCapability]): Json =
     RequestMeta(
       protocolVersion = LatestProtocolVersion,
-      clientCapabilities = if elicitation then ClientCapabilities(elicitation = Some(ElicitationCapability())) else ClientCapabilities.none
+      clientCapabilities = ClientCapabilities(elicitation = elicitation)
     ).asJson
 
-  private def call(
+  private def callRaw(
       state: Option[String] = None,
       responses: Map[String, Json] = Map.empty,
       room: String = "4B",
-      elicitation: Boolean = true
+      elicitation: Option[ElicitationCapability]
   ): IO[Json] =
     val params = Json
       .obj(
@@ -67,9 +67,16 @@ class MrtrSuite extends CatsEffectSuite:
       .deepMerge(if responses.isEmpty then Json.obj() else Json.obj("inputResponses" -> responses.asJson))
     val line = s"""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":${params.noSpaces}}"""
     IO.fromEither(Wire.decode(line).left.map(e => AssertionError(e.toString)))
-      .flatMap(server.handle)
+      .flatMap(server.handleRecovering)
       .flatMap(reply => IO.fromOption(reply)(AssertionError("no reply")))
       .flatMap(reply => IO.fromEither(parser.parse(Wire.encode(reply))))
+
+  private def call(
+      state: Option[String] = None,
+      responses: Map[String, Json] = Map.empty,
+      room: String = "4B"
+  ): IO[Json] =
+    callRaw(state, responses, room, Some(ElicitationCapability()))
       .flatMap(json => IO.fromOption(json.hcursor.downField("result").focus)(AssertionError(s"no result in $json")))
 
   private def accept(content: Json): Json = Json.obj("action" -> Json.fromString("accept"), "content" -> content)
@@ -123,10 +130,19 @@ class MrtrSuite extends CatsEffectSuite:
       second <- call(Some(state(first)), Map("details" -> accept(Json.obj("title" -> Json.fromString("Standup")))), room = "9Z")
     yield assertEquals(second.hcursor.get[Boolean]("isError"), Right(true))
 
-  test("a client without elicitation gets a tool error, not an unanswerable request"):
-    call(elicitation = false).map { result =>
-      assertEquals(result.hcursor.get[Boolean]("isError"), Right(true))
-      assert(text(result).contains("elicitation"))
+  test("a client without elicitation gets -32021, not an unanswerable request"):
+    callRaw(elicitation = None).map { json =>
+      val error = json.hcursor.downField("error")
+      assertEquals(error.get[Int]("code"), Right(-32021))
+      assert(error.get[String]("message").exists(_.contains("elicitation")))
+      assertEquals(error.downField("data").get[List[String]]("required"), Right(List("elicitation")))
+    }
+
+  test("a client with URL-only elicitation does not satisfy form elicitation and gets -32021"):
+    callRaw(elicitation = Some(ElicitationCapability(url = Some(io.circe.JsonObject.empty)))).map { json =>
+      val error = json.hcursor.downField("error")
+      assertEquals(error.get[Int]("code"), Right(-32021))
+      assertEquals(error.downField("data").get[List[String]]("required"), Right(List("elicitation")))
     }
 
 /** URL-mode elicitation: the user is sent to a page, and the client must have
@@ -146,13 +162,16 @@ class UrlElicitationSuite extends CatsEffectSuite:
 
   private val server = McpServer[IO](info = Implementation(name = "url", version = "0.1.0"), tools = Some(ToolSet.of(signIn)))
 
-  private def call(elicitation: ElicitationCapability): IO[Json] =
+  private def callRaw(elicitation: ElicitationCapability): IO[Json] =
     val meta   = RequestMeta(protocolVersion = LatestProtocolVersion, clientCapabilities = ClientCapabilities(elicitation = Some(elicitation)))
     val params = Json.obj("name" -> Json.fromString("sign_in"), "arguments" -> Json.obj(), "_meta" -> meta.asJson)
     IO.fromEither(Wire.decode(s"""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":${params.noSpaces}}""").left.map(e => AssertionError(e.toString)))
-      .flatMap(server.handle)
+      .flatMap(server.handleRecovering)
       .flatMap(reply => IO.fromOption(reply)(AssertionError("no reply")))
       .flatMap(reply => IO.fromEither(parser.parse(Wire.encode(reply))))
+
+  private def call(elicitation: ElicitationCapability): IO[Json] =
+    callRaw(elicitation)
       .flatMap(json => IO.fromOption(json.hcursor.downField("result").focus)(AssertionError(s"no result in $json")))
 
   test("a client that declared elicitation.url is asked with mode url, the url and the elicitationId"):
@@ -164,8 +183,10 @@ class UrlElicitationSuite extends CatsEffectSuite:
       assertEquals(params.get[String]("elicitationId"), Right("e-1"))
     }
 
-  test("a client with forms only gets a tool error naming URL elicitation"):
-    call(ElicitationCapability(form = Some(io.circe.JsonObject.empty))).map { result =>
-      assertEquals(result.hcursor.get[Boolean]("isError"), Right(true))
-      assert(result.hcursor.downField("content").downArray.get[String]("text").exists(_.contains("URL elicitation")))
+  test("a client with forms only gets -32021 naming URL elicitation"):
+    callRaw(ElicitationCapability(form = Some(io.circe.JsonObject.empty))).map { json =>
+      val error = json.hcursor.downField("error")
+      assertEquals(error.get[Int]("code"), Right(-32021))
+      assert(error.get[String]("message").exists(_.contains("URL elicitation")))
+      assertEquals(error.downField("data").get[List[String]]("required"), Right(List("elicitation.url")))
     }

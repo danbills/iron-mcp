@@ -139,17 +139,25 @@ object JsonRpcMessage:
                    (),
                    DecodingFailure(s"unsupported jsonrpc version: $version", cursor.history)
                  )
+      hasId   = cursor.downField("id").succeeded
       id      <- cursor.get[Option[RequestId]]("id")
       method  <- cursor.get[Option[NonEmptyString]]("method")
       message <- (id, method) match
                    case (Some(i), Some(m)) => cursor.get[Option[Json]]("params").map(JsonRpcMessage.Request(i, m, _))
-                   case (None, Some(m))    => cursor.get[Option[Json]]("params").map(JsonRpcMessage.Notification(m, _))
+                   case (None, Some(_)) if hasId =>
+                     Left(DecodingFailure("request id must not be null", cursor.history))
+                   case (None, Some(m)) => cursor.get[Option[Json]]("params").map(JsonRpcMessage.Notification(m, _))
                    case (maybeId, None) =>
-                     cursor.get[Option[JsonRpcError]]("error").flatMap:
-                       case Some(error) => Right(JsonRpcMessage.Failure(maybeId, error))
-                       case None =>
-                         (maybeId, cursor.get[Json]("result")) match
-                           case (Some(i), Right(result)) => Right(JsonRpcMessage.Success(i, result))
-                           case _ =>
-                             Left(DecodingFailure("message has neither result nor error", cursor.history))
+                     val hasError  = cursor.downField("error").succeeded
+                     val hasResult = cursor.downField("result").succeeded
+                     if hasError && hasResult then
+                       Left(DecodingFailure("response cannot contain both result and error", cursor.history))
+                     else if hasError then
+                       cursor.get[JsonRpcError]("error").map(JsonRpcMessage.Failure(maybeId, _))
+                     else if hasResult then
+                       maybeId match
+                         case Some(i) => cursor.get[Json]("result").map(JsonRpcMessage.Success(i, _))
+                         case None    => Left(DecodingFailure("success response requires a non-null id", cursor.history))
+                     else
+                       Left(DecodingFailure("message has neither result nor error", cursor.history))
     yield message

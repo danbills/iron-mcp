@@ -56,6 +56,20 @@ class HttpClientSuite extends CatsEffectSuite:
     assertEquals(McpHeaders.encode("line1\nline2"), "=?base64?bGluZTEKbGluZTI=?=")
     assertEquals(McpHeaders.encode("=?base64?literal?="), "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?=")
     assertEquals(McpHeaders.decode(McpHeaders.encode("Hello, 世界")), Some("Hello, 世界"))
+    assertEquals(McpHeaders.decode(McpHeaders.encode("=?base64?unclosed")), Some("=?base64?unclosed"))
+    assertEquals(McpHeaders.decode(McpHeaders.encode("")), Some(""))
+
+  test("McpHeaders.decode rejects unclosed base64 sentinels, invalid base64, and invalid UTF-8"):
+    assertEquals(McpHeaders.decode("=?base64?ZWNobw=="), None)
+    assertEquals(McpHeaders.decode("=?base64?"), None)
+    assertEquals(McpHeaders.decode("=?base64?="), None)
+    assertEquals(McpHeaders.decode("=?base64?!!!?="), None)
+    // 0xFF is invalid UTF-8
+    assertEquals(McpHeaders.decode("=?base64?/w==?="), None)
+    // 0xC0 0x80 is overlong UTF-8
+    assertEquals(McpHeaders.decode("=?base64?wIA=?="), None)
+    // 0xED 0xA0 0x80 is a UTF-16 surrogate in UTF-8
+    assertEquals(McpHeaders.decode("=?base64?7aCA?="), None)
 
   test("a tool call through the server's header checks"):
     connect(McpHttp.routes(server).orNotFound).flatMap(_.callTool("echo", JsonObject("message" -> "hi".asJson))).map { r =>
@@ -173,3 +187,78 @@ class HttpClientSuite extends CatsEffectSuite:
       assert(wErr.left.exists(_.isInstanceOf[McpClientError.Malformed]))
       assert(eErr.left.exists(_.isInstanceOf[McpClientError.Closed]))
       assert(fSse.isInstanceOf[JsonRpcMessage.Failure])
+
+  test("non-SSE JSON responses verify id == message.id"):
+    import ironmcp.protocol.*
+    val req = new JsonRpcMessage.Request(RequestId.Num(1L), "ping", None)
+    val wrongSuccess = HttpApp[IO] { _ =>
+      IO.pure(Response[IO](Status.Ok).withEntity("""{"jsonrpc":"2.0","id":99,"result":{}}"""))
+    }
+    val wrongFailure = HttpApp[IO] { _ =>
+      IO.pure(Response[IO](Status.Ok).withEntity("""{"jsonrpc":"2.0","id":99,"error":{"code":-32602,"message":"bad"}}"""))
+    }
+    val nullId200 = HttpApp[IO] { _ =>
+      IO.pure(Response[IO](Status.Ok).withEntity("""{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"bad"}}"""))
+    }
+    val wrongId400 = HttpApp[IO] { _ =>
+      IO.pure(Response[IO](Status.BadRequest).withEntity("""{"jsonrpc":"2.0","id":99,"error":{"code":-32020,"message":"mismatch"}}"""))
+    }
+    val nullId400 = HttpApp[IO] { _ =>
+      IO.pure(Response[IO](Status.BadRequest).withEntity("""{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse"}}"""))
+    }
+    val matchId400 = HttpApp[IO] { _ =>
+      IO.pure(Response[IO](Status.BadRequest).withEntity("""{"jsonrpc":"2.0","id":1,"error":{"code":-32020,"message":"mismatch"}}"""))
+    }
+    for
+      rWrongSuccess <- McpHttpClient.transport(Client.fromHttpApp(wrongSuccess), endpoint).request(req).attempt
+      rWrongFailure <- McpHttpClient.transport(Client.fromHttpApp(wrongFailure), endpoint).request(req).attempt
+      rNull200      <- McpHttpClient.transport(Client.fromHttpApp(nullId200), endpoint).request(req).attempt
+      rWrong400     <- McpHttpClient.transport(Client.fromHttpApp(wrongId400), endpoint).request(req).attempt
+      rNull400      <- McpHttpClient.transport(Client.fromHttpApp(nullId400), endpoint).request(req)
+      rMatch400     <- McpHttpClient.transport(Client.fromHttpApp(matchId400), endpoint).request(req)
+    yield
+      assert(rWrongSuccess.left.exists(_.isInstanceOf[McpClientError.Malformed]), rWrongSuccess.toString)
+      assert(rWrongFailure.left.exists(_.isInstanceOf[McpClientError.Malformed]), rWrongFailure.toString)
+      assert(rNull200.left.exists(_.isInstanceOf[McpClientError.Malformed]), rNull200.toString)
+      assert(rWrong400.left.exists(_.isInstanceOf[McpClientError.Malformed]), rWrong400.toString)
+      assert(rNull400.isInstanceOf[JsonRpcMessage.Failure])
+      assert(rMatch400.isInstanceOf[JsonRpcMessage.Failure])
+
+  test("401, 403, and 500 with JSON-RPC error bodies remain McpClientError.Http preserving WWW-Authenticate"):
+    val rpcBody = """{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"unauthorized"}}"""
+    val app401 = HttpApp[IO] { _ =>
+      IO.pure(
+        Response[IO](Status.Unauthorized)
+          .withEntity(rpcBody)
+          .putHeaders(Header.Raw(CIString("WWW-Authenticate"), """Bearer error="invalid_token""""))
+      )
+    }
+    val app403 = HttpApp[IO] { _ =>
+      IO.pure(
+        Response[IO](Status.Forbidden)
+          .withEntity(rpcBody)
+          .putHeaders(Header.Raw(CIString("WWW-Authenticate"), """Bearer error="insufficient_scope", scope="admin""""))
+      )
+    }
+    val app500 = HttpApp[IO] { _ =>
+      IO.pure(Response[IO](Status.InternalServerError).withEntity(rpcBody))
+    }
+    for
+      r401 <- connect(app401).flatMap(_.callTool("echo").attempt)
+      r403 <- connect(app403).flatMap(_.callTool("echo").attempt)
+      r500 <- connect(app500).flatMap(_.callTool("echo").attempt)
+    yield
+      r401 match
+        case Left(e: McpClientError.Http) =>
+          assertEquals(e.status, 401)
+          assertEquals(e.wwwAuthenticate, List("""Bearer error="invalid_token""""))
+        case other => fail(s"expected 401 Http error, got $other")
+      r403 match
+        case Left(e: McpClientError.Http) =>
+          assertEquals(e.status, 403)
+          assertEquals(e.wwwAuthenticate, List("""Bearer error="insufficient_scope", scope="admin""""))
+        case other => fail(s"expected 403 Http error, got $other")
+      r500 match
+        case Left(e: McpClientError.Http) =>
+          assertEquals(e.status, 500)
+        case other => fail(s"expected 500 Http error, got $other")

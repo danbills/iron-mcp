@@ -27,7 +27,7 @@ class MrtrClientSuite extends CatsEffectSuite:
   private val book = McpTool.interactive[Args]("book", "Books a room.") { (args, ctx) =>
     val room: String = args.room
     IO.pure(ctx.requestState match
-      case None => ctx.ask("details")("details" -> Elicit.form[Details](s"Booking $room."))
+      case None => ctx.ask("details")("details" -> Elicit.form[Details](s"Booking $room.".refineUnsafe))
       case Some("details") =>
         ctx.accepted[Details]("details") match
           case Some(d) => ctx.ask(s"confirm:${d.title: String}")("confirm" -> Elicit.form[Confirm]("Book it?"))
@@ -97,16 +97,16 @@ class MrtrClientSuite extends CatsEffectSuite:
       assertEquals(result, Left(McpClientError.GatherTimedOut(200.millis)))
       assert(wasCancelled, "the open prompt was cancelled, not left running")
 
-  test("without a handler the client declares no elicitation, so the server answers with a tool error instead of asking"):
+  test("without a handler the client declares no elicitation, so the server answers with -32021 instead of asking"):
     for
       c        <- McpClient[IO](ClientTransport.inProcess(server))
-      raw      <- c.callTool("book", room)
+      raw      <- c.callTool("book", room).attempt
       gathered <- c.callToolGathering("book", room).attempt
     yield
       // The server refuses to ask a client that declared no elicitation capability.
       raw match
-        case r: CallToolResult => assertEquals(r.isError, Some(true))
-        case other             => fail(s"unexpected $other")
+        case Left(McpClientError.Rpc(err)) => assertEquals(err.code, ErrorCode.MissingRequiredClientCapability)
+        case other                         => fail(s"unexpected $other")
       gathered match
-        case Right(r) => assertEquals(r.isError, Some(true))
-        case Left(e)  => fail(s"unexpected $e")
+        case Left(McpClientError.Rpc(err)) => assertEquals(err.code, ErrorCode.MissingRequiredClientCapability)
+        case other                         => fail(s"unexpected $other")

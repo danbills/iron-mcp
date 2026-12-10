@@ -4,6 +4,7 @@ package auth
 import cats.effect.Async
 import cats.syntax.all.*
 import io.circe.*
+import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.circe.syntax.*
 import org.http4s.*
 import org.http4s.circe.*
@@ -33,7 +34,9 @@ object ClientCredentials:
   ): Either[OAuthError, Set[String] => F[TokenResponse]] =
     for
       _ <- ResourceIdentity.requireSecure(server.token_endpoint).leftMap(OAuthError.Insecure(_))
-      _ <- Either.cond(server.grant_types_supported.forall(_.contains("client_credentials")), (), OAuthError.GrantUnsupported(server.issuer, "client_credentials"))
+      // RFC 8414 §2: when omitted, the default is ["authorization_code", "implicit"].
+      grants = server.grant_types_supported.getOrElse(List("authorization_code", "implicit"))
+      _ <- Either.cond(grants.contains("client_credentials"), (), OAuthError.GrantUnsupported(server.issuer, "client_credentials"))
       _ <- ClientAuth.check(client, server.token_endpoint_auth_methods_supported)
       _ <- client match
         case jwt: ClientAuth.PrivateKeyJwt =>
@@ -182,7 +185,8 @@ object EnterpriseAuth:
       _     <- Either.cond(c.get[String]("iss").toOption.contains(config.idpIssuer), (), bad("not from the IdP that was asked"))
       aud    = c.get[String]("aud").map(List(_)).orElse(c.get[List[String]]("aud")).getOrElse(Nil)
       _     <- Either.cond(aud.contains(config.authorizationServer.issuer), (), bad(s"addressed to ${aud.mkString(" ")}, not ${config.authorizationServer.issuer}"))
-      _     <- Either.cond(c.get[String]("resource").toOption.forall(_ == config.resource), (), bad("for another resource"))
+      res   <- c.get[String]("resource").leftMap(_ => bad("no resource"))
+      _     <- Either.cond(res == config.resource, (), bad("for another resource"))
       _     <- Either.cond(c.get[Long]("exp").toOption.exists(_ > now), (), bad("expired"))
     yield ()
 
@@ -255,7 +259,8 @@ object EnterpriseAuth:
                     _      <- Jwt.verify(parts, key.key, Set(alg))
                     claims <- TokenValidator.checkClaims(parts, now, config)
                     _      <- Either.cond(claims.clientId.contains(clientId), (), AuthError.WrongAudience(s"client_id $clientId", claims.clientId.toList))
-                    _      <- claims.claim[String]("resource").traverse_(r => Either.cond(resources.contains(r), (), AuthError.WrongAudience(resources.mkString(" "), List(r))))
+                    res    <- claims.claim[String]("resource").toRight(AuthError.MissingClaim("resource"))
+                    _      <- Either.cond(resources.contains(res), (), AuthError.WrongAudience(resources.mkString(" "), List(res)))
                     _      <- Either.cond(claims.sub.isDefined, (), AuthError.MissingClaim("sub"))
                     jti    <- claims.jti.toRight(AuthError.MissingClaim("jti"))
                   yield (claims, jti)
@@ -288,17 +293,47 @@ final case class ClientMetadataDocument(
   /** The rules a server will check, checked here first. */
   def validate: Either[String, ClientMetadataDocument] =
     for
-      _ <- ResourceIdentity.requireSecure(client_id).filterOrElse(_ => client_id.startsWith("https://"), "client_id must be an https URL")
-      _ <- Either.cond(new java.net.URI(client_id).getRawPath.length > 1, (), "client_id must have a path")
-      _ <- Either.cond(redirect_uris.nonEmpty, (), "at least one redirect URI")
-      _ <- Either.cond(!List("client_secret_post", "client_secret_basic", "client_secret_jwt").contains(token_endpoint_auth_method), (), "a published document cannot use a shared secret")
-      _ <- Either.cond(token_endpoint_auth_method != "private_key_jwt" || jwks.isDefined || jwks_uri.isDefined, (), "private_key_jwt needs jwks or jwks_uri")
+      _       <- ResourceIdentity.requireSecure(client_id).filterOrElse(_ => client_id.startsWith("https://"), "client_id must be an https URL")
+      uri     <- scala.util.Try(new java.net.URI(client_id)).toEither.left.map(_ => "client_id is not a valid URI")
+      _       <- Either.cond(uri.getRawQuery == null, (), "client_id must not have a query")
+      _       <- Either.cond(uri.getRawFragment == null, (), "client_id must not have a fragment")
+      _       <- Either.cond(uri.getRawUserInfo == null, (), "client_id must not have userinfo")
+      _       <- Either.cond(!ClientMetadataDocument.isIpLiteral(uri.getHost), (), "client_id must not use an IP literal")
+      rawPath  = Option(uri.getRawPath).getOrElse("")
+      _       <- Either.cond(rawPath.length > 1, (), "client_id must have a path")
+      _       <- Either.cond(!ClientMetadataDocument.hasDotSegment(rawPath), (), "client_id must not contain dot segments")
+      _       <- Either.cond(redirect_uris.nonEmpty, (), "at least one redirect URI")
+      _       <- Either.cond(!List("client_secret_post", "client_secret_basic", "client_secret_jwt").contains(token_endpoint_auth_method), (), "a published document cannot use a shared secret")
+      _       <- Either.cond(token_endpoint_auth_method != "private_key_jwt" || jwks.isDefined || jwks_uri.isDefined, (), "private_key_jwt needs jwks or jwks_uri")
     yield this
 
 object ClientMetadataDocument:
-  given Codec[ClientMetadataDocument] =
-    val derived = Codec.AsObject.derived[ClientMetadataDocument]
-    Codec.from(derived, derived.mapJson(_.dropNullValues))
+  private[auth] def hasDotSegment(rawPath: String): Boolean =
+    rawPath.split("/", -1).exists { segment =>
+      val decoded = segment.replace("%2e", ".").replace("%2E", ".")
+      decoded == "." || decoded == ".."
+    }
+
+  private[auth] def isIpLiteral(host: String): Boolean =
+    val h = host.stripSuffix(".")
+    if h.startsWith("[") || h.contains(":") then true
+    else
+      val labels = h.split("\\.", -1)
+      labels.nonEmpty && labels.forall { label =>
+        label.nonEmpty && (
+          label.forall(_.isDigit) ||
+            (label.length > 2 && label.regionMatches(true, 0, "0x", 0, 2) &&
+              label.drop(2).forall(c => c.isDigit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+        )
+      }
+
+  private given Configuration = Configuration.default.withDefaults
+
+  given Codec.AsObject[ClientMetadataDocument] =
+    Codec.AsObject.from(
+      ConfiguredDecoder.derived[ClientMetadataDocument],
+      ConfiguredEncoder.derived[ClientMetadataDocument].mapJsonObject(_.filter(!_._2.isNull))
+    )
 
   /** Serves `doc` at the path of its own `client_id`. */
   def routes[F[_]: Async](doc: ClientMetadataDocument): Either[String, HttpRoutes[F]] =

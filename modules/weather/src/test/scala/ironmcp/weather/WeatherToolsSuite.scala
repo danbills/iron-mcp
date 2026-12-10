@@ -65,7 +65,7 @@ class WeatherToolsSuite extends CatsEffectSuite:
     val result = call(WeatherTools(canned()), "get_forecast", here*)
     assertEquals(result.isError, Some(false))
     assertEquals(text(result), "NWS forecast\nTonight: Clear 54°F")
-    assertEquals(result.structuredContent.flatMap(_.hcursor.get[List[String]]("periods").toOption), Some(List("Tonight: Clear 54°F")))
+    assertEquals(result.structuredContent.flatMap(o => Json.fromJsonObject(o).hcursor.get[List[String]]("periods").toOption), Some(List("Tonight: Clear 54°F")))
 
   test("get_conditions: a failed history is a missing trend, not a failed tool"):
     val result = call(WeatherTools(canned(history = Left("timeout"))), "get_conditions", here*)
@@ -74,7 +74,7 @@ class WeatherToolsSuite extends CatsEffectSuite:
 
   test("get_conditions: the history becomes a trend"):
     val result = call(WeatherTools(canned(history = Right(List(obs(Some(101500.0)), obs(Some(101200.0)))))), "get_conditions", here*)
-    assertEquals(result.structuredContent.flatMap(_.hcursor.get[String]("pressure_trend").toOption), Some("rising +3.0 hPa over 2 readings"))
+    assertEquals(result.structuredContent.flatMap(o => Json.fromJsonObject(o).hcursor.get[String]("pressure_trend").toOption), Some("rising +3.0 hPa over 2 readings"))
 
   test("get_conditions: no stations link is a tool error the model can read"):
     val result = call(WeatherTools(canned(stationsLink = None)), "get_conditions", here*)
@@ -83,7 +83,7 @@ class WeatherToolsSuite extends CatsEffectSuite:
 
   test("get_alerts passes the event filter through"):
     val flood = call(WeatherTools(canned()), "get_alerts", (here :+ ("event" -> "Flood Warning".asJson))*)
-    assertEquals(flood.structuredContent.flatMap(_.hcursor.get[Int]("count").toOption), Some(1))
+    assertEquals(flood.structuredContent.flatMap(o => Json.fromJsonObject(o).hcursor.get[Int]("count").toOption), Some(1))
     val none = call(WeatherTools(canned()), "get_alerts", here*)
     assertEquals(text(none), "No active alerts near this location.")
 
@@ -96,9 +96,9 @@ class WeatherToolsSuite extends CatsEffectSuite:
   private def conforms(tools: ToolSet[Result], name: ToolName, result: CallToolResult): Unit =
     val schema = tools.list(ListToolsParams(meta)).toOption.flatMap(_.tools.find(_.name == name)).flatMap(_.outputSchema)
       .getOrElse(fail(s"$name declares no output schema"))
-    val properties = schema("properties").flatMap(_.asObject).map(_.keys.toSet).getOrElse(Set.empty)
-    val required   = schema("required").flatMap(_.as[List[String]].toOption).getOrElse(Nil).toSet
-    val written    = result.structuredContent.flatMap(_.asObject).map(_.keys.toSet).getOrElse(fail(s"$name wrote no structured content"))
+    val properties = schema.properties.keySet
+    val required   = schema.required.toSet
+    val written    = result.structuredContent.map(_.keys.toSet).getOrElse(fail(s"$name wrote no structured content"))
     assert(written.subsetOf(properties), s"$name wrote ${written -- properties} beyond its schema")
     assert(required.subsetOf(written), s"$name left out required ${required -- written}")
 

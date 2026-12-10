@@ -139,7 +139,8 @@ class ProtocolSuite extends CatsEffectSuite:
       ContentBlock.Embedded(ResourceContents.Text("file:///x", "body"))
     )
     blocks.foreach { block =>
-      val json = block.asJson.deepDropNullValues
+      val json = block.asJson
+      assert(!json.noSpaces.contains("null"), s"nulls leaked on $json")
       assertEquals(json.as[ContentBlock], Right(block), s"failed on $json")
     }
 

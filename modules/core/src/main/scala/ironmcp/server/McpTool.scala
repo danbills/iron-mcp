@@ -1,7 +1,7 @@
 package ironmcp
 package server
 
-import cats.ApplicativeThrow
+import cats.{ApplicativeThrow, MonadThrow}
 import cats.syntax.all.*
 import io.circe.{Decoder, Json, JsonObject}
 import io.github.iltotore.iron.autoRefine
@@ -120,7 +120,7 @@ object McpTool:
       annotations: Option[ToolAnnotations]
   ):
     def apply[F[_], O](handler: (A, ToolContext) => F[Interaction[O]])(using
-        F: ApplicativeThrow[F],
+        F: MonadThrow[F],
         decoder: Decoder[A],
         schema: JsonSchemaOf[A],
         output: ToolOutput[O],
@@ -142,16 +142,20 @@ object McpTool:
                   )
                 case Some(state) =>
                   handler(decodedArguments, ToolContext(params, state))
-                    .map {
-                      case Right(value) => output.result(value)
-                      case Left(input)  => outgoing(name, arguments, input, params._meta.clientCapabilities, codec)
-                    }
-                    .handleError(error => CallToolResult.failed(s"$name failed: ${error.getMessage}")),
+                    .attempt
+                    .flatMap {
+                      case Left(error)         => F.pure(CallToolResult.failed(s"$name failed: ${error.getMessage}"))
+                      case Right(Right(value)) => F.pure(output.result(value))
+                      case Right(Left(input)) =>
+                        outgoing(name, arguments, input, params._meta.clientCapabilities, codec) match
+                          case Right(sealedInput) => F.pure(sealedInput)
+                          case Left(error)        => F.raiseError(error)
+                    },
         emitting = None
       )
 
-  /** Seals the state, and turns a request the client cannot answer into a tool
-    * error: a stateless server has no other channel to reach the user on.
+  /** Seals the state, or refuses the call with `-32021` when the client did not
+    * declare a capability required by the embedded input requests.
     */
   private def outgoing(
       name: String,
@@ -159,7 +163,7 @@ object McpTool:
       input: InputRequiredResult,
       capabilities: ClientCapabilities,
       codec: RequestStateCodec
-  ): CallToolResult | InputRequiredResult =
+  ): Either[McpException, InputRequiredResult] =
     val missing = input.inputRequests.toList
       .flatMap(_.values)
       .flatMap(_.as[InputRequest].toOption)
@@ -167,13 +171,23 @@ object McpTool:
       .distinct
       .filterNot(_.satisfiedBy(capabilities))
     if missing.nonEmpty then
-      CallToolResult.failed(
-        s"$name needs the client to support ${missing.map(described).mkString(" and ")}, which this client did not declare."
+      Left(
+        McpException(
+          JsonRpcError(
+            ErrorCode.MissingRequiredClientCapability,
+            s"$name needs the client to support ${missing.map(described).mkString(" and ")}, which this client did not declare.".assumeNonEmpty,
+            Some(Json.obj("required" -> Json.arr(missing.map(cap => Json.fromString(capabilityName(cap)))*)))
+          )
+        )
       )
-    else input.copy(requestState = input.requestState.map(codec.seal(name, arguments, _)))
+    else Right(input.copy(requestState = input.requestState.map(codec.seal(name, arguments, _))))
 
   private def described(needed: ClientCapabilityNeeded): String = needed match
     case ClientCapabilityNeeded.ElicitationUrl => "URL elicitation"
+    case other                                 => other.toString.toLowerCase
+
+  private def capabilityName(needed: ClientCapabilityNeeded): String = needed match
+    case ClientCapabilityNeeded.ElicitationUrl => "elicitation.url"
     case other                                 => other.toString.toLowerCase
 
   private def describe[A, O](

@@ -118,7 +118,7 @@ object Elicit:
   /** A form whose fields are `R`'s: the requested schema is derived from it,
     * and [[ToolContext.accepted]] decodes the answer back into it.
     */
-  def form[R](message: String)(using schema: JsonSchemaOf[R]): InputRequest =
+  def form[R](message: NonEmptyString)(using schema: JsonSchemaOf[R]): InputRequest =
     InputRequest.elicit(ElicitFormParams(message, schema.schema.as[ObjectSchema].getOrElse(ObjectSchema.empty)))
 
   /** Sends the user to `url` (a sign-in, a consent page) and asks them to come
@@ -126,7 +126,7 @@ object Elicit:
     * ([[ToolContext.response]]); what happened there, the server learns its
     * own way, by `elicitationId`.
     */
-  def url(message: String, url: String, elicitationId: String): InputRequest =
+  def url(message: NonEmptyString, url: Uri, elicitationId: NonEmptyString): InputRequest =
     InputRequest.elicitUrl(ElicitUrlParams(message, url, elicitationId))
 
 object Sample:
@@ -134,7 +134,7 @@ object Sample:
   /** Asks the client's model to complete one user message. */
   def message(
       prompt: String,
-      maxTokens: Int,
+      maxTokens: PositiveInt,
       systemPrompt: Option[String] = None,
       modelPreferences: Option[ModelPreferences] = None,
       temperature: Option[Double] = None

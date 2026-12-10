@@ -52,4 +52,4 @@ class InteractionSuite extends munit.FunSuite:
     val params = CreateMessageParams(List(SamplingMessage(Role.user, ContentBlock.Text("hi"))), maxTokens = 5)
     val sample = Sample(params)
     assertEquals(sample.method: String, "sampling/createMessage")
-    assertEquals(sample.params.as[CreateMessageParams], Right(params))
+    assertEquals(sample.params.map(_.as[CreateMessageParams]), Some(Right(params)))

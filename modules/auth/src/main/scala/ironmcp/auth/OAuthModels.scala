@@ -2,6 +2,7 @@ package ironmcp
 package auth
 
 import io.circe.*
+import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 
 /** RFC 9728 Protected Resource Metadata.
   *
@@ -22,9 +23,12 @@ final case class ProtectedResourceMetadata(
 )
 
 object ProtectedResourceMetadata:
-  given Codec[ProtectedResourceMetadata] =
-    val derived = Codec.AsObject.derived[ProtectedResourceMetadata]
-    Codec.from(derived, derived.mapJson(_.dropNullValues))
+  private given Configuration = Configuration.default.withDefaults
+  given Codec.AsObject[ProtectedResourceMetadata] =
+    Codec.AsObject.from(
+      ConfiguredDecoder.derived[ProtectedResourceMetadata],
+      ConfiguredEncoder.derived[ProtectedResourceMetadata].mapJsonObject(_.filter(!_._2.isNull))
+    )
 
 /** The claims of an access token that passed every check.
   *
@@ -111,9 +115,12 @@ final case class TokenResponse(
     scope.fold(Set.empty[String])(_.split("\\s+").filter(_.nonEmpty).toSet)
 
 object TokenResponse:
-  given Codec[TokenResponse] =
-    val derived = Codec.AsObject.derived[TokenResponse]
-    Codec.from(derived, derived.mapJson(_.dropNullValues))
+  private given Configuration = Configuration.default.withDefaults
+  given Codec.AsObject[TokenResponse] =
+    Codec.AsObject.from(
+      ConfiguredDecoder.derived[TokenResponse],
+      ConfiguredEncoder.derived[TokenResponse].mapJsonObject(_.filter(!_._2.isNull))
+    )
 
 /** Why a request was refused.
   *

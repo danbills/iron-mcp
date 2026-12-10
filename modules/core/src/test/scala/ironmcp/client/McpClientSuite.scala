@@ -95,14 +95,19 @@ class McpClientSuite extends CatsEffectSuite:
       (client, _) <- scripted(ok(Json.obj()))
       notARequest <- client.answer("k", Json.fromString("x")).attempt
       (eliciting, _) <- scripted(ok(Json.obj()), InputHandlers.elicitation[IO](_ => IO.pure(ElicitResult(ElicitAction.Cancel))))
-      badParams   <- eliciting.answer("k", InputRequest(InputRequest.ElicitMethod, Json.fromString("x")).asJson).attempt
-      unknown     <- client.answer("k", InputRequest("tasks/get", Json.obj()).asJson).attempt
+      badParams   <- eliciting.answer("k", InputRequest(InputRequest.ElicitMethod, Some(Json.fromString("x"))).asJson).attempt
+      noParams    <- eliciting.answer("k", InputRequest(InputRequest.ElicitMethod).asJson).attempt
+      unknown     <- client.answer("k", InputRequest("tasks/get", Some(Json.obj())).asJson).attempt
       noHandler   <- client.answer("k", InputRequest.listRoots.asJson).attempt
+      (rooting, _) <- scripted(ok(Json.obj()), InputHandlers.roots[IO](IO.pure(Nil)))
+      rootsBare   <- rooting.answer("k", Json.obj("method" -> "roots/list".asJson))
     yield
       assert(notARequest.left.exists(_.isInstanceOf[McpClientError.Malformed]), notARequest.toString)
       assert(badParams.left.exists(_.isInstanceOf[McpClientError.Malformed]), badParams.toString)
+      assert(noParams.left.exists(_.isInstanceOf[McpClientError.Malformed]), noParams.toString)
       assertEquals(unknown.left.toOption, Some(McpClientError.UnsupportedInputRequest("k", "tasks/get")))
       assertEquals(noHandler.left.toOption, Some(McpClientError.UnsupportedInputRequest("k", "roots/list")))
+      assertEquals(rootsBare, ListRootsResult(Nil).asJson)
 
   test("an HTTP error's message names the status, and the challenge when there is one"):
     assertEquals(McpClientError.Http(401, List("Bearer realm=\"x\""), "").getMessage, "HTTP 401 (Bearer realm=\"x\")")

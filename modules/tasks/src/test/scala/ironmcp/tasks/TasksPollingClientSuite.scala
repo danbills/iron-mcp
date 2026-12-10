@@ -8,6 +8,7 @@ import io.circe.*
 import io.circe.syntax.*
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
+import io.github.iltotore.iron.circe.given
 import io.github.iltotore.iron.constraint.all.*
 import ironmcp.client.{ClientTransport, McpClientError}
 import ironmcp.protocol.*
@@ -160,7 +161,9 @@ class TasksPollingClientSuite extends CatsEffectSuite:
 
       // Budget exhausted
       exhausted <- client.callToolWithPolling("slow_work", JsonObject("delayMs" -> 5000.asJson, "message" -> "x".asJson), defaultPollInterval = 1.millis, maxPolls = 0).attempt
-      _ = assert(exhausted.left.exists(_.isInstanceOf[McpClientError.RetryBudgetExhausted]))
+      _ = assertEquals(exhausted, Left(McpClientError.RetryBudgetExhausted(0)))
+      exhausted2 <- client.callToolWithPolling("slow_work", JsonObject("delayMs" -> 5000.asJson, "message" -> "x".asJson), defaultPollInterval = 1.millis, maxPolls = 2).attempt
+      _ = assertEquals(exhausted2, Left(McpClientError.RetryBudgetExhausted(2)))
 
       // Cancelled & Failed & Completed-without-result via mock transport
       mockTransport = new ironmcp.client.ClientTransport[IO]:
@@ -199,7 +202,7 @@ class TasksPollingClientSuite extends CatsEffectSuite:
       failTransport = new ironmcp.client.ClientTransport[IO]:
         def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] = (req.method: String) match
           case "tools/call" =>
-            val tid = req.params.flatMap(_.hcursor.get[String]("name").toOption).getOrElse("t-fail")
+            val tid: NonEmptyString = req.params.flatMap(_.hcursor.get[NonEmptyString]("name").toOption).getOrElse("t-fail")
             IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = tid, pollIntervalMs = Some(1L)).asJson))
           case "tasks/get" =>
             val tid = req.params.flatMap(_.hcursor.get[String]("taskId").toOption).getOrElse("")
@@ -215,3 +218,76 @@ class TasksPollingClientSuite extends CatsEffectSuite:
       _ = assert(nErr.left.exists(_.isInstanceOf[McpClientError.Malformed]))
       _ = assert(dErr.left.exists(_.isInstanceOf[McpClientError.Malformed]))
     yield ()
+
+  test("TasksClient does not inject resultType into non-tools/call responses and uses distinct request IDs"):
+    for
+      seenIds <- IO.ref(List.empty[RequestId])
+      transport = new ClientTransport[IO]:
+        def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] =
+          seenIds.update(_ :+ req.id) *> ((req.method: String) match
+            case "tools/call" =>
+              // Older server omitting resultType on an immediate CallToolResult
+              IO.pure(JsonRpcMessage.Success(req.id, Json.obj("content" -> Json.arr(Json.obj("type" -> "text".asJson, "text" -> "ok".asJson)))))
+            case "tools/list" =>
+              IO.pure(JsonRpcMessage.Success(req.id, Json.obj("tools" -> Json.arr(), "ttlMs" -> 1000.asJson, "cacheScope" -> "public".asJson)))
+            case _ =>
+              IO.pure(JsonRpcMessage.Success(req.id, Json.obj("taskId" -> "t1".asJson, "status" -> "working".asJson)))
+          )
+        def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
+      tc      <- TasksClient[IO](transport)
+      rawJson <- tc.request[Json]("tasks/get", JsonObject("taskId" -> "t1".asJson))
+      toolRes <- tc.callToolAsTask("legacy_tool")
+      _       <- tc.client.listTools()
+      ids     <- seenIds.get
+    yield
+      assert(rawJson.hcursor.downField("resultType").failed, s"unexpected resultType in $rawJson")
+      assert(toolRes.isInstanceOf[CallToolResult], s"expected CallToolResult, got $toolRes")
+      assertEquals(ids.size, 3)
+      assertEquals(ids.distinct.size, 3)
+      assert(ids.head.isInstanceOf[RequestId.Text], s"expected Text ID for TasksClient, got ${ids.head}")
+      assert(ids.last.isInstanceOf[RequestId.Num], s"expected Num ID for McpClient, got ${ids.last}")
+
+  test("callToolWithPolling rejects non-positive wire pollIntervalMs and uses defaultPollInterval when omitted"):
+    for
+      zeroCreateTransport <- IO.pure(new ClientTransport[IO]:
+        def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] =
+          IO.pure(JsonRpcMessage.Success(req.id, Json.obj("resultType" -> "task".asJson, "taskId" -> "t-zero".asJson, "status" -> "working".asJson, "pollIntervalMs" -> 0.asJson)))
+        def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
+      )
+      tcZero   <- TasksClient[IO](zeroCreateTransport)
+      badCreate <- tcZero.callToolWithPolling("zero_poll", defaultPollInterval = 10.millis, maxPolls = 5).attempt
+
+      negGetTransport <- IO.pure(new ClientTransport[IO]:
+        def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] = (req.method: String) match
+          case "tools/call" =>
+            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = "t-neg", pollIntervalMs = Some(1L)).asJson))
+          case "tasks/get" =>
+            IO.pure(JsonRpcMessage.Success(req.id, Json.obj("taskId" -> "t-neg".asJson, "status" -> "working".asJson, "pollIntervalMs" -> (-50).asJson)))
+          case _ => IO.raiseError(new RuntimeException(s"unexpected ${req.method}"))
+        def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
+      )
+      tcNeg  <- TasksClient[IO](negGetTransport)
+      badGet <- tcNeg.callToolWithPolling("neg_poll", defaultPollInterval = 10.millis, maxPolls = 5).attempt
+
+      polls <- IO.ref(0)
+      omittedTransport = new ClientTransport[IO]:
+        def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] = (req.method: String) match
+          case "tools/call" =>
+            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = "t-omit").asJson))
+          case "tasks/get" =>
+            polls.updateAndGet(_ + 1).map {
+              case 1 => JsonRpcMessage.Success(req.id, GetTaskResult("t-omit", TaskStatus.Working).asJson)
+              case _ => JsonRpcMessage.Success(req.id, GetTaskResult("t-omit", TaskStatus.Completed, result = Some(CallToolResult.text("done"))).asJson)
+            }
+          case _ => IO.raiseError(new RuntimeException(s"unexpected ${req.method}"))
+        def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
+      tcOmit  <- TasksClient[IO](omittedTransport)
+      start   <- IO.monotonic
+      result  <- tcOmit.callToolWithPolling("omit_poll", defaultPollInterval = 25.millis, maxPolls = 5)
+      elapsed <- IO.monotonic.map(_ - start)
+    yield
+      assert(badCreate.left.exists(_.isInstanceOf[McpClientError.Malformed]), badCreate)
+      assert(badGet.left.exists(_.isInstanceOf[McpClientError.Malformed]), badGet)
+      assertEquals(result.content.collect { case ContentBlock.Text(t, _, _) => t: String }, List("done"))
+      // Two polls each using 25ms defaultPollInterval -> >= 40ms elapsed
+      assert(elapsed >= 40.millis, s"expected poll sleeps >= 40ms, got $elapsed")

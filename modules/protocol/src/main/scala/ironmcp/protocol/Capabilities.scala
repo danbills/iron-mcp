@@ -3,12 +3,12 @@ package protocol
 
 import io.circe.*
 
-final case class ToolsCapability(listChanged: Option[Boolean] = None) derives Codec.AsObject
-final case class PromptsCapability(listChanged: Option[Boolean] = None) derives Codec.AsObject
+final case class ToolsCapability(listChanged: Option[Boolean] = None) derives WireCodec
+final case class PromptsCapability(listChanged: Option[Boolean] = None) derives WireCodec
 final case class ResourcesCapability(
     subscribe: Option[Boolean] = None,
     listChanged: Option[Boolean] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class ServerCapabilities(
     tools: Option[ToolsCapability] = None,
@@ -18,7 +18,7 @@ final case class ServerCapabilities(
     logging: Option[JsonObject] = None,
     experimental: Option[Map[String, JsonObject]] = None,
     extensions: Option[Map[String, JsonObject]] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 object ServerCapabilities:
   val none: ServerCapabilities = ServerCapabilities()
@@ -26,12 +26,12 @@ object ServerCapabilities:
 final case class SamplingCapability(
     context: Option[JsonObject] = None,
     tools: Option[JsonObject] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class ElicitationCapability(
     form: Option[JsonObject] = None,
     url: Option[JsonObject] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class ClientCapabilities(
     roots: Option[JsonObject] = None,
@@ -39,7 +39,7 @@ final case class ClientCapabilities(
     elicitation: Option[ElicitationCapability] = None,
     experimental: Option[Map[String, JsonObject]] = None,
     extensions: Option[Map[String, JsonObject]] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 object ClientCapabilities:
   val none: ClientCapabilities = ClientCapabilities()
@@ -49,5 +49,5 @@ object ClientCapabilities:
     */
   extension (self: ClientCapabilities)
     def supportsSampling: Boolean    = self.sampling.isDefined
-    def supportsElicitation: Boolean = self.elicitation.isDefined
+    def supportsElicitation: Boolean = self.elicitation.exists(e => e.form.isDefined || e.url.isEmpty)
     def supportsRoots: Boolean       = self.roots.isDefined

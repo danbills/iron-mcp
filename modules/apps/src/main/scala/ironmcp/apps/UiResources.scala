@@ -29,7 +29,7 @@ final class UiResources[F[_]](views: List[UiResource], ttlMs: CacheTtlMs = 30000
   private val byUri: Map[String, UiResource] = views.map(view => (view.uri: String) -> view).toMap
 
   private def metaOf(view: UiResource): Option[MetaObject] =
-    val ui = view.meta.asJson.deepDropNullValues
+    val ui = view.meta.asJson
     Option.when(ui.asObject.exists(_.nonEmpty))(Map(McpApps.UiKey -> ui))
 
   def list(params: ListResourcesParams): F[ListResourcesResult] =

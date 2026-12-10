@@ -80,7 +80,7 @@ object CacheScope:
     case other     => Left(s"not a cache scope: $other")
   }
 
-final case class CachePolicy(ttlMs: CacheTtlMs, cacheScope: CacheScope) derives Codec.AsObject
+final case class CachePolicy(ttlMs: CacheTtlMs, cacheScope: CacheScope) derives WireCodec
 
 object CachePolicy:
   /** A safe default for per-client data: cache briefly, never share. */
@@ -102,13 +102,13 @@ final case class Icon(
     mimeType: Option[MimeType] = None,
     sizes: Option[List[NonEmptyString]] = None,
     theme: Option[IconTheme] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class Annotations(
     audience: Option[List[Role]] = None,
-    priority: Option[Double] = None,
-    lastModified: Option[NonEmptyString] = None
-) derives Codec.AsObject
+    priority: Option[UnitInterval] = None,
+    lastModified: Option[Iso8601Timestamp] = None
+) derives WireCodec
 
 /** Who a server says it is. Returned in result `_meta`, since there is no
   * handshake in this revision to announce it.
@@ -120,4 +120,4 @@ final case class Implementation(
     description: Option[NonEmptyString] = None,
     websiteUrl: Option[Uri] = None,
     icons: Option[List[Icon]] = None
-) derives Codec.AsObject
+) derives WireCodec

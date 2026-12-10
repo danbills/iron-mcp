@@ -15,7 +15,26 @@ final case class InputRequiredResult(
     requestState: Option[String] = None,
     resultType: ResultType = ResultType.InputRequired,
     _meta: Option[ResultMeta] = None
-) derives Codec.AsObject
+)
+
+object InputRequiredResult:
+  private val derivedEncoder: Encoder.AsObject[InputRequiredResult] = WireCodec.encoder[InputRequiredResult]
+  private val derivedDecoder: Decoder[InputRequiredResult]          = WireCodec.decoder[InputRequiredResult]
+
+  given Codec.AsObject[InputRequiredResult] = Codec.AsObject.from(
+    Decoder.instance { cursor =>
+      for
+        rt <- cursor.get[ResultType]("resultType")
+        _ <- Either.cond(
+               rt == ResultType.InputRequired,
+               (),
+               DecodingFailure(s"expected resultType 'input_required', got $rt", cursor.history)
+             )
+        result <- derivedDecoder(cursor)
+      yield result
+    },
+    derivedEncoder
+  )
 
 /** The three results a client can hand back. */
 enum ClientCapabilityNeeded:
@@ -24,7 +43,7 @@ enum ClientCapabilityNeeded:
 object ClientCapabilityNeeded:
   extension (self: ClientCapabilityNeeded)
     def satisfiedBy(capabilities: ClientCapabilities): Boolean = self match
-      case ClientCapabilityNeeded.Sampling    => capabilities.sampling.isDefined
-      case ClientCapabilityNeeded.Elicitation => capabilities.elicitation.isDefined
+      case ClientCapabilityNeeded.Sampling       => capabilities.supportsSampling
+      case ClientCapabilityNeeded.Elicitation    => capabilities.supportsElicitation
       case ClientCapabilityNeeded.ElicitationUrl => capabilities.elicitation.flatMap(_.url).isDefined
-      case ClientCapabilityNeeded.Roots       => capabilities.roots.isDefined
+      case ClientCapabilityNeeded.Roots          => capabilities.supportsRoots

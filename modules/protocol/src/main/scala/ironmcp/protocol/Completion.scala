@@ -33,25 +33,25 @@ object CompletionReference:
     }
   }
 
-final case class CompletionArgument(name: NonEmptyString, value: String) derives Codec.AsObject
-final case class CompletionContext(arguments: Option[Map[String, String]] = None) derives Codec.AsObject
+final case class CompletionArgument(name: NonEmptyString, value: String) derives WireCodec
+final case class CompletionContext(arguments: Option[Map[String, String]] = None) derives WireCodec
 
 final case class CompleteParams(
     ref: CompletionReference,
     argument: CompletionArgument,
     _meta: RequestMeta,
     context: Option[CompletionContext] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 /** The spec caps a completion response at 100 values. */
 final case class Completion(
     values: List[String],
-    total: Option[Long] = None,
+    total: Option[NonNegativeLong] = None,
     hasMore: Option[Boolean] = None
-) derives Codec.AsObject
+) derives WireCodec
 
 final case class CompleteResult(
     completion: Completion,
     resultType: ResultType = ResultType.Complete,
     _meta: Option[ResultMeta] = None
-) derives Codec.AsObject
+) derives WireCodec

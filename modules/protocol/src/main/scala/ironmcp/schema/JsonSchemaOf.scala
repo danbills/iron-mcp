@@ -53,13 +53,25 @@ object JsonSchemaOf:
   given list[A](using inner: JsonSchemaOf[A]): JsonSchemaOf[List[A]] =
     instance(Json.obj("type" -> Json.fromString("array"), "items" -> inner.schema))
 
+  given seq[A](using inner: JsonSchemaOf[A]): JsonSchemaOf[Seq[A]] =
+    instance(Json.obj("type" -> Json.fromString("array"), "items" -> inner.schema))
+
+  given vector[A](using inner: JsonSchemaOf[A]): JsonSchemaOf[Vector[A]] =
+    instance(Json.obj("type" -> Json.fromString("array"), "items" -> inner.schema))
+
+  given set[A](using inner: JsonSchemaOf[A]): JsonSchemaOf[Set[A]] =
+    instance(Json.obj("type" -> Json.fromString("array"), "items" -> inner.schema))
+
+  given array[A](using inner: JsonSchemaOf[A]): JsonSchemaOf[Array[A]] =
+    instance(Json.obj("type" -> Json.fromString("array"), "items" -> inner.schema))
+
   given map[A](using inner: JsonSchemaOf[A]): JsonSchemaOf[Map[String, A]] =
     instance(Json.obj("type" -> Json.fromString("object"), "additionalProperties" -> inner.schema))
 
   /** A refined type is its base type plus whatever keywords the constraint
     * contributes.
     */
-  given refined[A, C](using base: JsonSchemaOf[A], constraint: ConstraintSchema[C]): JsonSchemaOf[A :| C] =
+  given refined[A, C](using base: JsonSchemaOf[A], constraint: ConstraintSchemaFor[A, C]): JsonSchemaOf[A :| C] =
     instance(base.schema.deepMerge(constraint.keywords))
 
   /** An opaque `RefinedType` (`object Port extends RefinedType[Int, Interval.Closed[1, 65535]]`) has the schema

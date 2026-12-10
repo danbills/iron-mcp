@@ -18,12 +18,13 @@ class ServerPartsSuite extends CatsEffectSuite:
       sent <- IO.ref(List.empty[JsonRpcMessage.Notification])
       emit  = Emit[IO](meta.copy(progressToken = Some(ProgressToken.Num(1))), n => sent.update(_ :+ n))
       _    <- emit.progress(-2)
-      _    <- emit.progress(1, None, Some(""))
+      _    <- emit.progress(1, Some(-5.0), Some(""))
       got  <- sent.get
     yield
       val params = got.flatMap(_.params)
       assertEquals(params.map(_.hcursor.get[Double]("progress")), List(Right(0.0), Right(1.0)))
-      assert(params.forall(p => p.hcursor.downField("total").failed && p.hcursor.downField("message").failed), params.toString)
+      assertEquals(params.map(_.hcursor.get[Double]("total").toOption), List(None, Some(0.0)))
+      assert(params.forall(p => p.hcursor.downField("message").failed), params.toString)
 
   test("without a progress token, or from Emit.none, progress sends nothing"):
     for

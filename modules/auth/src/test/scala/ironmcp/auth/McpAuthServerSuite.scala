@@ -74,6 +74,17 @@ class McpAuthServerSuite extends CatsEffectSuite:
       assertEquals(c.get[List[String]]("scopes_supported"), Right(List("reports:export", "reports:read")))
     }
 
+  test("metadataRoutes answers OPTIONS CORS preflight on both well-known paths"):
+    for
+      r1 <- strict().run(Request[IO](Method.OPTIONS, uri"/.well-known/oauth-protected-resource/mcp"))
+      r2 <- strict().run(Request[IO](Method.OPTIONS, uri"/.well-known/oauth-protected-resource"))
+    yield
+      List(r1, r2).foreach { r =>
+        assertEquals(r.status, Status.NoContent)
+        assertEquals(r.headers.get(CIString("Access-Control-Allow-Origin")).map(_.head.value), Some("*"))
+        assertEquals(r.headers.get(CIString("Access-Control-Allow-Methods")).map(_.head.value), Some("GET, OPTIONS"))
+      }
+
   test("no token: 401 with resource_metadata and the scopes to ask for, and no error code"):
     call("read_summary", None).map { res =>
       assertEquals(res.status, Status.Unauthorized)

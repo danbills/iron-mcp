@@ -57,7 +57,7 @@ class JournaledTaskSuite extends CatsEffectSuite:
     yield
       assertEquals(done.map(_.status), Some(TaskStatus.Completed))
       assertEquals(done.flatMap(_.result).map(text), Some("ok"))
-      assertEquals(run.flatMap(_.statusMessage), Some("halfway"))
+      assertEquals(run.flatMap(_.statusMessage): Option[String], Some("halfway"))
       assertEquals(hidden, None)
       assertEquals(open.map(_.taskId), List("t-run"))
   }
@@ -69,7 +69,7 @@ class JournaledTaskSuite extends CatsEffectSuite:
       _     <- s.create("t", 10L, 60000L, IO.unit, None) *> s.setStatusMessage("t", "step 2")
       seen  <- store(dir).use(_.get("t", None))
     yield
-      assertEquals(seen.flatMap(_.statusMessage), Some("step 2"))
+      assertEquals(seen.flatMap(_.statusMessage): Option[String], Some("step 2"))
       assert(!files(dir).exists(_.startsWith("snapshot")), files(dir))
   }
 
@@ -99,7 +99,7 @@ class JournaledTaskSuite extends CatsEffectSuite:
       _       <- IO.blocking(Files.writeString(segment, "garbage\n" + Files.readString(segment)))
       broken  <- store(dir).use(_ => IO.unit).attempt
     yield
-      assertEquals(kept.flatMap(_.statusMessage), Some("kept"))
+      assertEquals(kept.flatMap(_.statusMessage): Option[String], Some("kept"))
       assert(broken.left.exists(_.getMessage.contains("unreadable")), broken)
   }
 
@@ -128,7 +128,7 @@ class JournaledTaskSuite extends CatsEffectSuite:
     yield
       assertEquals(short, None)
       assertEquals(kept.map(_.status), Some(TaskStatus.Completed))
-      assertEquals(kept.flatMap(_.ttlMs), Some(1.day.toMillis))
+      assertEquals(kept.flatMap(_.ttlMs): Option[Long], Some(1.day.toMillis))
   }
 
   test("retention is required: no store without a default, and no task kept forever") {
@@ -165,7 +165,7 @@ class JournaledTaskSuite extends CatsEffectSuite:
         for
           _      <- task.retain(1.day)
           _      <- task.step("reserve")(reserved.update(_ + 1).as(s"reserved $item"))
-          answer <- task.ask(Map("confirm" -> Elicit.form[Confirm](s"Buy $item?")))
+          answer <- task.ask(Map("confirm" -> Elicit.form[Confirm](s"Buy $item?".assume[Not[Empty]])))
           yes     = answer.get("confirm").flatMap(_.as[ElicitResult].toOption)
                       .exists(_.content.flatMap(_("confirm")).flatMap(_.asBoolean).contains(true))
           done   <- task.step("buy")(IO.pure(if yes then s"bought $item" else s"released $item"))
@@ -209,7 +209,7 @@ class JournaledTaskSuite extends CatsEffectSuite:
     yield
       assertEquals(done.status, TaskStatus.Completed)
       assertEquals(done.result.map(text), Some("bought lamp"))
-      assertEquals(done.ttlMs, Some(1.day.toMillis))
+      assertEquals(done.ttlMs: Option[Long], Some(1.day.toMillis))
       assertEquals(count, 1)
   }
 

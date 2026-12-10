@@ -77,7 +77,7 @@ class ClientSuite extends CatsEffectSuite:
     yield
       assertEquals(tools.map(t => t.name: String), List("echo"))
       result match
-        case r: CallToolResult => assertEquals(r.structuredContent, Some(io.circe.Json.obj("echo" -> "hi".asJson)))
+        case r: CallToolResult => assertEquals(r.structuredContent, Some(JsonObject("echo" -> "hi".asJson)))
         case other             => fail(s"unexpected $other")
 
   test("allTools follows nextCursor to the end"):
