@@ -36,7 +36,8 @@ object McpHttpClient:
       client: Client[F],
       endpoint: Uri,
       headers: F[Headers],
-      onNotification: JsonRpcMessage.Notification => F[Unit]
+      onNotification: JsonRpcMessage.Notification => F[Unit],
+      paramHeaders: (String, Option[Json]) => Map[String, String] = (_, _) => Map.empty
   )(using F: Concurrent[F]): ClientTransport[F] = new ClientTransport[F]:
 
     private def post(message: JsonRpcMessage, method: String, params: Option[Json]): F[Request[F]] =
@@ -45,6 +46,9 @@ object McpHttpClient:
           .flatMap(_.hcursor.downField("_meta").get[String](ReservedMeta.ProtocolVersion).toOption)
           .getOrElse(LatestProtocolVersion: String)
         val name = McpHeaders.nameParam(method).flatMap(field => params.flatMap(_.hcursor.get[String](field).toOption))
+        val paramHdrs = McpHeaders
+          .paramHeadersFor(params, paramHeaders(method, params))
+          .map((k, v) => Header.Raw(k, v))
         Request[F](Method.POST, endpoint)
           .withEntity(Wire.encode(message))
           .withContentType(`Content-Type`(MediaType.application.json))
@@ -54,6 +58,7 @@ object McpHttpClient:
             Header.Raw(McpHeaders.Method, method)
           )
           .putHeaders(name.map(n => Header.Raw(McpHeaders.Name, McpHeaders.encode(n))).toList)
+          .putHeaders(paramHdrs)
           .putHeaders(extra.headers)
       }
 
@@ -133,10 +138,11 @@ object McpHttpClient:
   def ember[F[_]: {Async, Network}](
       endpoint: Uri,
       headers: Option[F[Headers]] = None,
-      logger: Option[Logger[F]] = None
+      logger: Option[Logger[F]] = None,
+      paramHeaders: (String, Option[Json]) => Map[String, String] = (_, _) => Map.empty
   ): Resource[F, ClientTransport[F]] =
     EmberClientBuilder.default[F].withLogger(logger.getOrElse(NoOpLogger[F])).build.map(client =>
-      transport(client, endpoint, headers.getOrElse(Async[F].pure(Headers.empty)), _ => Async[F].unit)
+      transport(client, endpoint, headers.getOrElse(Async[F].pure(Headers.empty)), _ => Async[F].unit, paramHeaders)
     )
 
   /** The challenges of a rejected request (RFC 6750 for Bearer: `error`,
