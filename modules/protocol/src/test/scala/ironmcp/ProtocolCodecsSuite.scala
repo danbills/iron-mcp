@@ -390,3 +390,34 @@ class ProtocolCodecsSuite extends FunSuite:
       InputRequest.needsOf(InputRequest.elicitUrl(ElicitUrlParams("Sign in", "https://example.com", "e1"))),
       Some(ClientCapabilityNeeded.ElicitationUrl)
     )
+
+  test("SEP-3415 general-purpose error codes round-trip via fromInt and JSON"):
+    val codes = List(
+      ErrorCode.NotFound              -> -32023,
+      ErrorCode.Forbidden             -> -32024,
+      ErrorCode.ResourceExhausted     -> -32025,
+      ErrorCode.Unsupported           -> -32026,
+      ErrorCode.CallbackEndpointError -> -32027
+    )
+    codes.foreach { (expected, raw) =>
+      assertEquals(expected.code, raw)
+      assertEquals(ErrorCode.fromInt(raw), expected)
+      roundTrip(expected)
+      roundTrip(JsonRpcError(expected, "problem", Some(Json.obj("detail" -> "x".asJson))))
+    }
+
+  test("SubscriptionFilter.eventsListChanged round-trips and omits None"):
+    val withEvents = SubscriptionFilter(
+      toolsListChanged = Some(true),
+      eventsListChanged = Some(true)
+    )
+    roundTrip(withEvents)
+    assertEquals(withEvents.asJson.hcursor.get[Boolean]("eventsListChanged"), Right(true))
+
+    val disabled = SubscriptionFilter(eventsListChanged = Some(false))
+    roundTrip(disabled)
+    assertEquals(disabled.asJson.hcursor.get[Boolean]("eventsListChanged"), Right(false))
+
+    val omitted = SubscriptionFilter(toolsListChanged = Some(true))
+    assertEquals(omitted.asJson.hcursor.downField("eventsListChanged").focus, None)
+    assertEquals(decode[SubscriptionFilter]("""{"toolsListChanged":true}"""), Right(omitted))

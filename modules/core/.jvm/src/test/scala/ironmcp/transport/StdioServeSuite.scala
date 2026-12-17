@@ -39,8 +39,15 @@ class StdioServeSuite extends CatsEffectSuite:
   test("serve answers each line from stdin on stdout, then ends with stdin"):
     served(s"$discover\n{not json\n")(Stdio.serve(server)).map { lines =>
       assertEquals(lines.size, 2)
-      assertEquals(parse(lines(0)).flatMap(_.hcursor.downField("result").get[List[String]]("supportedVersions")), Right(List(LatestProtocolVersion: String)))
-      assertEquals(parse(lines(1)).flatMap(_.hcursor.downField("error").get[Int]("code")), Right(-32700))
+      val parsed = lines.map(l => parse(l).fold(fail(s"not JSON: $l", _), identity))
+      assertEquals(
+        parsed.flatMap(_.hcursor.downField("result").get[List[String]]("supportedVersions").toOption),
+        List(List(LatestProtocolVersion: String))
+      )
+      assertEquals(
+        parsed.flatMap(_.hcursor.downField("error").get[Int]("code").toOption),
+        List(-32700)
+      )
     }
 
   test("run is serve as a stream, for a main method"):

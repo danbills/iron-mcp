@@ -1,7 +1,10 @@
 package ironmcp
 package transport
 
-import cats.effect.IO
+import scala.concurrent.duration.*
+import cats.ApplicativeThrow
+import cats.effect.{Deferred, IO}
+import cats.effect.std.Queue
 import fs2.Stream
 import io.circe.{Json, JsonObject}
 import io.circe.parser.parse
@@ -9,7 +12,7 @@ import io.circe.syntax.*
 import io.github.iltotore.iron.autoRefine
 import ironmcp.client.{ClientTransport, InputHandlers, McpClient}
 import ironmcp.protocol.*
-import ironmcp.server.McpServer
+import ironmcp.server.{McpServer, NotificationSink, ServerHandler}
 import munit.CatsEffectSuite
 
 /** Wire's encoding rules, and Stdio.pipe's framing of good and bad lines. */
@@ -109,3 +112,109 @@ class WireSuite extends CatsEffectSuite:
       client <- McpClient[IO](transport, handlers = handlers)
       answer <- client.answer("form", InputRequest.elicit(ElicitFormParams("hi", ObjectSchema.empty)).asJson)
     yield assertEquals(answer.hcursor.downField("content").downField("note").focus, Some(Json.Null))
+
+  test("Stdio.pipe runs requests concurrently without blocking stdin and cancels on notifications/cancelled"):
+    for
+      started   <- Deferred[IO, Unit]
+      cancelled <- Deferred[IO, Unit]
+      inQueue   <- Queue.unbounded[IO, Option[String]]
+      handler = new ServerHandler[IO]:
+        def handle(message: JsonRpcMessage): IO[Option[JsonRpcMessage]] = handleEmitting(message, NotificationSink.discard[IO])
+        def handleRecovering(message: JsonRpcMessage)(using ApplicativeThrow[IO]): IO[Option[JsonRpcMessage]] =
+          handleEmittingRecovering(message, NotificationSink.discard[IO])
+        override def handleEmitting(message: JsonRpcMessage, emit: NotificationSink[IO]): IO[Option[JsonRpcMessage]] =
+          message match
+            case JsonRpcMessage.Request(id, method, _) if (method: String) == "events/stream" =>
+              (started.complete(()) *> emit(JsonRpcMessage.Notification("notifications/events/active", None)) *> IO.never)
+                .onCancel(cancelled.complete(()).void)
+                .as(Some(JsonRpcMessage.Success(id, Json.obj())))
+            case JsonRpcMessage.Request(id, _, _) =>
+              IO.pure(Some(JsonRpcMessage.Success(id, Json.obj("ok" -> Json.True))))
+            case _ => IO.pure(None)
+        override def handleEmittingRecovering(message: JsonRpcMessage, emit: NotificationSink[IO])(using
+            ApplicativeThrow[IO]
+        ): IO[Option[JsonRpcMessage]] = handleEmitting(message, emit)
+
+      streamReq = """{"jsonrpc":"2.0","id":1,"method":"events/stream","params":{}}"""
+      fastReq   = """{"jsonrpc":"2.0","id":2,"method":"fast/ping","params":{}}"""
+      cancelReq = """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1,"reason":"done"}}"""
+      badCancel = """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"""
+      output   <- Stream
+                    .fromQueueNoneTerminated(inQueue)
+                    .through(Stdio.pipe(handler))
+                    .concurrently(
+                      Stream.eval(
+                        inQueue.offer(Some(streamReq)) *>
+                          started.get *>
+                          inQueue.offer(Some(fastReq)) *>
+                          inQueue.offer(Some(badCancel)) *>
+                          inQueue.offer(Some(cancelReq)) *>
+                          cancelled.get *>
+                          inQueue.offer(None)
+                      )
+                    )
+                    .compile
+                    .toList
+    yield
+      val msgs = output.map(l => Wire.decode(l).fold(e => fail(s"bad wire: $e"), identity))
+      assert(msgs.contains(JsonRpcMessage.Notification("notifications/events/active", None)), msgs.toString)
+      assert(msgs.contains(JsonRpcMessage.Success(RequestId.Num(2), Json.obj("ok" -> Json.True))), msgs.toString)
+      // Cancelled request 1 MUST NOT receive a reply
+      assert(!msgs.exists {
+        case JsonRpcMessage.Success(RequestId.Num(1), _)        => true
+        case JsonRpcMessage.Failure(Some(RequestId.Num(1)), _)  => true
+        case _                                                  => false
+      }, s"cancelled request got reply: $msgs")
+
+  test("Stdio.pipe cancels in-flight request fibers when the output stream terminates early"):
+    for
+      started   <- Deferred[IO, Unit]
+      cancelled <- Deferred[IO, Unit]
+      handler = new ServerHandler[IO]:
+        def handle(message: JsonRpcMessage): IO[Option[JsonRpcMessage]] = handleEmitting(message, NotificationSink.discard[IO])
+        def handleRecovering(message: JsonRpcMessage)(using ApplicativeThrow[IO]): IO[Option[JsonRpcMessage]] =
+          handleEmittingRecovering(message, NotificationSink.discard[IO])
+        override def handleEmitting(message: JsonRpcMessage, emit: NotificationSink[IO]): IO[Option[JsonRpcMessage]] =
+          message match
+            case JsonRpcMessage.Request(id, _, _) =>
+              (started.complete(()) *> emit(JsonRpcMessage.Notification("notifications/events/active", None)) *> IO.never)
+                .onCancel(cancelled.complete(()).void)
+                .as(Some(JsonRpcMessage.Success(id, Json.obj())))
+            case _ => IO.pure(None)
+        override def handleEmittingRecovering(message: JsonRpcMessage, emit: NotificationSink[IO])(using
+            ApplicativeThrow[IO]
+        ): IO[Option[JsonRpcMessage]] = handleEmitting(message, emit)
+
+      streamReq = """{"jsonrpc":"2.0","id":1,"method":"events/stream","params":{}}"""
+      taken <- (Stream.emit(streamReq) ++ Stream.never[IO]).through(Stdio.pipe(handler)).take(1).compile.toList
+      _     <- cancelled.get
+    yield assertEquals(taken.size, 1)
+
+  test("Stdio.pipe drains in-flight requests on EOF before closing"):
+    for
+      started <- Deferred[IO, Unit]
+      release <- Deferred[IO, Unit]
+      handler = new ServerHandler[IO]:
+        def handle(message: JsonRpcMessage): IO[Option[JsonRpcMessage]] = handleEmitting(message, NotificationSink.discard[IO])
+        def handleRecovering(message: JsonRpcMessage)(using ApplicativeThrow[IO]): IO[Option[JsonRpcMessage]] =
+          handleEmittingRecovering(message, NotificationSink.discard[IO])
+        override def handleEmitting(message: JsonRpcMessage, emit: NotificationSink[IO]): IO[Option[JsonRpcMessage]] =
+          message match
+            case JsonRpcMessage.Request(id, _, _) =>
+              started.complete(()) *> release.get.as(Some(JsonRpcMessage.Success(id, Json.obj("drained" -> Json.True))))
+            case _ => IO.pure(None)
+        override def handleEmittingRecovering(message: JsonRpcMessage, emit: NotificationSink[IO])(using
+            ApplicativeThrow[IO]
+        ): IO[Option[JsonRpcMessage]] = handleEmitting(message, emit)
+
+      req = """{"jsonrpc":"2.0","id":7,"method":"slow/op","params":{}}"""
+      out <- Stream
+               .emit(req)
+               .covary[IO]
+               .through(Stdio.pipe(handler))
+               .concurrently(Stream.eval(started.get *> IO.sleep(25.millis) *> release.complete(())))
+               .compile
+               .toList
+    yield
+      val msgs = out.map(l => Wire.decode(l).fold(e => fail(s"bad wire: $e"), identity))
+      assertEquals(msgs, List(JsonRpcMessage.Success(RequestId.Num(7), Json.obj("drained" -> Json.True))))
