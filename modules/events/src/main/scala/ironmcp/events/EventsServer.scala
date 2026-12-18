@@ -51,6 +51,13 @@ final class EventsServer[F[_]] private (
   def withUnderlying(newUnderlying: ServerHandler[F]): EventsServer[F] =
     new EventsServer[F](newUnderlying, provider, webhookDispatcher, principal, config, streamLimiter)
 
+  /** Returns a lightweight per-request view backed by `newProvider` (e.g. a caller-scoped
+    * filtered [[EventProvider]]), preserving the shared stream concurrency limiter,
+    * underlying handler, webhook dispatcher, principal, and configuration.
+    */
+  def withProvider(newProvider: EventProvider[F]): EventsServer[F] =
+    new EventsServer[F](underlying, newProvider, webhookDispatcher, principal, config, streamLimiter)
+
   def handle(message: JsonRpcMessage): F[Option[JsonRpcMessage]] =
     handleEmitting(message, NotificationSink.discard[F])
 
@@ -128,9 +135,7 @@ final class EventsServer[F[_]] private (
       req: JsonRpcMessage.Request,
       emit: NotificationSink[F]
   ): F[Option[JsonRpcMessage]] =
-    val changesResource: Resource[F, Stream[F, Unit]] = provider match
-      case dyn: DynamicEventSet[F] => dyn.subscribeListChanged
-      case other                   => Resource.pure(other.listChanged)
+    val changesResource: Resource[F, Stream[F, Unit]] = provider.subscribeListChanged
 
     val listChangedNotif: JsonRpcMessage.Notification = JsonRpcMessage.Notification(
       EventsMethod.ListChanged,

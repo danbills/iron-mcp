@@ -1,7 +1,7 @@
 package ironmcp
 package events
 
-import cats.{Applicative, ApplicativeThrow, MonadThrow}
+import cats.{Applicative, ApplicativeThrow, Functor, MonadThrow}
 import cats.data.NonEmptyList
 import cats.effect.{Concurrent, Ref, Resource}
 import cats.syntax.all.*
@@ -215,6 +215,43 @@ trait EventProvider[F[_]]:
   def allEvents: F[List[McpEvent[F]]]
   def supportsListChanged: Boolean = false
   def listChanged: Stream[F, Unit] = Stream.empty
+  def subscribeListChanged: Resource[F, Stream[F, Unit]] = Resource.pure(listChanged)
+  protected[events] def pageSizeHint: Int = 50
+
+  /** Returns a filtered view exposing only event types matching `predicate` across
+    * `list`, `find`, and `allEvents` (re-paginating after filtering so hidden event
+    * names are never leaked in `nextCursor`).
+    */
+  def filter(predicate: EventType => Boolean)(using Functor[F]): EventProvider[F] =
+    EventProvider.filter(this)(predicate)
+
+object EventProvider:
+  private final class Filtered[F[_]](
+      underlying: EventProvider[F],
+      predicate: EventType => Boolean
+  )(using F: Functor[F])
+      extends EventProvider[F]:
+
+    override def supportsListChanged: Boolean = underlying.supportsListChanged
+
+    override def listChanged: Stream[F, Unit] = underlying.listChanged
+
+    override def subscribeListChanged: Resource[F, Stream[F, Unit]] = underlying.subscribeListChanged
+
+    override protected[events] def pageSizeHint: Int = underlying.pageSizeHint
+
+    def list(cursor: Option[Cursor]): F[ListEventsResult] =
+      allEvents.map(EventSet.paginate(_, cursor, pageSizeHint))
+
+    def find(name: String): F[Option[McpEvent[F]]] =
+      underlying.find(name).map(_.filter(e => predicate(e.definition)))
+
+    def allEvents: F[List[McpEvent[F]]] =
+      underlying.allEvents.map(_.filter(e => predicate(e.definition)))
+
+  /** Returns a view of `provider` exposing only event types matching `predicate`. */
+  def filter[F[_]: Functor](provider: EventProvider[F])(predicate: EventType => Boolean): EventProvider[F] =
+    new Filtered[F](provider, predicate)
 
 /** Immutable [[EventProvider]] over a fixed list of event definitions with optional pagination. */
 final class EventSet[F[_]](
@@ -222,6 +259,8 @@ final class EventSet[F[_]](
     val pageSize: Int = 50
 )(using F: Applicative[F])
     extends EventProvider[F]:
+
+  override protected[events] def pageSizeHint: Int = pageSize
 
   private val byName: Map[String, McpEvent[F]] =
     events.map(e => (e.name: String) -> e).toMap
@@ -248,8 +287,10 @@ final class DynamicEventSet[F[_]] private[events] (
   override def listChanged: Stream[F, Unit] =
     topic.subscribe(64)
 
+  override protected[events] def pageSizeHint: Int = pageSize
+
   /** Subscribes to list-change notifications, guaranteeing registration before the resource yields. */
-  def subscribeListChanged: Resource[F, Stream[F, Unit]] =
+  override def subscribeListChanged: Resource[F, Stream[F, Unit]] =
     topic.subscribeAwait(64)
 
   def list(cursor: Option[Cursor]): F[ListEventsResult] =

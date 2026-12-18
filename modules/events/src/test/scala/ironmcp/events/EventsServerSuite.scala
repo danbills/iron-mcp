@@ -587,3 +587,139 @@ class EventsServerSuite extends CatsEffectSuite:
         expectSuccess(unsub).as[UnsubscribeEventsResult],
         Right(UnsubscribeEventsResult())
       )
+
+  test("EventProvider.filter hides unauthorized events from events/list (without cursor leaks) and lookup, preserving DynamicEventSet listChanged"):
+    val secret1 = McpEvent[EmptyArgs, OrderPayload]("a.secret", "Secret 1", NonEmptyList.of(EventDeliveryMode.Poll, EventDeliveryMode.Push)).build[IO](
+      poll = Some((_, _, _, _, _) => IO.pure(PollOutcome(Nil, Some("0"), truncated = false, hasMore = false, 1000L)))
+    )
+    val public1 = McpEvent[EmptyArgs, OrderPayload]("b.public", "Public 1", NonEmptyList.of(EventDeliveryMode.Poll)).build[IO](
+      poll = Some((_, _, _, _, _) => IO.pure(PollOutcome(Nil, Some("0"), truncated = false, hasMore = false, 1000L)))
+    )
+    val secret2 = McpEvent[EmptyArgs, OrderPayload]("c.secret", "Secret 2", NonEmptyList.of(EventDeliveryMode.Poll)).build[IO]()
+    val public2 = McpEvent[EmptyArgs, OrderPayload]("d.public", "Public 2", NonEmptyList.of(EventDeliveryMode.Poll)).build[IO]()
+
+    val staticProvider = new EventSet[IO](List(secret1, public1, secret2, public2), pageSize = 1)
+    val filteredStatic = staticProvider.filter(e => (e.name: String).endsWith(".public"))
+    val srv            = EventsServer[IO](baseMcp, staticProvider).withProvider(filteredStatic)
+
+    for
+      // Pagination over filtered provider returns ONLY public events and NEVER leaks secret event names in nextCursor
+      p1      <- srv.handle(makeRequest(1L, EventsMethod.ListEvents, ListEventsRequestParams(validMeta).asJson))
+      res1     = expectSuccess(p1).as[ListEventsResult].fold(fail("decode p1", _), identity)
+      p2      <- srv.handle(makeRequest(2L, EventsMethod.ListEvents, ListEventsRequestParams(validMeta, res1.nextCursor).asJson))
+      res2     = expectSuccess(p2).as[ListEventsResult].fold(fail("decode p2", _), identity)
+      // Direct find / poll / stream for hidden event returns NotFound (with 0 stream notifications)
+      foundSec <- filteredStatic.find("a.secret")
+      foundPub <- filteredStatic.find("b.public")
+      allFilt  <- filteredStatic.allEvents
+      pollSec  <- srv.handle(makeRequest(3L, EventsMethod.Poll, PollEventsRequestParams("a.secret", validMeta).asJson))
+      pollPub  <- srv.handle(makeRequest(4L, EventsMethod.Poll, PollEventsRequestParams("b.public", validMeta).asJson))
+      notifs   <- Ref.of[IO, List[JsonRpcMessage.Notification]](Nil)
+      strmSec  <- srv.handleEmitting(makeRequest(5L, EventsMethod.Stream, StreamEventsRequestParams("a.secret", validMeta).asJson), n => notifs.update(_ :+ n))
+      strmN    <- notifs.get
+      // Filtered DynamicEventSet preserves supportsListChanged and subscribeListChanged
+      dyn      <- EventSet.dynamic[IO](List(secret1, public1), pageSize = 2)
+      filtDyn   = dyn.filter(e => (e.name: String).endsWith(".public"))
+      dynSrv   <- EventsServer.create[IO](baseMcp, dyn)
+      scopedSrv = dynSrv.withProvider(filtDyn)
+      disc     <- scopedSrv.handle(makeRequest(6L, Method.Discover.wire.assume[Not[Empty]], DiscoverParams(validMeta).asJson))
+      discRes   = expectSuccess(disc).as[DiscoverResult].fold(fail("decode discover", _), identity)
+      ackSeen  <- Deferred[IO, Unit]
+      chgSeen  <- Deferred[IO, Unit]
+      listenReq = makeRequest(
+                    7L,
+                    Method.SubscriptionsListen.wire.assume[Not[Empty]],
+                    SubscriptionsListenParams(SubscriptionFilter(eventsListChanged = Some(true)), validMeta).asJson
+                  )
+      fiber <- scopedSrv
+                 .handleEmitting(
+                   listenReq,
+                   n =>
+                     if (n.method: String) == Method.SubscriptionsAcknowledged.wire then ackSeen.complete(()).void
+                     else if (n.method: String) == (EventsMethod.ListChanged: String) then chgSeen.complete(()).void
+                     else IO.unit
+                 )
+                 .start
+      _ <- ackSeen.get
+      _ <- dyn.register(public2)
+      _ <- chgSeen.get
+      _ <- fiber.cancel
+      dynList <- scopedSrv.handle(makeRequest(8L, EventsMethod.ListEvents, ListEventsRequestParams(validMeta).asJson))
+      dynRes   = expectSuccess(dynList).as[ListEventsResult].fold(fail("decode dyn list", _), identity)
+    yield
+      assertEquals(res1.events.map(_.name: String), List("b.public"))
+      assertEquals(res1.nextCursor.map(c => c: String), Some("b.public"))
+      assertEquals(res2.events.map(_.name: String), List("d.public"))
+      assertEquals(res2.nextCursor, None)
+      assertEquals(foundSec, None)
+      assert(foundPub.isDefined)
+      assertEquals(allFilt.map(_.name: String), List("b.public", "d.public"))
+      assertEquals(expectFailure(pollSec).code, ErrorCode.NotFound)
+      assert(pollPub.exists(_.isInstanceOf[JsonRpcMessage.Success]))
+      assertEquals(expectFailure(strmSec).code, ErrorCode.NotFound)
+      assertEquals(strmN, Nil)
+      assert(EventsExtension.serverSupportsListChanged(discRes.capabilities))
+      assertEquals(dynRes.events.map(_.name: String), List("b.public", "d.public"))
+
+  test("EventsServer.withProvider preserves shared streamLimiter, principal, underlying, webhookDispatcher, and config"):
+    for
+      activeSeen <- Deferred[IO, Unit]
+      cleanedUp  <- Deferred[IO, Unit]
+      evA = McpEvent[EmptyArgs, OrderPayload](
+              name = "ev.a",
+              description = "Event A",
+              delivery = NonEmptyList.of(EventDeliveryMode.Push)
+            ).build[IO](
+              stream = Some { (_, _, _, _) =>
+                val s = Stream.never[IO].onFinalize(cleanedUp.complete(()).void)
+                IO.pure(StreamStart(Some("0"), truncated = false, s))
+              }
+            )
+      evB = McpEvent[EmptyArgs, OrderPayload](
+              name = "ev.b",
+              description = "Event B",
+              delivery = NonEmptyList.of(EventDeliveryMode.Push)
+            ).build[IO](
+              stream = Some { (_, _, _, _) =>
+                IO.pure(StreamStart(Some("0"), truncated = false, Stream.never[IO]))
+              }
+            )
+      provider = EventSet.of(evA, evB)
+      cfg      = EventsServer.Config[IO](maxConcurrentStreamsPerPrincipal = Some(1))
+      baseSrv <- EventsServer.create[IO](baseMcp, provider, config = cfg)
+
+      // Per-request views created via forPrincipal(...).withProvider(...) share the exact same streamLimiter
+      aliceView1 = baseSrv.forPrincipal(Some("https://idp.example alice")).withProvider(provider.filter(e => (e.name: String) == "ev.a"))
+      aliceView2 = baseSrv.forPrincipal(Some("https://idp.example alice")).withProvider(provider.filter(e => (e.name: String) == "ev.b"))
+      bobView    = baseSrv.forPrincipal(Some("https://idp.example bob")).withProvider(provider.filter(e => (e.name: String) == "ev.b"))
+
+      reqA = makeRequest(1L, EventsMethod.Stream, StreamEventsRequestParams("ev.a", validMeta).asJson)
+      reqB = makeRequest(2L, EventsMethod.Stream, StreamEventsRequestParams("ev.b", validMeta).asJson)
+
+      fiber1 <- aliceView1.handleEmitting(reqA, _ => activeSeen.complete(()).void).start
+      _      <- activeSeen.get
+
+      // aliceView1 cannot see ev.b (filtered out)
+      hiddenB <- aliceView1.handle(reqB)
+      // aliceView2 CAN see ev.b, but shares alice's streamLimiter slot -> ResourceExhausted!
+      quotaHit <- aliceView2.handle(reqB)
+
+      // bobView has a separate principal slot -> allowed!
+      bobActive <- Deferred[IO, Unit]
+      bobFiber  <- bobView.handleEmitting(reqB, _ => bobActive.complete(()).void).start
+      _         <- bobActive.get
+      _         <- bobFiber.cancel
+
+      // Cancelling aliceView1's stream frees the shared slot for aliceView2
+      _ <- fiber1.cancel
+      _ <- cleanedUp.get
+      reopened <- Deferred[IO, Unit]
+      fiber2   <- aliceView2.handleEmitting(reqB, _ => reopened.complete(()).void).start
+      _        <- reopened.get
+      _        <- fiber2.cancel
+    yield
+      assertEquals(aliceView1.principal, Some("https://idp.example alice"))
+      assertEquals(aliceView1.underlying, baseMcp)
+      assertEquals(aliceView1.config, cfg)
+      assertEquals(expectFailure(hiddenB).code, ErrorCode.NotFound)
+      assertEquals(expectFailure(quotaHit).code, ErrorCode.ResourceExhausted)
