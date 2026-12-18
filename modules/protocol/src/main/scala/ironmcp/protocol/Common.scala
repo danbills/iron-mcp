@@ -21,10 +21,10 @@ object ProgressToken:
     case ProgressToken.Num(v)  => Json.fromLong(v)
     case ProgressToken.Text(v) => Json.fromString(v)
 
+  /** By JSON type, as `RequestId`: `Decoder[Long]` would also read the string `"7"` as the number `7`. */
   given Decoder[ProgressToken] = Decoder.instance { cursor =>
-    cursor.as[Long].map(ProgressToken.Num.apply).orElse {
-      cursor.as[NonEmptyString].map(ProgressToken.Text.apply)
-    }
+    if cursor.value.isNumber then cursor.as[Long].map(ProgressToken.Num.apply)
+    else cursor.as[NonEmptyString].map(ProgressToken.Text.apply)
   }
 
 enum Role:
