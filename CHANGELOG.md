@@ -12,6 +12,9 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
 
 ### Added
 
+- **Project**: GitHub Actions CI (JVM, Scala Native and Scala.js tests, the 100% `coreJVM` coverage gate, mdoc, and the MCP Inspector end-to-end suite), `SECURITY.md` (private reporting through GitHub Security Advisories), sbt dependency-graph submission so Dependabot alerts cover the Scala dependencies, dependency review on pull requests, OSV scanning of `it/bun.lock`, CodeQL for the workflows, and Dependabot for actions and `it/`.
+- **Tests**: ScalaCheck property suites (`munit-scalacheck`): `JsonRpcPropertySuite` (round trips, totality over hostile envelopes, shape invariants of what the decoder accepts), `WirePropertySuite` (fuzzed and nearly-valid input to `Wire.decode` on JVM and Native, nesting depth), and `SchemaPropertySuite` (derived JSON Schema agrees with the Iron constraint, value by value). Two known gaps are recorded as expected failures: `MaxLength` counts UTF-16 units where JSON Schema counts code points, and an unanchored `Match` is a full match in Iron but a search in JSON Schema.
+
 - **`iron-mcp-server-card`** (JVM-only): MCP Server Cards (`io.modelcontextprotocol/server-card`, SEP-2127 / `ext-server-card` v1 + PR #55).
   - Reflection-free wire models and Iron refinements matching upstream `schema.json` (`ServerCard` with required `$schema`, `ServerName`, `ServerVersion`, `ServerDescription`, `ServerTitle`, `Repository`, `Remote`, `RemoteType`, `RemoteUrl`, `Input`, `KeyValueInput`, `ExtensionKey`, `Remote.extensionsInfo`, `Remote.resolveUrl`), typed `JwkSet` / `EventsWebhookInfo` / `EventsExtensionInfo` (for `Ed25519WebhookSigner.toJwk` and `egressIpRanges`), plus `AirUrn` and `AiCatalog` / `AiCatalogEntry` (`url` xor `data`).
   - `ServerCardBuilder` (`fromImplementation`, `fromServer`, `fromServerRemotes`, `fromDiscover`, `fromHandler`, and `checkConsistency` against runtime `DiscoverResult`).
@@ -54,6 +57,8 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
   - `Mcp-Name` mirroring for named event methods (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`), `Mcp-Param-*` header extraction/validation (`McpHeaders`, `McpHttp.Config.paramHeaders`, effectful `paramHeadersF` overloads on `McpHttp.routes` / `routesFor`, `McpHttpClient`), `onNotification` / `timeout` / `idleConnectionTime` on `McpHttpClient.ember`, and hardened SSE streaming lifecycle in `McpHttp`.
 
 ### Fixed
+
+- **`iron-mcp-protocol`**: A request id or progress token that is a string of digits (`"id": "9"`) stays a string. The decoders tried `Long` first, and circe's `Decoder[Long]` also reads numeric strings, so the response went back with `"id": 9`, which a client matching ids strictly never pairs with its request. Found by the new `JsonRpcPropertySuite`.
 
 - **`iron-mcp-auth`**: Scoped `AuthPolicy.publicListing` strictly to read-only discovery and listing methods (`AuthPolicy.ListingMethods`), keeping non-listing methods (`tasks/*`, `subscriptions/listen`, `skills/get`, `ping`, unknown methods) fail-closed behind `Access.SignedIn`; refused named-target methods (`Target.NamedMethods`) when `Mcp-Name` is missing or empty.
 - **`iron-mcp-otel`**: Delegated `OtelHttp.routes` / `routesFor` directly to `McpHttp.routesFor` instead of duplicating HTTP parsing/framing, keeping CORS, `415` `Content-Type` enforcement, duplicate `Origin`/`Host` rejection, `MCP-Protocol-Version` response headers, `Mcp-Name`/`Mcp-Param-*` validation, SSE streaming, and notification delivery in lockstep with `McpHttp`.

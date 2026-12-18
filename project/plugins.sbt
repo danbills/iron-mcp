@@ -4,7 +4,7 @@
 addSbtPlugin("org.scala-native"   % "sbt-scala-native"              % "0.5.12")
 addSbtPlugin("org.portable-scala" % "sbt-scala-native-crossproject" % "1.4.0")
 
-// Releases are cut locally, not from CI, so there is no sbt-ci-release here —
+// Releases are cut locally, not from CI (which only builds and tests), so there is no sbt-ci-release here —
 // only the two pieces it would have bundled. Uploading to the Central Portal
 // is built into sbt 2 itself (`sonaUpload` / `sonaRelease`).
 addSbtPlugin("com.github.sbt" % "sbt-dynver" % "5.1.1")  // version from the git tag

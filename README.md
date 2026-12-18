@@ -485,7 +485,7 @@ a legacy-era (`initialize`) client, and capability providers such as email, web 
 ## Releasing
 
 Releases are cut locally. sbt 2 uploads to the Sonatype Central Portal itself,
-so there is no CI plugin and no workflow — `sbt-dynver` takes the version from
+so there is no CI plugin and no publishing workflow (CI only builds and tests) — `sbt-dynver` takes the version from
 the git tag (`build.sbt` deliberately sets no `version`) and `sbt-pgp` signs.
 
 ```bash
