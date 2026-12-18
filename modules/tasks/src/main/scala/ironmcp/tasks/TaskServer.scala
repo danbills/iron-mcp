@@ -88,6 +88,12 @@ final class TaskServer[F[_]: {Temporal, ApplicativeThrow}] (
   ): F[Option[JsonRpcMessage]] =
     OnUnhandled.recover(message, hook)(handleEmitting(message, emit))
 
+  private def invalidParams(id: RequestId, failure: DecodingFailure): JsonRpcMessage.Failure =
+    val rawMsg = failure.getMessage
+    val msg: NonEmptyString =
+      if rawMsg.isEmpty then "Invalid params" else rawMsg.assume[Not[Empty]]
+    JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, msg, Some(rawMsg.asJson)))
+
   private def withTaskParams[P: Decoder](id: RequestId, params: Option[Json])(
       run: P => F[Option[JsonRpcMessage]]
   ): F[Option[JsonRpcMessage]] =
@@ -98,10 +104,7 @@ final class TaskServer[F[_]: {Temporal, ApplicativeThrow}] (
     yield (meta, p)
     decoded match
       case Left(failure) =>
-        val rawMsg = failure.getMessage
-        val msg: NonEmptyString =
-          if rawMsg.isEmpty then "Invalid params" else rawMsg.assume[Not[Empty]]
-        Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(id), JsonRpcError(ErrorCode.InvalidParams, msg, Some(rawMsg.asJson)))))
+        Temporal[F].pure(Some(invalidParams(id, failure)))
       case Right((meta, p)) =>
         McpServer.checkVersion(meta) match
           case Left(error) => Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(id), error)))
@@ -138,19 +141,27 @@ final class TaskServer[F[_]: {Temporal, ApplicativeThrow}] (
     }
 
   private def handleToolsCall(req: JsonRpcMessage.Request, emit: NotificationSink[F]): F[Option[JsonRpcMessage]] =
-    val toolName = req.params.flatMap(_.hcursor.get[String]("name").toOption).getOrElse("")
+    val toolName           = req.params.flatMap(_.hcursor.get[String]("name").toOption).getOrElse("")
     val clientAcceptsTasks = hasTasksCapability(req.params)
+    val askingTool         = asking.get(toolName)
+    val isTaskTool         = askingTool.isDefined || taskTools.contains(toolName)
 
-    val asks = asking.get(toolName).flatMap(tool => req.params.flatMap(_.as[CallToolParams].toOption).map((tool, _)))
-
-    if clientAcceptsTasks && (asks.nonEmpty || taskTools.contains(toolName)) then
-      // A resumable tool's call is kept, to run it again after a restart; nothing else is.
-      val kept = asks.collect { case (tool, params) if tool.resumable => params.copy(requestState = None, inputResponses = None) }
-      inBackground(req, kept, taskId =>
-        asks match
-          case Some((tool, params)) => runAsking(req.id, tool, params, taskId)
-          case None                 => underlying.handle(req)
-      )
+    if clientAcceptsTasks && isTaskTool then
+      req.params.getOrElse(Json.obj()).as[CallToolParams] match
+        case Left(failure) =>
+          Temporal[F].pure(Some(invalidParams(req.id, failure)))
+        case Right(params) =>
+          McpServer.checkVersion(params._meta) match
+            case Left(error) =>
+              Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(req.id), error)))
+            case Right(_) =>
+              // A resumable tool's call is kept, to run it again after a restart; nothing else is.
+              val kept = askingTool.collect { case tool if tool.resumable => params.copy(requestState = None, inputResponses = None) }
+              inBackground(req, kept, taskId =>
+                askingTool match
+                  case Some(tool) => runAsking(req.id, tool, params, taskId)
+                  case None       => underlying.handle(req)
+              )
     else
       // Plain synchronous execution for non-task tools or non-task clients
       underlying.handleEmitting(req, emit)

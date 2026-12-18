@@ -5,11 +5,25 @@ import io.circe.{Json, JsonObject}
 import io.circe.parser.parse
 import io.circe.syntax.*
 import io.github.iltotore.iron.autoRefine
-import ironmcp.protocol.{CallToolResult, ContentBlock, Iso8601Timestamp}
+import ironmcp.protocol.{
+  CallToolParams,
+  CallToolResult,
+  ClientCapabilities,
+  ContentBlock,
+  Implementation,
+  Iso8601Timestamp,
+  LatestProtocolVersion,
+  RequestMeta,
+  ResultMeta,
+  ResultType
+}
 import ironmcp.tasks.TaskModels.*
 import munit.FunSuite
 
 class TaskModelsSuite extends FunSuite:
+
+  private val ts1: Iso8601Timestamp = "2026-10-22T14:03:07Z"
+  private val ts2: Iso8601Timestamp = "2026-10-22T14:03:09.250Z"
 
   test("TaskStatus roundtrip serialization in lowercase"):
     assertEquals(TaskStatus.Working.asJson.asString, Some("working"))
@@ -23,67 +37,131 @@ class TaskModelsSuite extends FunSuite:
     assertEquals(parse("\"cancelled\"").flatMap(_.as[TaskStatus]), Right(TaskStatus.Cancelled))
 
   test("CreateTaskResult roundtrip serialization"):
-    val ts: Iso8601Timestamp = "2026-10-22T14:03:07Z"
     val created = CreateTaskResult(
       resultType = "task",
       taskId = "task-1234",
       status = TaskStatus.Working,
-      pollIntervalMs = Some(1500L),
+      createdAt = ts1,
+      lastUpdatedAt = ts1,
       ttlMs = Some(60000L),
-      createdAt = Some(ts),
-      lastUpdatedAt = Some(ts)
+      pollIntervalMs = Some(1500L)
     )
     val json = created.asJson
     assertEquals(json.hcursor.get[String]("resultType"), Right("task"))
     assertEquals(json.hcursor.get[String]("taskId"), Right("task-1234"))
     assertEquals(json.hcursor.get[TaskStatus]("status"), Right(TaskStatus.Working))
     assertEquals(json.hcursor.get[Long]("pollIntervalMs"), Right(1500L))
+    assertEquals(json.hcursor.get[Long]("ttlMs"), Right(60000L))
     assertEquals(json.hcursor.get[String]("createdAt"), Right("2026-10-22T14:03:07Z"))
     assertEquals(json.hcursor.get[String]("lastUpdatedAt"), Right("2026-10-22T14:03:07Z"))
 
     assertEquals(json.as[CreateTaskResult], Right(created))
 
-  test("GetTaskResult with inlined CallToolResult"):
+  test("GetTaskResult with inlined CallToolResult includes resultType complete and explicit ttlMs null when unlimited"):
     val callResult = CallToolResult(content = List(ContentBlock.Text("Report generated successfully.")))
-    val createdAt: Iso8601Timestamp = "2026-10-22T14:03:07Z"
-    val updatedAt: Iso8601Timestamp = "2026-10-22T14:03:09.250Z"
     val snapshot = GetTaskResult(
       taskId = "task-5678",
       status = TaskStatus.Completed,
+      createdAt = ts1,
+      lastUpdatedAt = ts2,
       pollIntervalMs = Some(1000L),
-      createdAt = Some(createdAt),
-      lastUpdatedAt = Some(updatedAt),
       result = Some(callResult)
     )
     val json = snapshot.asJson
+    assertEquals(json.hcursor.get[String]("resultType"), Right("complete"))
     assertEquals(json.hcursor.get[TaskStatus]("status"), Right(TaskStatus.Completed))
     assertEquals(json.hcursor.get[String]("createdAt"), Right("2026-10-22T14:03:07Z"))
     assertEquals(json.hcursor.get[String]("lastUpdatedAt"), Right("2026-10-22T14:03:09.250Z"))
+    assertEquals(json.hcursor.downField("ttlMs").focus, Some(Json.Null))
 
     val decoded = json.as[GetTaskResult].fold(fail("GetTaskResult did not decode", _), identity)
     assertEquals(decoded, snapshot)
+    assertEquals(decoded.resultType, ResultType.Complete)
     val inlinedText = decoded.result.flatMap(_.content.headOption).collect { case ContentBlock.Text(t, _, _) => t: String }
     assertEquals(inlinedText, Some("Report generated successfully."))
 
-  test("CreateTaskResult and GetTaskResult reject numeric or malformed timestamps"):
-    val numericGet    = """{"taskId":"t1","status":"working","createdAt":1730847000}"""
-    val malformedGet  = """{"taskId":"t1","status":"working","lastUpdatedAt":"not-a-timestamp"}"""
-    val numericCreate = """{"resultType":"task","taskId":"t1","status":"working","createdAt":1730847000}"""
-    val badCreate     = """{"resultType":"task","taskId":"t1","status":"working","lastUpdatedAt":"2026-10-22"}"""
+  test("CreateTaskResult and GetTaskResult encode explicit ttlMs: null when None and decode null or absent ttlMs"):
+    val createdUnlimited = CreateTaskResult(taskId = "t-unlim", createdAt = ts1, lastUpdatedAt = ts1, ttlMs = None)
+    val createdJson      = createdUnlimited.asJson
+    assertEquals(createdJson.asObject.map(_.keys.toSet), Some(Set("resultType", "taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs")))
+    assertEquals(createdJson.hcursor.downField("ttlMs").focus, Some(Json.Null))
+    assertEquals(createdJson.as[CreateTaskResult], Right(createdUnlimited))
+
+    val getUnlimited = GetTaskResult(taskId = "t-unlim", status = TaskStatus.Working, createdAt = ts1, lastUpdatedAt = ts2, ttlMs = None)
+    val getJson      = getUnlimited.asJson
+    assertEquals(getJson.asObject.map(_.keys.toSet), Some(Set("resultType", "taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs")))
+    assertEquals(getJson.hcursor.downField("ttlMs").focus, Some(Json.Null))
+    assertEquals(getJson.as[GetTaskResult], Right(getUnlimited))
+
+    // Graceful decoding when ttlMs is omitted or explicitly null
+    val omittedCreate = parse(s"""{"resultType":"task","taskId":"t-unlim","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""")
+      .flatMap(_.as[CreateTaskResult])
+    assertEquals(omittedCreate, Right(createdUnlimited))
+
+    val omittedGet = parse(s"""{"resultType":"complete","taskId":"t-unlim","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts2"}""")
+      .flatMap(_.as[GetTaskResult])
+    assertEquals(omittedGet, Right(getUnlimited))
+
+  test("CreateTaskResult and GetTaskResult require createdAt and lastUpdatedAt and reject numeric or malformed timestamps"):
+    val missingCreateAt = s"""{"resultType":"task","taskId":"t1","status":"working","lastUpdatedAt":"$ts1","ttlMs":null}"""
+    val missingUpdateAt = s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","ttlMs":null}"""
+    val missingGetCreate = s"""{"resultType":"complete","taskId":"t1","status":"working","lastUpdatedAt":"$ts1","ttlMs":null}"""
+    val missingGetUpdate = s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":"$ts1","ttlMs":null}"""
+    val numericGet    = s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":1730847000,"lastUpdatedAt":"$ts1","ttlMs":null}"""
+    val malformedGet  = s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"not-a-timestamp","ttlMs":null}"""
+    val numericCreate = s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":1730847000,"lastUpdatedAt":"$ts1","ttlMs":null}"""
+    val badCreate     = s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"2026-10-22","ttlMs":null}"""
+    assert(parse(missingCreateAt).flatMap(_.as[CreateTaskResult]).isLeft)
+    assert(parse(missingUpdateAt).flatMap(_.as[CreateTaskResult]).isLeft)
+    assert(parse(missingGetCreate).flatMap(_.as[GetTaskResult]).isLeft)
+    assert(parse(missingGetUpdate).flatMap(_.as[GetTaskResult]).isLeft)
     assert(parse(numericGet).flatMap(_.as[GetTaskResult]).isLeft)
     assert(parse(malformedGet).flatMap(_.as[GetTaskResult]).isLeft)
     assert(parse(numericCreate).flatMap(_.as[CreateTaskResult]).isLeft)
     assert(parse(badCreate).flatMap(_.as[CreateTaskResult]).isLeft)
 
+  test("CancelTaskResult and UpdateTaskResult encode empty ack with resultType complete and optional _meta"):
+    val cancelAck = CancelTaskResult()
+    val cancelJson = cancelAck.asJson
+    assertEquals(cancelJson.asObject.map(_.keys.toSet), Some(Set("resultType")))
+    assertEquals(cancelJson.hcursor.get[String]("resultType"), Right("complete"))
+    assertEquals(cancelJson.as[CancelTaskResult], Right(cancelAck))
+
+    val updateAck = UpdateTaskResult()
+    val updateJson = updateAck.asJson
+    assertEquals(updateJson.asObject.map(_.keys.toSet), Some(Set("resultType")))
+    assertEquals(updateJson.hcursor.get[String]("resultType"), Right("complete"))
+    assertEquals(updateJson.as[UpdateTaskResult], Right(updateAck))
+
+    val meta = ResultMeta(serverInfo = Some(Implementation("srv", "1.0.0")))
+    val cancelWithMeta = CancelTaskResult(_meta = Some(meta))
+    assertEquals(cancelWithMeta.asJson.asObject.map(_.keys.toSet), Some(Set("resultType", "_meta")))
+    assertEquals(cancelWithMeta.asJson.as[CancelTaskResult], Right(cancelWithMeta))
+
+    val updateWithMeta = UpdateTaskResult(_meta = Some(meta))
+    assertEquals(updateWithMeta.asJson.asObject.map(_.keys.toSet), Some(Set("resultType", "_meta")))
+    assertEquals(updateWithMeta.asJson.as[UpdateTaskResult], Right(updateWithMeta))
+
+    // Empty object defaults resultType to complete; non-complete resultType is rejected
+    assertEquals(parse("{}").flatMap(_.as[CancelTaskResult]), Right(CancelTaskResult()))
+    assertEquals(parse("{}").flatMap(_.as[UpdateTaskResult]), Right(UpdateTaskResult()))
+    assert(parse("""{"resultType":"task"}""").flatMap(_.as[CancelTaskResult]).isLeft)
+    assert(parse("""{"resultType":"input_required"}""").flatMap(_.as[UpdateTaskResult]).isLeft)
+    assert(parse("""{"resultType":"other"}""").flatMap(_.as[CancelTaskResult]).isLeft)
+
   test("TaskStatus input_required and unknown status, plus default case class fields"):
     assertEquals((TaskStatus.InputRequired: TaskStatus).asJson.noSpaces, "\"input_required\"")
     assertEquals(io.circe.parser.decode[TaskStatus]("\"input_required\""), Right(TaskStatus.InputRequired))
     assert(io.circe.parser.decode[TaskStatus]("\"bogus\"").isLeft)
-    val c = CreateTaskResult(taskId = "t1")
-    val g = GetTaskResult(taskId = "t1", status = TaskStatus.Working)
-    val x = CancelTaskResult(taskId = "t1")
+    val c = CreateTaskResult(taskId = "t1", createdAt = ts1, lastUpdatedAt = ts1)
+    val g = GetTaskResult(taskId = "t1", status = TaskStatus.Working, createdAt = ts1, lastUpdatedAt = ts1)
+    val x = CancelTaskResult()
+    val y = UpdateTaskResult()
     val u = UpdateTaskParams(taskId = "t1")
-    assertEquals((c.resultType: String, c.status, g.result, x.status, u.inputResponses), ("task", TaskStatus.Working, None, TaskStatus.Cancelled, Map.empty))
+    assertEquals(
+      (c.resultType: String, c.status, g.result, g.resultType, x.resultType, y.resultType, u.inputResponses),
+      ("task", TaskStatus.Working, None, ResultType.Complete, ResultType.Complete, ResultType.Complete, Map.empty)
+    )
 
   test("UpdateTaskParams allows omitted inputResponses and defaults to Map.empty"):
     assertEquals(parse("""{"taskId":"t1"}""").flatMap(_.as[UpdateTaskParams]), Right(UpdateTaskParams("t1", Map.empty)))
@@ -91,42 +169,41 @@ class TaskModelsSuite extends FunSuite:
     assert(parse("""{"taskId":"t1","inputResponses":"bad"}""").flatMap(_.as[UpdateTaskParams]).isLeft)
 
   test("CreateTaskResult defaults omitted resultType and status, and rejects resultType other than task"):
-    assert(parse("""{"resultType":"complete","taskId":"t1","status":"working"}""").flatMap(_.as[CreateTaskResult]).isLeft)
-    assert(parse("""{"resultType":"other","taskId":"t1","status":"working"}""").flatMap(_.as[CreateTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[CreateTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"other","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[CreateTaskResult]).isLeft)
     assertEquals(
-      parse("""{"taskId":"t1"}""").flatMap(_.as[CreateTaskResult]),
-      Right(CreateTaskResult(resultType = "task", taskId = "t1", status = TaskStatus.Working))
+      parse(s"""{"taskId":"t1","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[CreateTaskResult]),
+      Right(CreateTaskResult(resultType = "task", taskId = "t1", status = TaskStatus.Working, createdAt = ts1, lastUpdatedAt = ts1))
     )
     assertEquals(
-      parse("""{"taskId":"t1","status":"working"}""").flatMap(_.as[CreateTaskResult]),
-      Right(CreateTaskResult(resultType = "task", taskId = "t1", status = TaskStatus.Working))
+      parse(s"""{"taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[CreateTaskResult]),
+      Right(CreateTaskResult(resultType = "task", taskId = "t1", status = TaskStatus.Working, createdAt = ts1, lastUpdatedAt = ts1))
     )
     assertEquals(
-      parse("""{"resultType":"task","taskId":"t1","status":"working"}""").flatMap(_.as[CreateTaskResult]).map(_.taskId: String),
+      parse(s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[CreateTaskResult]).map(_.taskId: String),
       Right("t1")
     )
 
-  test("CancelTaskResult defaults omitted status to Cancelled"):
-    assertEquals(
-      parse("""{"taskId":"t1"}""").flatMap(_.as[CancelTaskResult]),
-      Right(CancelTaskResult("t1", TaskStatus.Cancelled))
-    )
-
-  test("TaskModels omit None fields on encode and preserve intentional nested nulls"):
-    val createdJson = CreateTaskResult(taskId = "t1").asJson
-    assertEquals(createdJson.asObject.map(_.keys.toSet), Some(Set("resultType", "taskId", "status")))
+  test("TaskModels omit optional None fields on encode, emit ttlMs: null when None, and preserve intentional nested nulls"):
+    val createdJson = CreateTaskResult(taskId = "t1", createdAt = ts1, lastUpdatedAt = ts1).asJson
+    assertEquals(createdJson.asObject.map(_.keys.toSet), Some(Set("resultType", "taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs")))
+    assertEquals(createdJson.hcursor.downField("ttlMs").focus, Some(Json.Null))
 
     val nestedNullObj = JsonObject("note" -> Json.Null, "ok" -> true.asJson)
     val nestedNull    = Json.fromJsonObject(nestedNullObj)
     val getRes = GetTaskResult(
       taskId = "t1",
       status = TaskStatus.Completed,
+      createdAt = ts1,
+      lastUpdatedAt = ts2,
       result = Some(CallToolResult(content = Nil, structuredContent = Some(nestedNullObj))),
       inputRequests = Some(Map("ask" -> nestedNull, "blank" -> Json.Null))
     )
     val getJson = getRes.asJson
     val getKeys = getJson.asObject.map(_.keys.toSet)
-    assertEquals(getKeys, Some(Set("taskId", "status", "result", "inputRequests")))
+    assertEquals(getKeys, Some(Set("resultType", "taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs", "result", "inputRequests")))
+    assertEquals(getJson.hcursor.downField("ttlMs").focus, Some(Json.Null))
+    assertEquals(getJson.hcursor.downField("resultType").as[String], Right("complete"))
     assertEquals(getJson.hcursor.downField("inputRequests").downField("ask").downField("note").focus, Some(Json.Null))
     assertEquals(getJson.hcursor.downField("inputRequests").downField("blank").focus, Some(Json.Null))
     assertEquals(getJson.hcursor.downField("result").downField("structuredContent").downField("note").focus, Some(Json.Null))
@@ -167,12 +244,26 @@ class TaskModelsSuite extends FunSuite:
     ).flatMap(_.as[TaskRecord])
     assertEquals(legacySnapshot.map(r => (r.call, r.owner, r.checkpoints)), Right((None, None, Map.empty)))
 
-    // TaskEvent.Created drops None call/owner, while legacy JSONL with explicit nulls still decodes
+    // TaskEvent.Created drops None call/owner, preserves nested null in call arguments, and decodes legacy explicit nulls
     val createdEv: TaskEvent = TaskEvent.Created("t1", None, None, 100L, 60000L, 10L)
     val createdEvJson = createdEv.asJson
     val createdObj = createdEvJson.hcursor.downField("Created").focus.flatMap(_.asObject).getOrElse(fail("missing Created"))
     assert(!createdObj.contains("call") && !createdObj.contains("owner"))
     assertEquals(createdEvJson.as[TaskEvent], Right(createdEv))
+
+    val callWithNullArg = CallToolParams(
+      name = "tool_a",
+      _meta = RequestMeta(LatestProtocolVersion, ClientCapabilities()),
+      arguments = Some(JsonObject("nullable" -> Json.Null))
+    )
+    val createdWithCall: TaskEvent = TaskEvent.Created("t2", Some(callWithNullArg), None, 100L, 60000L, 10L)
+    val createdWithCallJson        = createdWithCall.asJson
+    assertEquals(
+      createdWithCallJson.hcursor.downField("Created").downField("call").downField("arguments").downField("nullable").focus,
+      Some(Json.Null)
+    )
+    assertEquals(createdWithCallJson.as[TaskEvent], Right(createdWithCall))
+
     val legacyCreated = parse(
       """{"Created":{"taskId":"t1","call":null,"owner":null,"pollIntervalMs":100,"ttlMs":60000,"at":10}}"""
     ).flatMap(_.as[TaskEvent])
@@ -188,35 +279,37 @@ class TaskModelsSuite extends FunSuite:
     assertEquals(state.asJson.as[TaskState], Right(state))
 
   test("TaskModels reject empty taskId, non-positive pollIntervalMs, negative ttlMs, empty statusMessage, and wrong resultType"):
-    // Empty taskId rejected on every wire model
-    assert(parse("""{"resultType":"task","taskId":"","status":"working"}""").flatMap(_.as[CreateTaskResult]).isLeft)
+    // Empty taskId rejected on every wire model carrying taskId
+    assert(parse(s"""{"resultType":"task","taskId":"","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[CreateTaskResult]).isLeft)
     assert(parse("""{"taskId":""}""").flatMap(_.as[GetTaskParams]).isLeft)
-    assert(parse("""{"taskId":"","status":"working"}""").flatMap(_.as[GetTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"complete","taskId":"","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[GetTaskResult]).isLeft)
     assert(parse("""{"taskId":""}""").flatMap(_.as[CancelTaskParams]).isLeft)
-    assert(parse("""{"taskId":"","status":"cancelled"}""").flatMap(_.as[CancelTaskResult]).isLeft)
     assert(parse("""{"taskId":"","inputResponses":{}}""").flatMap(_.as[UpdateTaskParams]).isLeft)
-    assert(parse("""{"taskId":"","status":"working"}""").flatMap(_.as[UpdateTaskResult]).isLeft)
 
     // Non-positive pollIntervalMs rejected on CreateTaskResult and GetTaskResult
-    assert(parse("""{"resultType":"task","taskId":"t1","status":"working","pollIntervalMs":0}""").flatMap(_.as[CreateTaskResult]).isLeft)
-    assert(parse("""{"resultType":"task","taskId":"t1","status":"working","pollIntervalMs":-1}""").flatMap(_.as[CreateTaskResult]).isLeft)
-    assert(parse("""{"taskId":"t1","status":"working","pollIntervalMs":0}""").flatMap(_.as[GetTaskResult]).isLeft)
-    assert(parse("""{"taskId":"t1","status":"working","pollIntervalMs":-1}""").flatMap(_.as[GetTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","pollIntervalMs":0}""").flatMap(_.as[CreateTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","pollIntervalMs":-1}""").flatMap(_.as[CreateTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","pollIntervalMs":0}""").flatMap(_.as[GetTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","pollIntervalMs":-1}""").flatMap(_.as[GetTaskResult]).isLeft)
 
     // Negative ttlMs rejected; zero ttlMs accepted (CacheTtlMs >= 0)
-    assert(parse("""{"resultType":"task","taskId":"t1","status":"working","ttlMs":-5}""").flatMap(_.as[CreateTaskResult]).isLeft)
-    assert(parse("""{"taskId":"t1","status":"working","ttlMs":-5}""").flatMap(_.as[GetTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","ttlMs":-5}""").flatMap(_.as[CreateTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","ttlMs":-5}""").flatMap(_.as[GetTaskResult]).isLeft)
     assertEquals(
-      parse("""{"resultType":"task","taskId":"t1","status":"working","ttlMs":0}""").flatMap(_.as[CreateTaskResult]).map(_.ttlMs: Option[Long]),
+      parse(s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","ttlMs":0}""").flatMap(_.as[CreateTaskResult]).map(_.ttlMs: Option[Long]),
       Right(Some(0L))
     )
     assertEquals(
-      parse("""{"taskId":"t1","status":"working","ttlMs":0}""").flatMap(_.as[GetTaskResult]).map(_.ttlMs: Option[Long]),
+      parse(s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","ttlMs":0}""").flatMap(_.as[GetTaskResult]).map(_.ttlMs: Option[Long]),
       Right(Some(0L))
     )
 
-    // Empty statusMessage rejected on GetTaskResult
-    assert(parse("""{"taskId":"t1","status":"working","statusMessage":""}""").flatMap(_.as[GetTaskResult]).isLeft)
+    // Empty statusMessage rejected on GetTaskResult and CreateTaskResult
+    assert(parse(s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","statusMessage":""}""").flatMap(_.as[GetTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","statusMessage":""}""").flatMap(_.as[CreateTaskResult]).isLeft)
 
-    // Wrong resultType rejected on CreateTaskResult
-    assert(parse("""{"resultType":"complete","taskId":"t1","status":"working"}""").flatMap(_.as[CreateTaskResult]).isLeft)
+    // Wrong resultType rejected on CreateTaskResult, GetTaskResult, CancelTaskResult, UpdateTaskResult
+    assert(parse(s"""{"resultType":"complete","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[CreateTaskResult]).isLeft)
+    assert(parse(s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[GetTaskResult]).isLeft)
+    assert(parse("""{"resultType":"task"}""").flatMap(_.as[CancelTaskResult]).isLeft)
+    assert(parse("""{"resultType":"task"}""").flatMap(_.as[UpdateTaskResult]).isLeft)

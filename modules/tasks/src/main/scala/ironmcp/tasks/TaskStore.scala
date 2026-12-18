@@ -138,6 +138,7 @@ object TaskStore:
         live.get.flatMap(_.get(id).flatMap(_.waiter).traverse_(_.complete(()).void))
       case TaskEvent.Completed(id, _, _) => live.update(_ - id)
       case TaskEvent.Failed(id, _, _)    => live.update(_ - id)
+      case TaskEvent.Cancelled(id, _)    => live.modify(m => (m - id, m.get(id))).flatMap(_.traverse_(_.cancelHook))
       case TaskEvent.Purged(ids)         => live.update(_ -- ids)
       case _                             => F.unit
 
@@ -173,10 +174,10 @@ object TaskStore:
         CreateTaskResult(
           taskId = refinedId,
           status = TaskStatus.Working,
-          pollIntervalMs = poll.refineOption[PositiveLongC],
+          createdAt = ts,
+          lastUpdatedAt = ts,
           ttlMs = ttl.refineOption[CacheTtlMsC],
-          createdAt = Some(ts),
-          lastUpdatedAt = Some(ts)
+          pollIntervalMs = poll.refineOption[PositiveLongC]
         )
 
     def attach(taskId: String, cancelHook: F[Unit]): F[Unit] =
@@ -238,14 +239,10 @@ object TaskStore:
         case None => F.pure(None)
         case Some(id) =>
           change { (s, now) =>
-            s.tasks.get(id).filter(_.visibleTo(owner)) match
-              case Some(t) if t.running => (List(TaskEvent.Cancelled(id, now)), Some(CancelTaskResult(id, TaskStatus.Cancelled)))
-              case Some(t)              => (Nil, Some(CancelTaskResult(id, t.status)))
+            s.tasks.get(id).filter(t => t.visibleTo(owner) && !t.expired(now)) match
+              case Some(t) if t.running => (List(TaskEvent.Cancelled(id, now)), Some(CancelTaskResult()))
+              case Some(_)              => (Nil, Some(CancelTaskResult()))
               case None                 => (Nil, None)
-          }.flatTap {
-            case Some(CancelTaskResult(_, TaskStatus.Cancelled)) =>
-              live.modify(m => (m - id, m.get(id))).flatMap(_.traverse_(_.cancelHook))
-            case _ => F.unit
           }
 
     def update(taskId: String, inputResponses: Map[String, Json], owner: Option[String]): F[Option[UpdateTaskResult]] =
@@ -253,10 +250,10 @@ object TaskStore:
         case None => F.pure(None)
         case Some(id) =>
           change { (s, now) =>
-            s.tasks.get(id).filter(_.visibleTo(owner)) match
+            s.tasks.get(id).filter(t => t.visibleTo(owner) && !t.expired(now)) match
               case Some(t) if t.status == TaskStatus.InputRequired =>
                 // Back to working; the answers wait in the task until it takes them.
-                (List(TaskEvent.Answered(id, inputResponses, now)), Some(UpdateTaskResult(id, TaskStatus.Working)))
-              case Some(t) => (Nil, Some(UpdateTaskResult(id, t.status)))
+                (List(TaskEvent.Answered(id, inputResponses, now)), Some(UpdateTaskResult()))
+              case Some(_) => (Nil, Some(UpdateTaskResult()))
               case None    => (Nil, None)
           }

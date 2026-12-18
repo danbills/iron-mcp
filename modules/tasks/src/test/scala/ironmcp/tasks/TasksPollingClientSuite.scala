@@ -21,6 +21,8 @@ import scala.concurrent.duration.*
 
 class TasksPollingClientSuite extends CatsEffectSuite:
 
+  private val sampleTs: Iso8601Timestamp = "2026-10-22T14:03:07Z"
+
   final case class SlowArgs(delayMs: Int, message: String) derives Decoder, JsonSchemaOf
 
   private val slowTool = McpTool[SlowArgs]("slow_work", "Does work with simulated delay.") { args =>
@@ -107,11 +109,12 @@ class TasksPollingClientSuite extends CatsEffectSuite:
 
       // Cancel it
       cancelRes <- client.cancelTask(created.taskId)
-      _ = assertEquals(cancelRes.status, TaskStatus.Cancelled)
+      _ = assertEquals(cancelRes, CancelTaskResult())
 
       // getTask reflects Cancelled state
       snap <- client.getTask(created.taskId)
       _ = assertEquals(snap.status, TaskStatus.Cancelled)
+      _ = assertEquals(snap.resultType, ResultType.Complete)
     yield ()
 
   test("callToolWithPolling on a failing tool returns CallToolResult with isError = true"):
@@ -154,7 +157,9 @@ class TasksPollingClientSuite extends CatsEffectSuite:
       _ <- server.store.create("t-inp", 10L, 10000L, IO.unit, None)
       _ <- server.store.requireInput("t-inp", Map.empty)
       upd <- client.updateTask("t-inp", Map("k" -> "v".asJson))
-      _ = assertEquals(upd.status, TaskStatus.Working)
+      _ = assertEquals(upd, UpdateTaskResult())
+      afterUpd <- client.getTask("t-inp")
+      _ = assertEquals(afterUpd.status, TaskStatus.Working)
 
       emptyMethod <- client.request[Json]("").attempt
       _ = assert(emptyMethod.left.exists(_.isInstanceOf[McpClientError.Malformed]))
@@ -169,27 +174,27 @@ class TasksPollingClientSuite extends CatsEffectSuite:
       mockTransport = new ironmcp.client.ClientTransport[IO]:
         def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] = (req.method: String) match
           case "tools/call" =>
-            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = "t-mock", pollIntervalMs = Some(1L)).asJson))
+            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = "t-mock", createdAt = sampleTs, lastUpdatedAt = sampleTs, pollIntervalMs = Some(1L)).asJson))
           case "tasks/get" =>
             val tid = req.params.flatMap(_.hcursor.get[String]("taskId").toOption).getOrElse("")
             val snap = tid match
-              case "t-mock" => GetTaskResult("t-mock", TaskStatus.Cancelled)
-              case "t-fail" => GetTaskResult("t-fail", TaskStatus.Failed)
-              case _        => GetTaskResult("t-nores", TaskStatus.Completed, result = None)
+              case "t-mock" => GetTaskResult("t-mock", TaskStatus.Cancelled, sampleTs, sampleTs)
+              case "t-fail" => GetTaskResult("t-fail", TaskStatus.Failed, sampleTs, sampleTs)
+              case _        => GetTaskResult("t-nores", TaskStatus.Completed, sampleTs, sampleTs, result = None)
             IO.pure(JsonRpcMessage.Success(req.id, snap.asJson))
           case "bad/notif" =>
             IO.pure(JsonRpcMessage.Notification("x", None))
           case _ =>
-            IO.pure(JsonRpcMessage.Success(req.id, Json.obj("notATask" -> true.asJson)))
+            IO.pure(JsonRpcMessage.Success(req.id, Json.obj("resultType" -> "task".asJson)))
         def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
       mc <- TasksClient[IO](mockTransport)
       cErr <- mc.callToolWithPolling("anything", maxPolls = 2).attempt
       _ = assert(cErr.left.exists(_.isInstanceOf[TaskCancelledException]))
       badNotif <- mc.request[Json]("bad/notif").attempt
       _ = assert(badNotif.left.exists(_.isInstanceOf[McpClientError.Malformed]))
-      // Update with default empty map, Failed/Completed-no-result polling, and malformed tool/request replies
+      // Update with default empty map against non-complete resultType fails as Malformed
       updDef <- mc.updateTask("t-mock").attempt
-      _ = assert(updDef.isLeft)
+      _ = assert(updDef.left.exists(_.isInstanceOf[McpClientError.Malformed]), updDef)
       // A task handle with no taskId is malformed
       malformedTransport = new ironmcp.client.ClientTransport[IO]:
         def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] =
@@ -203,10 +208,10 @@ class TasksPollingClientSuite extends CatsEffectSuite:
         def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] = (req.method: String) match
           case "tools/call" =>
             val tid: NonEmptyString = req.params.flatMap(_.hcursor.get[NonEmptyString]("name").toOption).getOrElse("t-fail")
-            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = tid, pollIntervalMs = Some(1L)).asJson))
+            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = tid, createdAt = sampleTs, lastUpdatedAt = sampleTs, pollIntervalMs = Some(1L)).asJson))
           case "tasks/get" =>
             val tid = req.params.flatMap(_.hcursor.get[String]("taskId").toOption).getOrElse("")
-            val snap = if tid == "t-fail" then GetTaskResult("t-fail", TaskStatus.Failed) else GetTaskResult("t-nores", TaskStatus.Completed, result = None)
+            val snap = if tid == "t-fail" then GetTaskResult("t-fail", TaskStatus.Failed, sampleTs, sampleTs) else GetTaskResult("t-nores", TaskStatus.Completed, sampleTs, sampleTs, result = None)
             IO.pure(JsonRpcMessage.Success(req.id, snap.asJson))
           case _ => IO.pure(JsonRpcMessage.Success(req.id, Json.fromString("not-an-object")))
         def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
@@ -251,7 +256,7 @@ class TasksPollingClientSuite extends CatsEffectSuite:
     for
       zeroCreateTransport <- IO.pure(new ClientTransport[IO]:
         def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] =
-          IO.pure(JsonRpcMessage.Success(req.id, Json.obj("resultType" -> "task".asJson, "taskId" -> "t-zero".asJson, "status" -> "working".asJson, "pollIntervalMs" -> 0.asJson)))
+          IO.pure(JsonRpcMessage.Success(req.id, Json.obj("resultType" -> "task".asJson, "taskId" -> "t-zero".asJson, "status" -> "working".asJson, "createdAt" -> sampleTs.asJson, "lastUpdatedAt" -> sampleTs.asJson, "ttlMs" -> Json.Null, "pollIntervalMs" -> 0.asJson)))
         def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
       )
       tcZero   <- TasksClient[IO](zeroCreateTransport)
@@ -260,9 +265,9 @@ class TasksPollingClientSuite extends CatsEffectSuite:
       negGetTransport <- IO.pure(new ClientTransport[IO]:
         def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] = (req.method: String) match
           case "tools/call" =>
-            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = "t-neg", pollIntervalMs = Some(1L)).asJson))
+            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = "t-neg", createdAt = sampleTs, lastUpdatedAt = sampleTs, pollIntervalMs = Some(1L)).asJson))
           case "tasks/get" =>
-            IO.pure(JsonRpcMessage.Success(req.id, Json.obj("taskId" -> "t-neg".asJson, "status" -> "working".asJson, "pollIntervalMs" -> (-50).asJson)))
+            IO.pure(JsonRpcMessage.Success(req.id, Json.obj("resultType" -> "complete".asJson, "taskId" -> "t-neg".asJson, "status" -> "working".asJson, "createdAt" -> sampleTs.asJson, "lastUpdatedAt" -> sampleTs.asJson, "ttlMs" -> Json.Null, "pollIntervalMs" -> (-50).asJson)))
           case _ => IO.raiseError(new RuntimeException(s"unexpected ${req.method}"))
         def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
       )
@@ -273,11 +278,11 @@ class TasksPollingClientSuite extends CatsEffectSuite:
       omittedTransport = new ClientTransport[IO]:
         def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] = (req.method: String) match
           case "tools/call" =>
-            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = "t-omit").asJson))
+            IO.pure(JsonRpcMessage.Success(req.id, CreateTaskResult(taskId = "t-omit", createdAt = sampleTs, lastUpdatedAt = sampleTs).asJson))
           case "tasks/get" =>
             polls.updateAndGet(_ + 1).map {
-              case 1 => JsonRpcMessage.Success(req.id, GetTaskResult("t-omit", TaskStatus.Working).asJson)
-              case _ => JsonRpcMessage.Success(req.id, GetTaskResult("t-omit", TaskStatus.Completed, result = Some(CallToolResult.text("done"))).asJson)
+              case 1 => JsonRpcMessage.Success(req.id, GetTaskResult("t-omit", TaskStatus.Working, sampleTs, sampleTs).asJson)
+              case _ => JsonRpcMessage.Success(req.id, GetTaskResult("t-omit", TaskStatus.Completed, sampleTs, sampleTs, result = Some(CallToolResult.text("done"))).asJson)
             }
           case _ => IO.raiseError(new RuntimeException(s"unexpected ${req.method}"))
         def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
