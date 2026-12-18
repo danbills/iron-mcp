@@ -792,10 +792,55 @@ class EventsClientSuite extends CatsEffectSuite:
                       if (message.method: String) == Method.Cancelled.wire then
                         message.params.flatMap(_.as[CancelledParams].toOption).traverse_(p => canceled.update(_ :+ p))
                       else IO.unit
-      client <- EventsClient[IO](transport)
+      client <- EventsClient[IO](transport, sendCancelNotification = true)
       _      <- sinkRef.set(client.handleNotification)
       items  <- client.stream("alerts").take(2).compile.toList.timeout(5.seconds)
       sent   <- canceled.get
     yield
       assertEquals(items.length, 2)
       assertEquals(sent.map(_.requestId), List(items.head.subscriptionId))
+
+  test("withTransport defaults sendCancelNotification=false, cancels fiber before notify, and treats HeaderMismatch as non-retryable"):
+    for
+      order   <- Ref.of[IO, List[String]](Nil)
+      makeTr = (sink: JsonRpcMessage.Notification => IO[Unit]) =>
+        new ClientTransport[IO]:
+          def request(message: JsonRpcMessage.Request): IO[JsonRpcMessage] =
+            val meta = EventStreamMeta(message.id)
+            (sink(notifMsg(EventsMethod.Active, EventsActiveNotificationParams(Some("c0"), false, 5000L, meta))) *>
+              IO.never[JsonRpcMessage]).onCancel(order.update(_ :+ "fiber-cancelled"))
+          def notify(message: JsonRpcMessage.Notification): IO[Unit] =
+            order.update(_ :+ s"notify:${message.method: String}")
+
+      // 1. Default withTransport does NOT send notifications/cancelled
+      cDefault <- EventsClient.withTransport[IO](makeTr)
+      _        <- cDefault.stream("alerts").take(1).compile.toList.timeout(5.seconds)
+      oDefault <- order.getAndSet(Nil)
+
+      // 2. When sendCancelNotification = true, fiber is cancelled BEFORE notify runs
+      cNotify <- EventsClient.withTransport[IO](makeTr, sendCancelNotification = true)
+      _       <- cNotify.stream("alerts").take(1).compile.toList.timeout(5.seconds)
+      oNotify <- order.get
+
+      // 3. HeaderMismatch (-32020) is non-retryable in streamResilient
+      attempts <- Ref.of[IO, Int](0)
+      mismatchSrv = stubServer { (req, _) =>
+        attempts.update(_ + 1).as(
+          Some(JsonRpcMessage.Failure(Some(req.id), JsonRpcError(ErrorCode.HeaderMismatch, "stale header")))
+        )
+      }
+      cMismatch <- EventsClient.inProcess[IO](mismatchSrv)
+      res <- cMismatch
+               .streamResilient("alerts", policy = ReconnectPolicy(initialBackoff = 5.millis, maxBackoff = 10.millis, jitterRatio = 0.0))
+               .compile
+               .toList
+               .attempt
+      tries <- attempts.get
+    yield
+      assertEquals(oDefault, List("fiber-cancelled"))
+      assertEquals(oNotify, List("fiber-cancelled", "notify:notifications/cancelled"))
+      assert(!EventsClient.isRetryable(McpClientError.Rpc(JsonRpcError(ErrorCode.HeaderMismatch, "stale"))))
+      assertEquals(tries, 1)
+      res match
+        case Left(McpClientError.Rpc(err)) => assertEquals(err.code, ErrorCode.HeaderMismatch)
+        case other                         => fail(s"expected HeaderMismatch Rpc error, got $other")

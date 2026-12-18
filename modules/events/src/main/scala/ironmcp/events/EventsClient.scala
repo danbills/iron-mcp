@@ -334,7 +334,7 @@ final class EventsClient[F[_]: Temporal] private (
                     )
                     transport.notify(cancelMsg).attempt.void
                   else F.unit
-                notifyCancel *> fiber.cancel
+                fiber.cancel *> notifyCancel
             }
         }
         .flatMap { case (requestId, queue, completedNormally, _) =>
@@ -608,6 +608,7 @@ object EventsClient:
     ErrorCode.MethodNotFound,
     ErrorCode.InvalidRequest,
     ErrorCode.ParseError,
+    ErrorCode.HeaderMismatch,
     ErrorCode.MissingRequiredClientCapability,
     ErrorCode.UnsupportedProtocolVersion,
     ErrorCode.CallbackEndpointError
@@ -724,7 +725,7 @@ object EventsClient:
       info: Implementation = DefaultInfo,
       handlers: InputHandlers[F] = InputHandlers.none[F],
       onNotification: Option[JsonRpcMessage.Notification => F[Unit]] = None,
-      sendCancelNotification: Boolean = true
+      sendCancelNotification: Boolean = false
   ): F[EventsClient[F]] =
     val fallback = onNotification.getOrElse((_: JsonRpcMessage.Notification) => Temporal[F].unit)
     for
@@ -734,14 +735,17 @@ object EventsClient:
     yield new EventsClient[F](client, transport, info, ids, streams, fallback, sendCancelNotification)
 
   /** Builds an [[EventsClient]] whose transport receives the client's notification router directly
-    * (ideal for `ClientTransport.inProcess` and `McpHttpClient.transport`).
+    * (ideal for `McpHttpClient.transport` and `ClientTransport.inProcess`).
+    *
+    * `sendCancelNotification` defaults to `false`, matching Streamable HTTP where cancelling an
+    * `events/stream` aborts the HTTP stream without an extra `notifications/cancelled` POST.
     */
   def withTransport[F[_]: Temporal](
       makeTransport: (JsonRpcMessage.Notification => F[Unit]) => ClientTransport[F],
       info: Implementation = DefaultInfo,
       handlers: InputHandlers[F] = InputHandlers.none[F],
       onNotification: Option[JsonRpcMessage.Notification => F[Unit]] = None,
-      sendCancelNotification: Boolean = true
+      sendCancelNotification: Boolean = false
   ): F[EventsClient[F]] =
     val fallback = onNotification.getOrElse((_: JsonRpcMessage.Notification) => Temporal[F].unit)
     for
@@ -760,7 +764,7 @@ object EventsClient:
       info: Implementation = DefaultInfo,
       handlers: InputHandlers[F] = InputHandlers.none[F],
       onNotification: Option[JsonRpcMessage.Notification => F[Unit]] = None,
-      sendCancelNotification: Boolean = true
+      sendCancelNotification: Boolean = false
   ): Resource[F, EventsClient[F]] =
     val fallback = onNotification.getOrElse((_: JsonRpcMessage.Notification) => Temporal[F].unit)
     for

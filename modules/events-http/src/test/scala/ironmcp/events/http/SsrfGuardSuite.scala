@@ -90,6 +90,9 @@ class SsrfGuardSuite extends CatsEffectSuite:
       "2001:20::1",
       "2001:2f:ffff::1",
       "2001::1",
+      "2001:1::1",          // 2001::/23 IETF Protocol Assignments
+      "2002:7f00:1::1",     // 2002::/16 6to4 embedding 127.0.0.1
+      "2002:a9fe:a9fe::1",  // 2002::/16 6to4 embedding 169.254.169.254
       "fc00::1",
       "fd12:3456:789a::1",
       "fe80::1",

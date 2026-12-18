@@ -96,7 +96,7 @@ object WebhookReceiverRoutes:
       maxBodyBytes: Int = EventsExtension.MaxWebhookBodyBytes,
       toleranceSec: Long = EventsExtension.SignatureTimestampToleranceSeconds,
       unknownSubscriptionStatus: Status = Status.ServiceUnavailable,
-      verifyAsymmetric: (String, Array[Byte]) => Boolean = (_, _) => false,
+      verifyAsymmetric: Option[(String, Array[Byte]) => Boolean] = None,
       onVerificationBound: Option[(String, WebhookSecret) => F[Unit]] = None
   )
 
@@ -150,7 +150,8 @@ object WebhookReceiverRoutes:
       headers: ParsedHeaders,
       rawBody: Array[Byte],
       nowSec: Long,
-      toleranceSec: Long
+      toleranceSec: Long,
+      verifyAsymmetric: Option[(String, Array[Byte]) => Boolean]
   ): Option[WebhookSecret] =
     pending.find { secret =>
       WebhookSigning
@@ -162,7 +163,7 @@ object WebhookReceiverRoutes:
           signatureHeader = headers.signature,
           nowSec = nowSec,
           toleranceSec = toleranceSec,
-          verifyAsymmetric = (_, _) => false
+          verifyAsymmetric = verifyAsymmetric
         )
         .isRight
     }
@@ -249,18 +250,18 @@ object WebhookReceiverRoutes:
             F.pure(Response[F](Status.BadRequest))
       case Left(_) =>
         // Allow re-verification signed with a pending rotated secret for an already-known subscription ID.
-        parser.decode[WebhookBody](new String(rawBody, UTF_8)) match
-          case Right(WebhookBody.Verification(challenge)) =>
-            secrets.pendingSecrets.flatMap { pending =>
-              matchPendingSecret(pending, headers, rawBody, nowSec, config.toleranceSec) match
-                case Some(matched) =>
+        secrets.pendingSecrets.flatMap { pending =>
+          matchPendingSecret(pending, headers, rawBody, nowSec, config.toleranceSec, config.verifyAsymmetric) match
+            case Some(matched) =>
+              parser.decode[WebhookBody](new String(rawBody, UTF_8)) match
+                case Right(WebhookBody.Verification(challenge)) =>
                   config.onVerificationBound.fold(F.unit)(_(headers.subscriptionId, matched)) *>
                     F.pure(challengeResponse(challenge))
-                case None =>
+                case _ =>
                   F.pure(Response[F](Status.Unauthorized))
-            }
-          case _ =>
-            F.pure(Response[F](Status.Unauthorized))
+            case None =>
+              F.pure(Response[F](Status.Unauthorized))
+        }
 
   private def handleUnbound[F[_]](
       headers: ParsedHeaders,
@@ -269,21 +270,23 @@ object WebhookReceiverRoutes:
       secrets: SecretLookup[F],
       config: Config[F]
   )(using F: Concurrent[F]): F[Response[F]] =
-    parser.decode[WebhookBody](new String(rawBody, UTF_8)) match
-      case Right(WebhookBody.Verification(challenge)) =>
-        secrets.pendingSecrets.flatMap { pending =>
-          matchPendingSecret(pending, headers, rawBody, nowSec, config.toleranceSec) match
-            case Some(matched) =>
+    // Verify against pending secrets BEFORE decoding JSON so unauthenticated requests to unknown
+    // subscription IDs never trigger JSON parsing or expose a 400-vs-503 oracle.
+    secrets.pendingSecrets.flatMap { pending =>
+      matchPendingSecret(pending, headers, rawBody, nowSec, config.toleranceSec, config.verifyAsymmetric) match
+        case Some(matched) =>
+          parser.decode[WebhookBody](new String(rawBody, UTF_8)) match
+            case Right(WebhookBody.Verification(challenge)) =>
               config.onVerificationBound.fold(F.unit)(_(headers.subscriptionId, matched)) *>
                 F.pure(challengeResponse(challenge))
-            case None =>
-              F.pure(Response[F](Status.Unauthorized))
-        }
-      case Right(_) =>
-        // Subscribe/delivery race: return retryable status (default 503, configurable 425).
-        F.pure(Response[F](config.unknownSubscriptionStatus))
-      case Left(_) =>
-        F.pure(Response[F](Status.BadRequest))
+            case Right(_) =>
+              F.pure(Response[F](config.unknownSubscriptionStatus))
+            case Left(_) =>
+              F.pure(Response[F](Status.BadRequest))
+        case None =>
+          // Subscribe/delivery race: return retryable status (default 503, configurable 425).
+          F.pure(Response[F](config.unknownSubscriptionStatus))
+    }
 
   /** Serves `GET /.well-known/mcp-webhook-receiver.json` with `{"receivers": [...]}`. */
   def wellKnownRoutes[F[_]](receivers: List[String])(using F: Applicative[F]): HttpRoutes[F] =

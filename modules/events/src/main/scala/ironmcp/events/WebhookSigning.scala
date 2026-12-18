@@ -54,9 +54,13 @@ object WebhookSigning:
 
   /** Verifies a Standard Webhooks `webhook-signature` header against raw HTTP body bytes.
     *
-    * Checks that `timestampSec` is within `toleranceSec` of `nowSec` (default 300s),
-    * splits space-delimited signatures, and accepts if ANY signature matches any of `secrets`
-    * (using constant-time comparison) or passes `verifyAsymmetric` (for `"v1a,<base64>"`).
+    * Checks that `timestampSec` is within `toleranceSec` of `nowSec` (default 300s) and splits
+    * space-delimited signatures:
+    *   - When `verifyAsymmetric` is `None`, requires a valid `v1,` HMAC matching at least one secret
+    *     in `secrets` (constant-time comparison) and ignores `v1a,` tokens.
+    *   - When `verifyAsymmetric` is `Some(check)`, requires **both** a valid `v1,` HMAC (when
+    *     `secrets.nonEmpty`) **and** a valid `v1a,` asymmetric signature passing `check`, preserving
+    *     server-identity protection even if an HMAC secret leaks.
     */
   def verify(
       secrets: List[WebhookSecret],
@@ -66,7 +70,7 @@ object WebhookSigning:
       signatureHeader: String,
       nowSec: Long,
       toleranceSec: Long = EventsExtension.SignatureTimestampToleranceSeconds,
-      verifyAsymmetric: (String, Array[Byte]) => Boolean = (_, _) => false
+      verifyAsymmetric: Option[(String, Array[Byte]) => Boolean] = None
   ): Either[String, Unit] =
     val drift = math.abs(nowSec - timestampSec)
     if drift > toleranceSec then
@@ -74,20 +78,24 @@ object WebhookSigning:
     else
       val payload = signingInput(webhookId, timestampSec, rawBody)
       val tokens  = signatureHeader.trim.split("\\s+").toList.filter(_.nonEmpty)
-      val matched = tokens.exists { token =>
-        if token.startsWith("v1,") then
-          val b64 = token.stripPrefix("v1,")
-          Try(Base64.getDecoder.decode(b64)).toOption.exists { supplied =>
-            secrets.exists { secret =>
-              val expected = HmacSha256.hmac(secret.rawBytes, payload)
-              constantTimeEquals(expected, supplied)
+      val v1Valid: Boolean =
+        if secrets.isEmpty then verifyAsymmetric.isDefined
+        else
+          tokens.exists { token =>
+            token.startsWith("v1,") &&
+            Try(Base64.getDecoder.decode(token.stripPrefix("v1,"))).toOption.exists { supplied =>
+              secrets.exists { secret =>
+                val expected = HmacSha256.hmac(secret.rawBytes, payload)
+                constantTimeEquals(expected, supplied)
+              }
             }
           }
-        else if token.startsWith("v1a,") then
-          verifyAsymmetric(token.stripPrefix("v1a,"), payload)
-        else false
-      }
-      if matched then Right(()) else Left("webhook signature verification failed")
+      val v1aValid: Boolean =
+        verifyAsymmetric match
+          case None => true
+          case Some(check) =>
+            tokens.exists(token => token.startsWith("v1a,") && check(token.stripPrefix("v1a,"), payload))
+      if v1Valid && v1aValid then Right(()) else Left("webhook signature verification failed")
 
   /** Constant-time byte array comparison. */
   def constantTimeEquals(a: Array[Byte], b: Array[Byte]): Boolean =

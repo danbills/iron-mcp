@@ -527,3 +527,63 @@ class EventsServerSuite extends CatsEffectSuite:
 
       val typedErr = expectFailure(rTyped)
       assertEquals(typedErr.code, ErrorCode.Forbidden)
+
+  test("events/unsubscribe succeeds even after event type removal or access revocation, and validateArgs runs before authorize"):
+    for
+      rng   <- SecureRandom.javaSecuritySecureRandom[IO]
+      store <- WebhookStore.inMemory[IO]
+      buf   <- ReplayBuffer.inMemory[IO]()
+      dyn   <- EventSet.dynamic[IO]()
+      ev = McpEvent[OrderFilter, OrderPayload](
+             name = "order.created",
+             description = "Orders",
+             delivery = NonEmptyList.of(EventDeliveryMode.Poll, EventDeliveryMode.Webhook)
+           ).fromBuffer[IO](_ => IO.pure(buf))
+             .withAuthorize((who, _) => IO.pure(who.contains("alice")))
+      _ <- dyn.register(ev)
+      transport = new WebhookTransport[IO]:
+                    def post(url: WebhookUrl, headers: List[(String, String)], body: Array[Byte]) =
+                      IO.pure(Right(WebhookHttpResponse(200, Array.emptyByteArray)))
+                    def getWellKnown(origin: String) =
+                      IO.pure(Right(WebhookHttpResponse(404, Array.emptyByteArray)))
+      cfg = WebhookDispatcher.Config[IO](allowlist = _ => true, expirySweepIntervalMs = 0L)
+      res <- WebhookDispatcher.resource[IO](store, transport, rng, cfg).use { disp =>
+               val base = EventsServer[IO](baseMcp, dyn, webhookDispatcher = Some(disp))
+               val alice = base.forPrincipal(Some("alice"))
+               val bob   = base.forPrincipal(Some("bob"))
+               val delivery = WebhookDelivery("https://hooks.example.com/cb", secret)
+               val subParams = SubscribeEventsRequestParams(
+                 name = "order.created",
+                 delivery = delivery,
+                 _meta = validMeta,
+                 arguments = Some(JsonObject("region" -> "us".asJson))
+               )
+               val unsubParams = UnsubscribeEventsRequestParams(
+                 name = "order.created",
+                 delivery = WebhookUnsubscribeDelivery("https://hooks.example.com/cb"),
+                 _meta = validMeta,
+                 arguments = Some(JsonObject("region" -> "us".asJson))
+               )
+               for
+                 // Invalid args for unauthorized principal MUST yield InvalidParams (-32602), not Forbidden (-32024)
+                 badArgsPoll <- bob.handle(
+                                  makeRequest(
+                                    1L,
+                                    EventsMethod.Poll,
+                                    PollEventsRequestParams("order.created", validMeta, arguments = Some(JsonObject("region" -> "".asJson))).asJson
+                                  )
+                                )
+                 // Subscribe as alice, then remove event type from catalog -> alice can still unsubscribe
+                 subRes <- alice.handle(makeRequest(2L, EventsMethod.Subscribe, subParams.asJson))
+                 _      <- dyn.remove("order.created")
+                 unsub  <- alice.handle(makeRequest(3L, EventsMethod.Unsubscribe, unsubParams.asJson))
+               yield (badArgsPoll, subRes, unsub)
+             }
+      (badArgsPoll, subRes, unsub) = res
+    yield
+      assertEquals(expectFailure(badArgsPoll).code, ErrorCode.InvalidParams)
+      assert(expectSuccess(subRes).hcursor.get[String]("id").isRight)
+      assertEquals(
+        expectSuccess(unsub).as[UnsubscribeEventsResult],
+        Right(UnsubscribeEventsResult())
+      )

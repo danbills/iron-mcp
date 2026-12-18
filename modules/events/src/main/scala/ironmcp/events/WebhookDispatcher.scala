@@ -378,6 +378,10 @@ final class WebhookDispatcher[F[_]] private (
     Supervisor[F](await = true)
       .use { sup =>
         stream
+          .takeThrough {
+            case EventStreamItem.Terminated(_) => false
+            case _                             => true
+          }
           .evalMap {
             case EventStreamItem.Event(occ) =>
               registerInFlight(runtime, occ.cursor).flatMap { seq =>
@@ -770,7 +774,7 @@ object WebhookDispatcher:
       (copy(watermark = nextWatermark, entries = remaining), changed)
 
     def advanceToGap(gapCursor: Option[String]): WatermarkState =
-      copy(watermark = gapCursor)
+      copy(watermark = gapCursor, entries = Vector.empty)
 
   private[events] object WatermarkState:
     def initial(cursor: Option[String]): WatermarkState =

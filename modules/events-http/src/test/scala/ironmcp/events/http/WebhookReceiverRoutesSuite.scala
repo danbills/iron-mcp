@@ -74,6 +74,9 @@ class WebhookReceiverRoutesSuite extends CatsEffectSuite:
       respText   <- resp.as[String]
       badSig      = WebhookSigning.sign(secretWrong, whId, now, bodyBytes)
       badResp    <- app.run(signedPost(uri"/webhooks/mcp", "sub_other", whId, now, bodyBytes, badSig))
+      garbageBody = "not-valid-json{{{".getBytes(UTF_8)
+      garbageSig  = WebhookSigning.sign(secretWrong, "msg_bad_json", now, garbageBody)
+      garbageResp <- app.run(signedPost(uri"/webhooks/mcp", "sub_unknown_garbage", "msg_bad_json", now, garbageBody, garbageSig))
       gotBound   <- bound.get
       gotDeliv   <- delivered.get
       subSecrets <- lookup.secretsFor("sub_new")
@@ -84,7 +87,9 @@ class WebhookReceiverRoutesSuite extends CatsEffectSuite:
       assertEquals(gotBound, List("sub_new" -> secretB))
       assertEquals(subSecrets, List(secretB))
       assertEquals(gotDeliv, Nil)
-      assertEquals(badResp.status, Status.Unauthorized)
+      // Unbound unknown subscription ID returns retryable 503 without unauthenticated JSON parsing (no 400-vs-503 oracle)
+      assertEquals(badResp.status, Status.ServiceUnavailable)
+      assertEquals(garbageResp.status, Status.ServiceUnavailable)
 
   test("delivers valid Event, Gap, and Terminated payloads and supports custom response status"):
     for
@@ -161,21 +166,40 @@ class WebhookReceiverRoutesSuite extends CatsEffectSuite:
       parsedKey = Ed25519WebhookSigner.fromJwk(jwk).fold(msg => fail(s"fromJwk failed: $msg"), identity)
       _   = assert(Ed25519WebhookSigner.verify(parsedKey, whId, now, bodyBytes, b64))
       _   = assert(Ed25519WebhookSigner.fromJwk(jwk.add("d", Json.fromString("private"))).isLeft)
-      // Receiver route verification with Ed25519 v1a
+      // Receiver route verification with Ed25519 v1a: requires BOTH valid v1 HMAC AND valid v1a Ed25519
       lookup    <- SecretLookup.inMemory[IO]
-      _         <- lookup.bind("sub_ed", secretWrong) // symmetric secret won't match; v1a should verify!
+      _         <- lookup.bind("sub_ed", secretA)
+      _         <- lookup.addPending(secretB)
       delivered <- Ref.of[IO, Int](0)
       cfg = WebhookReceiverRoutes.Config[IO](
-              verifyAsymmetric = Ed25519WebhookSigner.asymmetricVerifier(List(parsedKey))
+              verifyAsymmetric = Some(Ed25519WebhookSigner.asymmetricVerifier(List(parsedKey)))
             )
       app  = WebhookReceiverRoutes.routes[IO](lookup, cfg)(_ => delivered.update(_ + 1)).orNotFound
-      rOk <- app.run(signedPost(uri"/webhooks/mcp", "sub_ed", whId, now, bodyBytes, sig))
-      bad  = otherSigner.sign(whId, now, bodyBytes)
-      rNo <- app.run(signedPost(uri"/webhooks/mcp", "sub_ed", whId, now, bodyBytes, bad))
+      bothSig = WebhookSigning.signAll(List(secretA), whId, now, bodyBytes, extraSignatures = List(sig))
+      rOk    <- app.run(signedPost(uri"/webhooks/mcp", "sub_ed", whId, now, bodyBytes, bothSig))
+      // v1a alone without valid v1 HMAC -> 401
+      rV1aOnly <- app.run(signedPost(uri"/webhooks/mcp", "sub_ed", whId, now, bodyBytes, sig))
+      // v1 HMAC alone without v1a (leaked HMAC secret) -> 401
+      v1Only   = WebhookSigning.sign(secretA, whId, now, bodyBytes)
+      rV1Only <- app.run(signedPost(uri"/webhooks/mcp", "sub_ed", whId, now, bodyBytes, v1Only))
+      // valid v1 + wrong v1a -> 401
+      badBoth  = WebhookSigning.signAll(List(secretA), whId, now, bodyBytes, extraSignatures = List(otherSigner.sign(whId, now, bodyBytes)))
+      rBad    <- app.run(signedPost(uri"/webhooks/mcp", "sub_ed", whId, now, bodyBytes, badBoth))
+      // Verification POST also enforces v1a when verifyAsymmetric is configured
+      verBody     = (WebhookBody.Verification("nonce_ed"): WebhookBody).asJson.noSpaces.getBytes(UTF_8)
+      verId: WebhookId = "msg_verification_ed"
+      verV1Only   = WebhookSigning.sign(secretB, verId, now, verBody)
+      verBoth     = WebhookSigning.signAll(List(secretB), verId, now, verBody, extraSignatures = List(signer.sign(verId, now, verBody)))
+      rVerNoV1a  <- app.run(signedPost(uri"/webhooks/mcp", "sub_ver_ed", verId, now, verBody, verV1Only))
+      rVerOk     <- app.run(signedPost(uri"/webhooks/mcp", "sub_ver_ed", verId, now, verBody, verBoth))
       cnt <- delivered.get
     yield
       assertEquals(rOk.status, Status.Ok)
-      assertEquals(rNo.status, Status.Unauthorized)
+      assertEquals(rV1aOnly.status, Status.Unauthorized)
+      assertEquals(rV1Only.status, Status.Unauthorized)
+      assertEquals(rBad.status, Status.Unauthorized)
+      assertEquals(rVerNoV1a.status, Status.ServiceUnavailable)
+      assertEquals(rVerOk.status, Status.Ok)
       assertEquals(cnt, 1)
 
   test("rejects replayed timestamps (>300s) and tampered bodies (including raw whitespace changes) with 401"):

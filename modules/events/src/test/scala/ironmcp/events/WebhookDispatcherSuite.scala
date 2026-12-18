@@ -622,3 +622,58 @@ class WebhookDispatcherSuite extends CatsEffectSuite:
       termPost.decodeBody match
         case WebhookBody.Terminated(err) => assertEquals(err.code, ErrorCode.Forbidden)
         case other                       => fail(s"unexpected $other")
+
+  test("WatermarkState.advanceToGap clears pre-gap entries and runSubscriptionStream stops pulling after Terminated"):
+    // 1. Pre-gap entry settling after advanceToGap MUST NOT regress watermark
+    val wm0              = WebhookDispatcher.WatermarkState.initial(Some("10"))
+    val (wm1, preGapSeq) = wm0.register(Some("11"))
+    val wmGap            = wm1.advanceToGap(Some("50"))
+    val (wmAfter, chg)   = wmGap.settle(preGapSeq)
+    assertEquals(wmAfter.watermark, Some("50"))
+    assertEquals(chg, None)
+    assertEquals(wmGap.safeCursorFor(preGapSeq), Some("50"))
+
+    // 2. Source stream that emits Terminated followed by more items MUST stop pulling after Terminated
+    for
+      rng          <- SecureRandom.javaSecuritySecureRandom[IO]
+      store        <- WebhookStore.inMemory[IO]
+      posts        <- Ref.of[IO, List[CapturedPost]](Nil)
+      wk           <- Ref.of[IO, List[String]](Nil)
+      pulledAfter  <- Ref.of[IO, Boolean](false)
+      termDelivered <- Deferred[IO, Unit]
+      tr = new WebhookTransport[IO]:
+             def post(url: WebhookUrl, headers: List[(String, String)], body: Array[Byte]) =
+               val cap = CapturedPost(url, headers.toMap, body)
+               posts.update(_ :+ cap) *>
+                 (cap.decodeBody match
+                   case WebhookBody.Terminated(_) => termDelivered.complete(()).void
+                   case _                         => IO.unit
+                 ) *>
+                 IO.pure(Right(WebhookHttpResponse(200, Array.emptyByteArray)))
+             def getWellKnown(origin: String) =
+               wk.update(_ :+ origin).as(Right(WebhookHttpResponse(404, Array.emptyByteArray)))
+
+      nonClosingStream = fs2.Stream.emit[IO, EventStreamItem](EventStreamItem.Terminated(EventsError.forbidden("done"))) ++
+        fs2.Stream.eval(pulledAfter.set(true).as(EventStreamItem.Event(makeOccurrence(99, cursor = Some("99")))))
+      ev = McpEvent[EmptyArgs, TestPayload](
+             name = "order.created",
+             description = "Orders",
+             delivery = NonEmptyList.of(EventDeliveryMode.Webhook)
+           ).build[IO](
+             webhook = Some((_, _, _, _) => IO.pure(StreamStart[IO](Some("0"), truncated = false, nonClosingStream)))
+           )
+      cfg = WebhookDispatcher.Config[IO](allowlist = _ => true, expirySweepIntervalMs = 0L)
+      res <- WebhookDispatcher.resource[IO](store, tr, rng, cfg).use { disp =>
+               for
+                 sub <- disp.subscribe("alice", ev, None, WebhookDelivery(hookUrl, secret1), None, None, TtlSpec.Default)
+                 _   <- termDelivered.get.timeout(5.seconds)
+                 _   <- IO.sleep(40.millis)
+                 pulled <- pulledAfter.get
+                 ps     <- posts.get
+               yield (sub, pulled, ps)
+             }
+      (sub, pulled, ps) = res
+    yield
+      assert(sub.isRight)
+      assert(!pulled, "dispatcher should not pull stream items after EventStreamItem.Terminated")
+      assert(!ps.exists(p => p.decodeBody.isInstanceOf[WebhookBody.Event]), s"unexpected event post after Terminated: $ps")

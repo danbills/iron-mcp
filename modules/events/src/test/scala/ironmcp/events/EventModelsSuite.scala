@@ -61,6 +61,8 @@ class EventModelsSuite extends FunSuite:
     assert(WebhookUrl.parse("https://").isLeft)
     assert(WebhookUrl.parse("https:///no-host").isLeft)
     assert(WebhookUrl.parse("https://bad host/path").isLeft)
+    assert(WebhookUrl.parse("https://user:pass@hooks.example.com/cb").isLeft)
+    assert(decode[WebhookUrl]("\"https://user:pass@hooks.example.com/cb\"").isLeft)
     assert(decode[WebhookUrl]("\"http://example.com\"").isLeft)
 
   test("WebhookSecret enforces whsec_ prefix and 24..64 decoded bytes and redacts toString"):

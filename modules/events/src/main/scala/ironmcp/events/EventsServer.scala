@@ -290,24 +290,11 @@ final class EventsServer[F[_]] private (
         case None =>
           F.pure(Left(EventsError.forbidden("webhook subscriptions require an authenticated principal")))
         case Some(caller) =>
-          provider.find(p.name).flatMap {
+          webhookDispatcher match
             case None =>
-              F.pure(Left(EventsError.notFound(Some(NotFoundKind.Event), s"event '${p.name}' not found".assume[Not[Empty]])))
-            case Some(event) =>
-              webhookDispatcher match
-                case None =>
-                  F.pure(Left(unsupportedMode(p.name, EventDeliveryMode.Webhook)))
-                case Some(dispatcher) =>
-                  if !event.supports(EventDeliveryMode.Webhook) then
-                    F.pure(Left(unsupportedMode(p.name, EventDeliveryMode.Webhook)))
-                  else
-                    val rawArgs = p.arguments.getOrElse(JsonObject.empty)
-                    authorizeAndValidate(event, rawArgs).flatMap {
-                      case Left(err) => F.pure(Left(err))
-                      case Right(_) =>
-                        dispatcher.unsubscribe(caller, p.name, p.arguments, p.delivery.url).map(_.map(_.asJson))
-                    }
-          }
+              F.pure(Left(unsupportedMode(p.name, EventDeliveryMode.Webhook)))
+            case Some(dispatcher) =>
+              dispatcher.unsubscribe(caller, p.name, p.arguments, p.delivery.url).map(_.map(_.asJson))
     }
 
   private def runPushStream(
@@ -417,19 +404,19 @@ final class EventsServer[F[_]] private (
     clamped.assume[PositiveLongC]
 
   private def authorizeAndValidate(event: McpEvent[F], rawArgs: JsonObject): F[Either[JsonRpcError, JsonObject]] =
-    event.authorize(principal, rawArgs).attempt.flatMap {
-      case Left(McpException(err)) => F.pure(Left(err))
-      case Left(other)             => F.raiseError(other)
-      case Right(false) =>
-        F.pure(Left(EventsError.forbidden(s"not authorized for event '${event.name}'".assume[Not[Empty]])))
-      case Right(true) =>
-        F.pure(
-          event.validateArgs(rawArgs).left.map { msg =>
-            val nonEmpty: NonEmptyString = if msg.isEmpty then "invalid event arguments" else msg.assume[Not[Empty]]
-            JsonRpcError(ErrorCode.InvalidParams, nonEmpty)
-          }
-        )
-    }
+    event.validateArgs(rawArgs) match
+      case Left(msg) =>
+        val nonEmpty: NonEmptyString = if msg.isEmpty then "invalid event arguments" else msg.assume[Not[Empty]]
+        F.pure(Left(JsonRpcError(ErrorCode.InvalidParams, nonEmpty)))
+      case Right(validArgs) =>
+        event.authorize(principal, validArgs).attempt.flatMap {
+          case Left(McpException(err)) => F.pure(Left(err))
+          case Left(other)             => F.raiseError(other)
+          case Right(false) =>
+            F.pure(Left(EventsError.forbidden(s"not authorized for event '${event.name}'".assume[Not[Empty]])))
+          case Right(true) =>
+            F.pure(Right(validArgs))
+        }
 
   private def withEventParams[P: Decoder](id: RequestId, params: Option[Json])(metaOf: P => RequestMeta)(
       run: P => F[Either[JsonRpcError, Json]]

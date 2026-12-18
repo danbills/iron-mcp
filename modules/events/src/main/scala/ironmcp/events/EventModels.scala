@@ -86,8 +86,8 @@ object EventDeliveryMode:
     Encoder.encodeString.contramap(_.wire)
   )
 
-/** HTTPS webhook callback URL (`^https://`). */
-type WebhookUrlC = Match["^https://[^/\\s?#]+(?:[/?#][^\\s]*)?$"]
+/** HTTPS webhook callback URL (`^https://`, no userinfo `@` in authority). */
+type WebhookUrlC = Match["^https://[^/@\\s?#]+(?:[/?#][^\\s]*)?$"]
 type WebhookUrl  = String :| WebhookUrlC
 
 object WebhookUrl:

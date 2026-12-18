@@ -43,17 +43,31 @@ class WebhookSigningSuite extends CatsEffectSuite:
     assertEquals(WebhookSigning.verify(List(secretA), msgId, ts, rawBody, header, nowSec = ts), Right(()))
     assertEquals(WebhookSigning.verify(List(secretB), msgId, ts, rawBody, header, nowSec = ts), Right(()))
 
-    // Verify v1a callback when symmetric secret does not match
-    val asymOk = WebhookSigning.verify(
-      secrets = Nil,
-      webhookId = msgId,
-      timestampSec = ts,
-      rawBody = rawBody,
-      signatureHeader = header,
-      nowSec = ts,
-      verifyAsymmetric = (sig, _) => sig == "CUSTOM_SIG"
+    // Verify v1a requires BOTH valid v1 AND valid v1a when secrets are present (AND semantics)
+    val checkAsym: (String, Array[Byte]) => Boolean = (sig, _) => sig == "CUSTOM_SIG"
+    assertEquals(
+      WebhookSigning.verify(List(secretA), msgId, ts, rawBody, header, nowSec = ts, verifyAsymmetric = Some(checkAsym)),
+      Right(())
     )
-    assertEquals(asymOk, Right(()))
+    // Leaked HMAC secret alone (no v1a) MUST fail when verifyAsymmetric is configured
+    val v1Only = WebhookSigning.sign(secretA, msgId, ts, rawBody)
+    assert(
+      WebhookSigning.verify(List(secretA), msgId, ts, rawBody, v1Only, nowSec = ts, verifyAsymmetric = Some(checkAsym)).isLeft
+    )
+    // Valid v1a alone with wrong/missing v1 MUST fail when secrets are present
+    assert(
+      WebhookSigning.verify(List(secretA), msgId, ts, rawBody, "v1a,CUSTOM_SIG", nowSec = ts, verifyAsymmetric = Some(checkAsym)).isLeft
+    )
+    // Valid v1 with wrong v1a MUST fail when verifyAsymmetric is configured
+    val badAsymHeader = s"$v1Only v1a,WRONG_SIG"
+    assert(
+      WebhookSigning.verify(List(secretA), msgId, ts, rawBody, badAsymHeader, nowSec = ts, verifyAsymmetric = Some(checkAsym)).isLeft
+    )
+    // Asymmetric-only check when secrets = Nil still works
+    assertEquals(
+      WebhookSigning.verify(Nil, msgId, ts, rawBody, header, nowSec = ts, verifyAsymmetric = Some(checkAsym)),
+      Right(())
+    )
 
   test("rejects replay timestamps outside tolerance (>300s)"):
     val rawBody = """{"type":"gap","cursor":null}""".getBytes(UTF_8)

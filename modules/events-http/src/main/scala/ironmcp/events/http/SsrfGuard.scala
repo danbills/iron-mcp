@@ -102,11 +102,13 @@ object SsrfGuard:
     cidr6(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0, 96), // IPv4-IPv6 Translation 64:ff9b::/96 (RFC 6052)
     cidr6(0x0064, 0xff9b, 1, 0, 0, 0, 0, 0, 48), // Local-Use Translation 64:ff9b:1::/48 (RFC 8215)
     cidr6(0x0100, 0, 0, 0, 0, 0, 0, 0, 64),      // Discard-Only 100::/64 (RFC 6666)
+    cidr6(0x2001, 0x0000, 0, 0, 0, 0, 0, 0, 23), // IETF Protocol Assignments 2001::/23 (RFC 2928; includes Teredo/Benchmarking/ORCHID)
     cidr6(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0, 32), // Documentation 2001:db8::/32 (RFC 3849)
     cidr6(0x2001, 0x0002, 0, 0, 0, 0, 0, 0, 48), // Benchmarking 2001:2::/48 (RFC 5180)
     cidr6(0x2001, 0x0010, 0, 0, 0, 0, 0, 0, 28), // Deprecated ORCHID 2001:10::/28 (RFC 4843)
     cidr6(0x2001, 0x0020, 0, 0, 0, 0, 0, 0, 28), // ORCHIDv2 2001:20::/28 (RFC 7343)
     cidr6(0x2001, 0x0000, 0, 0, 0, 0, 0, 0, 32), // Teredo 2001::/32 (RFC 4380)
+    cidr6(0x2002, 0x0000, 0, 0, 0, 0, 0, 0, 16), // 6to4 2002::/16 (RFC 3056; can embed private IPv4)
     cidr6(0xfc00, 0, 0, 0, 0, 0, 0, 0, 7),       // Unique-Local fc00::/7 (RFC 4193)
     cidr6(0xfe80, 0, 0, 0, 0, 0, 0, 0, 10),      // Link-Local fe80::/10 (RFC 4291)
     cidr6(0xfec0, 0, 0, 0, 0, 0, 0, 0, 10),      // Deprecated Site-Local fec0::/10
