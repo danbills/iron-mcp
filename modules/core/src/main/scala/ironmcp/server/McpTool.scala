@@ -137,7 +137,7 @@ object McpTool:
                 case None =>
                   F.pure(
                     CallToolResult.failed(
-                      s"$name: requestState failed its integrity check. Call the tool again without requestState to start over."
+                      s"$name: requestState failed its integrity check: it was altered, has expired, or was sealed for another call or caller. Call the tool again without requestState to start over."
                     )
                   )
                 case Some(state) =>

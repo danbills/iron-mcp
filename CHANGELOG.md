@@ -6,6 +6,7 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
 
 ### Breaking
 
+- **`iron-mcp-core`**: `RequestStateCodec.hmac` seals `requestState` in a new `v2` format with an expiry (`ttl`, default 15 minutes) and refuses `v1` tokens, so an interaction in flight when you upgrade starts over. It returns `RequestStateCodec.Hmac`, whose `boundTo(principal)` binds sealed states to the authenticated caller: a state sealed for one principal no longer opens for another. Before this, a sealed state could be replayed with the same tool and arguments indefinitely and by any caller.
 - **`iron-mcp-tasks`**: Aligned wire results with the `ext-tasks` `2026-07-28` schema (`schema/2026-07-28/schema.ts`):
   - `CancelTaskResult` and `UpdateTaskResult` are now empty acknowledgements `(resultType: ResultType = ResultType.Complete, _meta: Option[ResultMeta] = None)` (`{"resultType": "complete"}`), removing `taskId` and `status`.
   - `CreateTaskResult` and `GetTaskResult` now require `createdAt: Iso8601Timestamp` and `lastUpdatedAt: Iso8601Timestamp` (instead of `Option`), emit explicit `"ttlMs": null` when unlimited (`ttlMs = None`), and include optional `statusMessage` / `_meta`; `GetTaskResult` now encodes `"resultType": "complete"` and rejects non-`complete` on decode.
