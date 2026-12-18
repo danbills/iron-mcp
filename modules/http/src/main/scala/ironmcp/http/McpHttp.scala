@@ -118,9 +118,36 @@ object McpHttp:
   def routes[F[_]: Concurrent](server: ServerHandler[F], config: Config): HttpRoutes[F] =
     routesFor(config)(_ => Concurrent[F].pure(Right(server)))
 
+  /** Routes for a server with an effectful per-request `Mcp-Param-*` lookup (e.g. for dynamic catalogs). */
+  def routes[F[_]: Concurrent](
+      server: ServerHandler[F],
+      config: Config,
+      paramHeadersF: (String, Option[Json]) => F[Map[String, String]]
+  ): HttpRoutes[F] =
+    routesFor(config, paramHeadersF)(_ => Concurrent[F].pure(Right(server)))
+
   def routes[F[_]: Concurrent](server: ServerHandler[F]): HttpRoutes[F] = routes(server, Config())
 
   def routesFor[F[_]](config: Config)(serverFor: Request[F] => F[Either[Response[F], ServerHandler[F]]])(using
+      F: Concurrent[F]
+  ): HttpRoutes[F] =
+    routesForImpl(config, None)(serverFor)
+
+  /** Like [[routesFor]], with an opt-in effectful `Mcp-Param-*` header lookup merged over
+    * [[Config.paramHeaders]] for catalogs whose schemas change at runtime.
+    */
+  def routesFor[F[_]](
+      config: Config,
+      paramHeadersF: (String, Option[Json]) => F[Map[String, String]]
+  )(serverFor: Request[F] => F[Either[Response[F], ServerHandler[F]]])(using
+      F: Concurrent[F]
+  ): HttpRoutes[F] =
+    routesForImpl(config, Some(paramHeadersF))(serverFor)
+
+  private def routesForImpl[F[_]](
+      config: Config,
+      paramHeadersF: Option[(String, Option[Json]) => F[Map[String, String]]]
+  )(serverFor: Request[F] => F[Either[Response[F], ServerHandler[F]]])(using
       F: Concurrent[F]
   ): HttpRoutes[F] =
     Kleisli { (request: Request[F]) =>
@@ -129,7 +156,7 @@ object McpHttp:
         val origin = Cors.origin(request, config)
         OptionT.liftF {
           request.method match
-            case org.http4s.Method.POST => post(request, config, serverFor).map(Cors.reply(origin))
+            case org.http4s.Method.POST => post(request, config, paramHeadersF, serverFor).map(Cors.reply(origin))
             case org.http4s.Method.OPTIONS if config.cors => F.pure(Cors.preflight(request, origin))
             case _ =>
               F.pure(Response[F](Status.MethodNotAllowed).putHeaders(Header.Raw(CIString("Allow"), "POST"), protocolVersionHeader))
@@ -210,6 +237,7 @@ object McpHttp:
   private def post[F[_]](
       request: Request[F],
       config: Config,
+      paramHeadersF: Option[(String, Option[Json]) => F[Map[String, String]]],
       serverFor: Request[F] => F[Either[Response[F], ServerHandler[F]]]
   )(using F: Concurrent[F]): F[Response[F]] =
     singleHeader(request, CIString("Origin")) match
@@ -236,21 +264,23 @@ object McpHttp:
                     case Right(JsonRpcMessage.Success(_, _) | JsonRpcMessage.Failure(_, _)) =>
                       F.pure(failure(Status.BadRequest, None, ErrorCode.InvalidRequest, "a client does not send responses"))
                     case Right(notification @ JsonRpcMessage.Notification(method, params)) =>
-                      headerProblem(request, method, params, config) match
+                      checkHeaders(request, method, params, config, paramHeadersF).flatMap {
                         case Some(error) => F.pure(failure(Status.BadRequest, None, error))
                         case None =>
                           serverFor(request).flatMap {
                             case Left(response) => F.pure(withProtocolVersion(response))
                             case Right(server)  => server.handleRecovering(notification).as(accepted)
                           }
+                      }
                     case Right(message @ JsonRpcMessage.Request(id, method, params)) =>
-                      headerProblem(request, method, params, config) match
+                      checkHeaders(request, method, params, config, paramHeadersF).flatMap {
                         case Some(error) => F.pure(failure(Status.BadRequest, Some(id), error))
                         case None =>
                           serverFor(request).flatMap {
                             case Left(response) => F.pure(withProtocolVersion(response))
                             case Right(server)  => answer(server, message, request)
                           }
+                      }
               }
 
   /** Answers one validated request with `server`: plain JSON, or an SSE stream
@@ -330,12 +360,22 @@ object McpHttp:
       }
     }
 
+  private def checkHeaders[F[_]](
+      request: Request[F],
+      method: String,
+      params: Option[Json],
+      config: Config,
+      paramHeadersF: Option[(String, Option[Json]) => F[Map[String, String]]]
+  )(using F: Concurrent[F]): F[Option[JsonRpcError]] =
+    headerProblem(request, method, params) match
+      case some @ Some(_) => F.pure(some)
+      case None           => paramHeaderProblem(request, method, params, config, paramHeadersF)
+
   /** The header checks of "Server Validation", in the order the spec lists them. */
   private def headerProblem[F[_]](
       request: Request[F],
       method: String,
-      params: Option[Json],
-      config: Config
+      params: Option[Json]
   ): Option[JsonRpcError] =
     val bodyVersion  = params.flatMap(_.hcursor.downField("_meta").get[String](ReservedMeta.ProtocolVersion).toOption)
     val expectedName = McpHeaders.nameParam(method).flatMap(field => params.flatMap(_.hcursor.get[String](field).toOption))
@@ -360,7 +400,7 @@ object McpHttp:
           case SingleHeader.Single(value) if value != method =>
             Some(mismatch(s"Mcp-Method header '$value' does not match body method '$method'"))
           case SingleHeader.Single(_) =>
-            val nameProblem = (expectedName, singleHeader(request, NameHeader)) match
+            (expectedName, singleHeader(request, NameHeader)) match
               case (_, SingleHeader.Duplicate)  => Some(mismatch("duplicate Mcp-Name header"))
               case (None, SingleHeader.Missing) => None
               case (None, SingleHeader.Single(_)) =>
@@ -373,15 +413,26 @@ object McpHttp:
                   case Some(value) if value != expected =>
                     Some(mismatch(s"Mcp-Name header value '$value' does not match body value '$expected'"))
                   case Some(_) => None
-            nameProblem.orElse(paramHeaderProblem(request, method, params, config))
 
   private def paramHeaderProblem[F[_]](
       request: Request[F],
       method: String,
       params: Option[Json],
-      config: Config
+      config: Config,
+      paramHeadersF: Option[(String, Option[Json]) => F[Map[String, String]]]
+  )(using F: Concurrent[F]): F[Option[JsonRpcError]] =
+    val staticDeclared = config.paramHeaders(method, params)
+    val declaredF = paramHeadersF match
+      case None => F.pure(staticDeclared)
+      case Some(lookup) =>
+        lookup(method, params).map(dynamic => if dynamic.isEmpty then staticDeclared else staticDeclared ++ dynamic)
+    declaredF.map(validateParamHeaders(request, params, _))
+
+  private def validateParamHeaders[F[_]](
+      request: Request[F],
+      params: Option[Json],
+      declared: Map[String, String]
   ): Option[JsonRpcError] =
-    val declared = config.paramHeaders(method, params)
     if declared.isEmpty then None
     else
       val args = params.flatMap(_.hcursor.downField("arguments").as[JsonObject].toOption)

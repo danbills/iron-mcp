@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import io.circe.*
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
-import ironmcp.protocol.{CallToolResult, ContentBlock, ErrorCode, ToolName, ToolNameC}
+import ironmcp.protocol.{CallToolResult, ContentBlock, ErrorCode, ToolName, ToolNameC, WireCodec}
 
 /** Who is signed in, as the server's `whoami` tool reports it (iron-mcp-auth's
   * `SessionTools`). A View never sees a token: the host holds it, as the MCP
@@ -32,7 +32,7 @@ object ViewSession:
     */
   final case class Locked(name: String, needs: List[String], unlockWith: Option[String] = None)
   object Locked:
-    given Decoder[Locked] = io.circe.derivation.ConfiguredDecoder.derived[Locked](using viewCodecConfig)
+    given Decoder[Locked] = WireCodec.decoder[Locked]
 
   given Decoder[ViewSession] = Decoder.instance { c =>
     for
@@ -112,7 +112,9 @@ object ViewAuth:
     case McpAppViewError(_, rpc) =>
       val text = (rpc.message: String) + " " + rpc.data.fold("")(_.noSpaces)
       val lower = text.toLowerCase
-      if lower.contains("insufficient_scope") || lower.contains("403") then Outcome.MoreAccessRequired(scopesIn(text))
+      if lower.contains("insufficient_scope") then Outcome.MoreAccessRequired(scopesIn(text))
+      else if rpc.code == ErrorCode.Forbidden then Outcome.Forbidden(rpc.message)
+      else if lower.contains("403") then Outcome.MoreAccessRequired(scopesIn(text))
       else if rpc.code == ErrorCode.UrlElicitationRequired || lower.contains("invalid_token") || lower.contains("401") || lower.contains("unauthorized") then
         Outcome.SignInRequired
       else if lower.contains("forbidden") || lower.contains("not permitted") then Outcome.Forbidden(rpc.message)

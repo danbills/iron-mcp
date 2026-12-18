@@ -167,11 +167,19 @@ object Main extends IOApp:
 /** The server, logging each message's method and whether its client declared
   * MCP Apps support.
   */
-final class Logged(server: McpServer[IO]) extends ServerHandler[IO]:
+final class Logged(server: ServerHandler[IO]) extends ServerHandler[IO]:
   def handle(message: JsonRpcMessage): IO[Option[JsonRpcMessage]] = note(message) >> server.handle(message)
+
+  override def handleEmitting(message: JsonRpcMessage, emit: NotificationSink[IO]): IO[Option[JsonRpcMessage]] =
+    note(message) >> server.handleEmitting(message, emit)
 
   def handleRecovering(message: JsonRpcMessage)(using cats.ApplicativeThrow[IO]): IO[Option[JsonRpcMessage]] =
     note(message) >> server.handleRecovering(message)
+
+  override def handleEmittingRecovering(message: JsonRpcMessage, emit: NotificationSink[IO])(using
+      cats.ApplicativeThrow[IO]
+  ): IO[Option[JsonRpcMessage]] =
+    note(message) >> server.handleEmittingRecovering(message, emit)
 
   private def note(message: JsonRpcMessage): IO[Unit] = message match
     case JsonRpcMessage.Request(_, method, params) =>

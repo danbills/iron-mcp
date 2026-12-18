@@ -47,8 +47,7 @@ object TraceApp:
   ) derives JsonSchemaOf
 
   object TraceSpanView:
-    given Encoder.AsObject[TraceSpanView] =
-      Encoder.AsObject.derived[TraceSpanView].mapJsonObject(_.filter(!_._2.isNull))
+    given Encoder.AsObject[TraceSpanView] = WireCodec.encoder[TraceSpanView]
 
   final case class TraceReport(
       serviceName: String,
