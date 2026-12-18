@@ -13,7 +13,8 @@ final case class SubscriptionFilter(
     promptsListChanged: Option[Boolean] = None,
     resourcesListChanged: Option[Boolean] = None,
     resourceSubscriptions: Option[List[Uri]] = None,
-    eventsListChanged: Option[Boolean] = None
+    eventsListChanged: Option[Boolean] = None,
+    taskIds: Option[List[NonEmptyString]] = None
 ) derives WireCodec
 
 final case class SubscriptionsListenParams(

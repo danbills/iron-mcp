@@ -423,6 +423,28 @@ class ProtocolCodecsSuite extends FunSuite:
     assertEquals(omitted.asJson.hcursor.downField("eventsListChanged").focus, None)
     assertEquals(decode[SubscriptionFilter]("""{"toolsListChanged":true}"""), Right(omitted))
 
+  test("SubscriptionFilter.taskIds round-trips, omits None, and rejects empty ids"):
+    val withTasks = SubscriptionFilter(
+      toolsListChanged = Some(true),
+      taskIds = Some(List("task-1", "task-2"))
+    )
+    roundTrip(withTasks)
+    assertEquals(withTasks.asJson.hcursor.get[List[String]]("taskIds"), Right(List("task-1", "task-2")))
+
+    val meta = RequestMeta(LatestProtocolVersion, ClientCapabilities.none)
+    roundTrip(SubscriptionsListenParams(withTasks, meta))
+    roundTrip(SubscriptionsAcknowledgedParams(SubscriptionFilter(taskIds = Some(List("task-1")))))
+
+    val emptyList = SubscriptionFilter(taskIds = Some(Nil))
+    roundTrip(emptyList)
+    assertEquals(emptyList.asJson.hcursor.get[List[String]]("taskIds"), Right(Nil))
+
+    val absent = SubscriptionFilter(toolsListChanged = Some(true))
+    assertEquals(absent.asJson.hcursor.downField("taskIds").focus, None)
+    assertEquals(decode[SubscriptionFilter]("""{"toolsListChanged":true}"""), Right(absent))
+
+    assert(decode[SubscriptionFilter]("""{"taskIds":[""]}""").isLeft)
+
   test("optional _meta on sampling, elicitation, and roots round-trips and omits None (PR #3469)"):
     val meta: MetaObject = Map(
       ("example.com/trace" : MetaKey) -> Json.fromString("abc-123"),

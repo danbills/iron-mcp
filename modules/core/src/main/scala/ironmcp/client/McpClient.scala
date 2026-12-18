@@ -63,13 +63,22 @@ final class McpClient[F[_]] private (
     transport: ClientTransport[F],
     val info: Implementation,
     val handlers: InputHandlers[F],
-    ids: Ref[F, Long]
+    ids: Ref[F, Long],
+    val extensions: Map[String, JsonObject]
 )(using F: MonadThrow[F]):
 
-  val capabilities: ClientCapabilities = handlers.capabilities
+  val capabilities: ClientCapabilities =
+    handlers.capabilities.copy(extensions = Option.when(extensions.nonEmpty)(extensions))
 
   private val baseMeta: RequestMeta = RequestMeta(LatestProtocolVersion, capabilities, Some(info))
   private val meta: Json            = baseMeta.asJson
+
+  /** Returns a client sharing this client's transport and request-id counter,
+    * advertising `extra` alongside any extensions already declared (entries in
+    * `extra` override matching keys).
+    */
+  def withExtensions(extra: Map[String, JsonObject]): McpClient[F] =
+    new McpClient(transport, info, handlers, ids, extensions ++ extra)
 
   /** Sends one request; `params` gets the `_meta` envelope added, with
     * `progressToken` when the caller wants progress for it.
@@ -205,9 +214,10 @@ object McpClient:
   def apply[F[_]](
       transport: ClientTransport[F],
       info: Implementation = Implementation(name = "iron-mcp-client", version = "0.5.0"),
-      handlers: InputHandlers[F] = InputHandlers.none[F]
+      handlers: InputHandlers[F] = InputHandlers.none[F],
+      extensions: Map[String, JsonObject] = Map.empty
   )(using F: MonadThrow[F], R: Ref.Make[F]): F[McpClient[F]] =
-    Ref.of[F, Long](0L).map(ids => new McpClient(transport, info, handlers, ids))
+    Ref.of[F, Long](0L).map(ids => new McpClient(transport, info, handlers, ids, extensions))
 
   /** "When a client receives a result from a server implementing an earlier
     * protocol version (which does not include `resultType`), the client MUST
