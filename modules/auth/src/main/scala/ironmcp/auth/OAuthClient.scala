@@ -5,8 +5,8 @@ import cats.effect.{Async, Ref}
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.circe.Codec
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import ironmcp.client.McpClientError
+import ironmcp.protocol.WireCodec
 import org.http4s.*
 import org.http4s.circe.CirceEntityDecoder.*
 import org.http4s.client.Client
@@ -35,15 +35,12 @@ final case class AuthorizationServerMetadata(
     authorization_response_iss_parameter_supported: Option[Boolean] = None,
     client_id_metadata_document_supported: Option[Boolean] = None,
     authorization_grant_profiles_supported: Option[List[String]] = None
-)
+):
+  /** Whether this server advertises Workload Identity Federation (WAG). */
+  def supportsWorkloadIdentity: Boolean = WorkloadIdentity.supportsWag(this)
 
 object AuthorizationServerMetadata:
-  private given Configuration = Configuration.default.withDefaults
-  given Codec.AsObject[AuthorizationServerMetadata] =
-    Codec.AsObject.from(
-      ConfiguredDecoder.derived[AuthorizationServerMetadata],
-      ConfiguredEncoder.derived[AuthorizationServerMetadata].mapJsonObject(_.filter(!_._2.isNull))
-    )
+  given Codec.AsObject[AuthorizationServerMetadata] = WireCodec.derived
 
 /** What discovery found: the protected resource and its authorization server. */
 final case class Discovered(resource: ProtectedResourceMetadata, authorizationServer: AuthorizationServerMetadata)

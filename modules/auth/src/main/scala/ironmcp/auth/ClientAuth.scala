@@ -142,9 +142,32 @@ object OAuthEndpoint:
       extraHeaders: Headers = Headers.empty,
       dpop: Option[Dpop.Key] = None
   ): F[A] =
+    postWith(http, endpoint, auth.credentials[F](issuer, endpoint), params, extraHeaders, dpop)
+
+  /** POSTs a form to an OAuth endpoint without client credentials (for grants
+    * such as Workload Identity Federation / WAG where the workload assertion
+    * authenticates the request without a `client_id`).
+    */
+  def postUnauthenticated[F[_]: Async, A: io.circe.Decoder](
+      http: Client[F],
+      endpoint: String,
+      params: List[(String, String)],
+      extraHeaders: Headers = Headers.empty,
+      dpop: Option[Dpop.Key] = None
+  ): F[A] =
+    postWith(http, endpoint, Async[F].pure((Nil, Headers.empty)), params, extraHeaders, dpop)
+
+  private def postWith[F[_]: Async, A: io.circe.Decoder](
+      http: Client[F],
+      endpoint: String,
+      credentials: F[(List[(String, String)], Headers)],
+      params: List[(String, String)],
+      extraHeaders: Headers,
+      dpop: Option[Dpop.Key]
+  ): F[A] =
     def attempt(uri: Uri, nonce: Option[String]): F[Either[(Option[String], OAuthError), A]] =
       for
-        (fields, headers) <- auth.credentials[F](issuer, endpoint)
+        (fields, headers) <- credentials
         proof <- dpop.traverse(_.proof[F]("POST", endpoint, None, nonce))
         request = Request[F](Method.POST, uri)
           .withEntity(UrlForm((params ++ fields)*))

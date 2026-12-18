@@ -4,7 +4,7 @@ package auth
 import cats.effect.Async
 import cats.syntax.all.*
 import io.circe.*
-import io.circe.derivation.{Configuration, ConfiguredDecoder}
+import ironmcp.protocol.WireCodec
 import org.http4s.*
 import org.http4s.circe.CirceEntityDecoder.*
 import org.http4s.client.Client
@@ -31,8 +31,7 @@ final class KeycloakClient[F[_]: Async](client: Client[F], realmUri: Uri):
   )
 
   object OidcConfig:
-    private given Configuration = Configuration.default.withDefaults
-    given Decoder[OidcConfig] = ConfiguredDecoder.derived
+    given Decoder[OidcConfig] = WireCodec.decoder
 
   def discover: F[OidcConfig] =
     ResourceIdentity.requireSecure(base).leftMap(OAuthError.Insecure(_)).liftTo[F] *>

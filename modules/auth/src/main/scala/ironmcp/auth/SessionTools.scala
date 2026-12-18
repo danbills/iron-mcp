@@ -4,10 +4,9 @@ package auth
 import cats.ApplicativeThrow
 import cats.syntax.all.*
 import io.circe.{Decoder, Encoder}
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.constraint.all.*
-import ironmcp.protocol.ToolNameC
+import ironmcp.protocol.{ToolNameC, WireCodec}
 import ironmcp.schema.JsonSchemaOf
 import ironmcp.server.McpTool
 
@@ -18,12 +17,10 @@ import ironmcp.server.McpTool
   */
 object SessionTools:
 
-  private given Configuration = Configuration.default.withDefaults
-
   final case class NoArguments(@annotation.unused reserved: Option[String] = None) derives JsonSchemaOf
 
   object NoArguments:
-    given Decoder[NoArguments] = ConfiguredDecoder.derived
+    given Decoder[NoArguments] = WireCodec.decoder
 
   /** What `whoami` tells the caller about itself. Only what the caller already
     * knows or may know: no token, no signature, no other claims.
@@ -49,7 +46,7 @@ object SessionTools:
   ) derives JsonSchemaOf
 
   object Session:
-    given Encoder.AsObject[Session] = ConfiguredEncoder.derived[Session].mapJsonObject(_.filter(!_._2.isNull))
+    given Encoder.AsObject[Session] = WireCodec.encoder
 
   /** A tool the caller may not call yet, the scopes it needs, and the
     * [[unlock]] tool that asks for them.
@@ -57,12 +54,12 @@ object SessionTools:
   final case class LockedTool(name: String, needs: List[String], unlockWith: Option[String]) derives JsonSchemaOf
 
   object LockedTool:
-    given Encoder.AsObject[LockedTool] = ConfiguredEncoder.derived[LockedTool].mapJsonObject(_.filter(!_._2.isNull))
+    given Encoder.AsObject[LockedTool] = WireCodec.encoder
 
   final case class SignedOut(signedOut: Boolean, session: Option[String]) derives JsonSchemaOf
 
   object SignedOut:
-    given Encoder.AsObject[SignedOut] = ConfiguredEncoder.derived[SignedOut].mapJsonObject(_.filter(!_._2.isNull))
+    given Encoder.AsObject[SignedOut] = WireCodec.encoder
 
   /** The session of `caller` against `policy`'s tools. */
   def session(caller: Option[TokenClaims], policy: AuthPolicy): Session =

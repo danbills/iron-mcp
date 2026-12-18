@@ -4,8 +4,8 @@ package auth
 import cats.effect.{Deferred, Ref, Temporal}
 import cats.syntax.all.*
 import io.circe.*
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.circe.syntax.*
+import ironmcp.protocol.WireCodec
 import org.http4s.*
 import org.http4s.circe.CirceEntityDecoder.*
 import org.http4s.client.Client
@@ -101,12 +101,7 @@ final case class Jwk(
     }
 
 object Jwk:
-  private given Configuration = Configuration.default.withDefaults
-  given Codec.AsObject[Jwk] =
-    Codec.AsObject.from(
-      ConfiguredDecoder.derived[Jwk],
-      ConfiguredEncoder.derived[Jwk].mapJsonObject(_.filter(!_._2.isNull))
-    )
+  given Codec.AsObject[Jwk] = WireCodec.derived
 
   /** The X.509 SubjectPublicKeyInfo header in front of a raw Ed25519 key. */
   private[auth] val Ed25519Prefix: Array[Byte] =
@@ -151,12 +146,7 @@ object Jwk:
 final case class JwksKeySet(keys: List[Jwk])
 
 object JwksKeySet:
-  private given Configuration = Configuration.default.withDefaults
-  given Codec.AsObject[JwksKeySet] =
-    Codec.AsObject.from(
-      ConfiguredDecoder.derived[JwksKeySet],
-      ConfiguredEncoder.derived[JwksKeySet].mapJsonObject(_.filter(!_._2.isNull))
-    )
+  given Codec.AsObject[JwksKeySet] = WireCodec.derived
 
   /** The keys of a JWKS document that may verify signatures; the rest (an
     * encryption key, an unknown type) are dropped.

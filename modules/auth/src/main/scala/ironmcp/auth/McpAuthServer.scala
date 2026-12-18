@@ -13,8 +13,6 @@ import org.http4s.circe.*
 import org.http4s.headers.`Content-Type`
 import org.typelevel.ci.CIString
 
-import java.nio.charset.StandardCharsets.US_ASCII
-
 /** An MCP endpoint as an OAuth 2.1 resource server.
   *
   * Every request goes through the same ladder, and the first failed rung
@@ -64,6 +62,12 @@ object McpAuthServer:
 
     def resourceMetadataUrl: String = resource.metadataUrl
 
+    def withDpopNonce(nonce: DpopNonce): Config =
+      copy(dpopSettings = dpopSettings.copy(nonce = Some(nonce)))
+
+    private[auth] def dpopAlgorithms: Set[JwsAlgorithm] =
+      dpopSettings.algorithms.filter(_.isAsymmetric)
+
     def metadata: ProtectedResourceMetadata =
       ProtectedResourceMetadata(
         resource = resource.resource,
@@ -72,7 +76,7 @@ object McpAuthServer:
         bearer_methods_supported = Option.when(dpop == DpopPolicy.Allowed)(List("header")),
         resource_name = resourceName,
         resource_documentation = documentation,
-        dpop_signing_alg_values_supported = Some(dpopSettings.algorithms.map(_.name).toList.sorted),
+        dpop_signing_alg_values_supported = Some(dpopAlgorithms.map(_.name).toList.sorted),
         dpop_bound_access_tokens_required = Option.when(dpop == DpopPolicy.Required)(true)
       )
 
@@ -116,7 +120,17 @@ object McpAuthServer:
     build(validator, config, hooks, optional = false) { (req, caller) =>
       caller match
         case Some(claims) => serverFor(req, claims)
-        case None         => Async[F].pure(Left(AuthChallenge.unauthorized[F](AuthError.MissingToken, config.resourceMetadataUrl)))
+        case None =>
+          Async[F].pure(
+            Left(
+              AuthChallenge.unauthorized[F](
+                AuthError.MissingToken,
+                config.resourceMetadataUrl,
+                schemes = config.schemes,
+                dpopAlgs = config.dpopAlgorithms
+              )
+            )
+          )
     }
 
   /** Sign-in is needed only for what the policy does not mark
@@ -209,15 +223,9 @@ object McpAuthServer:
       case (Presented.Dpop(_, _), None) => F.pure(Left(AuthError.InvalidDpopProof("the token is not bound to a key")))
       case (Presented.Dpop(token, proof), Some(jkt)) =>
         F.realTime.flatMap { now =>
-          Dpop.verify(proof, req.method.name, config.resource.resource, Some(token), now.toSeconds, config.dpopSettings, replay).map {
-            case Left(e) => Left(e)
-            case Right(p) =>
-              Either.cond(
-                java.security.MessageDigest.isEqual(p.thumbprint.getBytes(US_ASCII), jkt.getBytes(US_ASCII)),
-                claims,
-                AuthError.InvalidDpopProof("the proof's key is not the token's")
-              )
-          }
+          Dpop
+            .verify(proof, req.method.name, config.resource.resource, Some(token), now.toSeconds, config.dpopSettings, replay, expectedThumbprint = Some(jkt))
+            .map(_.as(claims))
         }
 
   private def build[F[_]](validator: TokenValidator[F], config: Config, hooks: Hooks[F], optional: Boolean)(
@@ -253,50 +261,80 @@ object McpAuthServer:
 
       def scheme(caller: Option[TokenClaims]) = if caller.exists(_.boundKeyThumbprint.isDefined) then "DPoP" else "Bearer"
 
-      def refuse(error: AuthError): F[Either[Response[F], ServerHandler[F]]] =
-        record(false, error.kind, Some(error.description), None)
-          .as(
-            Left(
-              AuthChallenge.unauthorized[F](
-                error,
-                metadataUrl,
-                scope = access.fold(Set.empty[String])(_.required),
-                schemes = config.schemes,
-                dpopAlgs = config.dpopSettings.algorithms
-              )
-            )
+      def refuse(error: AuthError, caller: Option[TokenClaims] = None): F[Either[Response[F], ServerHandler[F]]] =
+        val freshNonce: F[Option[String]] = (error, config.dpopSettings.nonce) match
+          case (AuthError.UseDpopNonce(_), Some(dn)) =>
+            val binding = if dn.bindToThumbprint then caller.flatMap(_.boundKeyThumbprint) else None
+            dn.issue[F](binding).map(Some(_))
+          case _ => F.pure(None)
+        for
+          _     <- record(false, error.kind, Some(error.description), caller)
+          nonce <- freshNonce
+        yield Left(
+          AuthChallenge.unauthorized[F](
+            error,
+            metadataUrl,
+            scope = access.fold(Set.empty[String])(_.required),
+            schemes = config.schemes,
+            dpopAlgs = config.dpopAlgorithms,
+            dpopNonce = nonce
           )
+        )
 
-      val authenticated: F[Either[AuthError, Option[TokenClaims]]] =
+      val authenticated: F[Either[(AuthError, Option[TokenClaims]), Option[TokenClaims]]] =
         presented(req) match
-          case Left(error) => F.pure(Left(error))
+          case Left(error) => F.pure(Left((error, None)))
           case Right(None) => F.pure(Right(None))
           case Right(Some(p)) =>
             validator
               .validate(p.token)
               .handleError(e => Left(AuthError.KeysUnavailable(Option(e.getMessage).getOrElse(e.toString))))
               .flatMap {
-                case Right(claims) => bind(p, claims, req, config, hooks.replay).map(_.map(Some(_)))
-                case Left(error)   => F.pure(Left(error))
+                case Right(claims) => bind(p, claims, req, config, hooks.replay).map(_.bimap(e => (e, Some(claims)), Some(_)))
+                case Left(error)   => F.pure(Left((error, None)))
               }
 
       authenticated.flatMap {
-        case Left(error) => refuse(error)
+        case Left((error, caller)) => refuse(error, caller)
         case Right(None) =>
           access match
             case Some(Access.Public) if optional => record(true, "public", None, None) *> serverFor(req, None)
             case _                               => refuse(AuthError.MissingToken)
         case Right(caller @ Some(claims)) =>
+          val primary    = scheme(caller)
+          val additional = config.schemes.filterNot(_.equalsIgnoreCase(primary))
           access match
             case None =>
               record(false, "unlisted", Some(s"${target.label} is not in the policy"), caller)
-                .as(Left(AuthChallenge.forbidden[F](Set.empty, metadataUrl, scheme(caller))))
+                .as(Left(AuthChallenge.forbidden[F](Set.empty, metadataUrl, primary, config.dpopAlgorithms, additional)))
             case Some(a) if a.allows(caller) =>
               record(true, "ok", None, caller) *> serverFor(req, caller)
             case Some(a) =>
               val error = AuthError.InsufficientScope(a.required, claims.scopes)
               record(false, error.kind, Some(error.description), caller)
-                .as(Left(AuthChallenge.forbidden[F](a.required, metadataUrl, scheme(caller))))
+                .as(Left(AuthChallenge.forbidden[F](a.required, metadataUrl, primary, config.dpopAlgorithms, additional)))
       }
     }
-    metadataRoutes(config) <+> mcp
+    val mcpWithNonce: HttpRoutes[F] = config.dpopSettings.nonce.filter(_.emitOnSuccess) match
+      case None => mcp
+      case Some(dn) =>
+        cats.data.Kleisli { req =>
+          mcp.run(req).semiflatMap { resp =>
+            if !resp.status.isSuccess || resp.headers.get(Dpop.NonceHeader).isDefined then F.pure(resp)
+            else
+              presented(req) match
+                case Right(Some(Presented.Dpop(_, proof))) =>
+                  if dn.bindToThumbprint then
+                    Jwt
+                      .parse(proof)
+                      .toOption
+                      .flatMap(_.header("jwk"))
+                      .flatMap(_.as[Jwk].toOption)
+                      .flatMap(_.thumbprint.toOption) match
+                      case Some(jkt) => dn.issue[F](Some(jkt)).map(n => resp.putHeaders(Header.Raw(Dpop.NonceHeader, n)))
+                      case None      => F.pure(resp)
+                  else dn.issue[F](None).map(n => resp.putHeaders(Header.Raw(Dpop.NonceHeader, n)))
+                case _ => F.pure(resp)
+          }
+        }
+    metadataRoutes(config) <+> mcpWithNonce

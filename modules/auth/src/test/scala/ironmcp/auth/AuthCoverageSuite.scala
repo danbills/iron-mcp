@@ -31,6 +31,7 @@ class AuthCoverageSuite extends CatsEffectSuite:
       AuthError.KeysUnavailable("down"),
       AuthError.InsufficientScope(Set("a"), Set("b")),
       AuthError.InvalidDpopProof("bad"),
+      AuthError.UseDpopNonce("missing"),
       AuthError.DpopRequired
     )
     all.foreach { e =>

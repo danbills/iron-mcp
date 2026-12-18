@@ -5,12 +5,11 @@ import cats.effect.{Async, Ref, Sync}
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.circe.*
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.circe.parser.parse as parseJson
 import io.circe.syntax.*
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.constraint.all.*
-import ironmcp.protocol.ElicitAction
+import ironmcp.protocol.{ElicitAction, WireCodec}
 import ironmcp.server.{Elicit, Interaction, ToolContext}
 import org.http4s.*
 import org.http4s.headers.{Location, `Cache-Control`, `Content-Type`}
@@ -29,12 +28,7 @@ final case class StoredToken(accessToken: String, refreshToken: Option[String], 
   override def toString = s"StoredToken(***, ${refreshToken.fold("no refresh")(_ => "***")}, $expiresAt, $scopes)"
 
 object StoredToken:
-  private given Configuration = Configuration.default.withDefaults
-  given Codec.AsObject[StoredToken] =
-    Codec.AsObject.from(
-      ConfiguredDecoder.derived[StoredToken],
-      ConfiguredEncoder.derived[StoredToken].mapJsonObject(_.filter(!_._2.isNull))
-    )
+  given Codec.AsObject[StoredToken] = WireCodec.derived
 
 /** Who a stored token belongs to: an MCP user, by issuer and subject. */
 final case class Owner(issuer: String, subject: String):
