@@ -400,10 +400,21 @@ class McpAppViewSuite extends CatsEffectSuite:
       yield assertEquals(result.left.toOption, Some(ViewAuth.Outcome.MoreAccessRequired(Set("mcp:export", "mcp:read"))))
     }
 
-  test("ViewAuth.classify reads the OAuth vocabulary in relayed errors"):
+  test("ViewAuth.classify reads the OAuth vocabulary and structured ErrorCode.Forbidden (-32024) in relayed errors"):
     def err(code: Int, message: NonEmptyString) = McpAppViewError("tools/call", JsonRpcError(ErrorCode.fromInt(code), message))
     assertEquals(ViewAuth.classify(err(-32603, "401 Unauthorized")), ViewAuth.Outcome.SignInRequired)
     assertEquals(ViewAuth.classify(err(-32603, "invalid_token")), ViewAuth.Outcome.SignInRequired)
+    assertEquals(ViewAuth.classify(err(-32042, "please sign in")), ViewAuth.Outcome.SignInRequired)
+    assertEquals(ViewAuth.classify(err(-32024, "caller is not allowed")), ViewAuth.Outcome.Forbidden("caller is not allowed"))
+    assertEquals(
+      ViewAuth.classify(McpAppViewError("events/poll", JsonRpcError(ErrorCode.Forbidden, "tenant 403 denied"))),
+      ViewAuth.Outcome.Forbidden("tenant 403 denied")
+    )
+    assertEquals(
+      ViewAuth.classify(err(-32024, "Bearer error=\"insufficient_scope\", scope=\"mcp:export\"")),
+      ViewAuth.Outcome.MoreAccessRequired(Set("mcp:export"))
+    )
+    assertEquals(ViewAuth.classify(err(-32603, "not permitted")), ViewAuth.Outcome.Forbidden("not permitted"))
     assert(ViewAuth.classify(err(-32603, "disk full")).isInstanceOf[ViewAuth.Outcome.Failed])
     assertEquals(
       ViewAuth.classify(CallToolResult(List(ContentBlock.Text("'export' is not permitted for this caller")), isError = Some(true))),

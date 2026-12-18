@@ -1,7 +1,7 @@
 package ironmcp
 package tasks
 
-import cats.effect.IO
+import cats.effect.{Deferred, IO, Ref}
 import cats.effect.std.SecureRandom
 import io.circe.*
 import io.circe.syntax.*
@@ -450,3 +450,395 @@ class TaskServerSuite extends CatsEffectSuite:
       assertEquals(errorCodeOf(getExp), Some(-32602))
       assertEquals(errorCodeOf(canExp), Some(-32602))
       assertEquals(errorCodeOf(updExp), Some(-32602))
+
+  test("subscriptions/listen with taskIds streams acknowledged + live notifications/tasks until all watched tasks terminate"):
+    val listenReqId = RequestId.Num(42L)
+    val listenMeta = RequestMeta(
+      protocolVersion = LatestProtocolVersion,
+      clientCapabilities = ClientCapabilities(extensions = Some(Map(CapabilityName -> JsonObject.empty)))
+    )
+    for
+      server  <- setupServer
+      _       <- server.store.create("task-a", 50L, 60000L, IO.unit, None)
+      _       <- server.store.create("task-b", 50L, 60000L, IO.unit, None)
+      emitted <- Ref.of[IO, List[JsonRpcMessage.Notification]](Nil)
+      ackSeen <- Deferred[IO, Unit]
+      emit: NotificationSink[IO] = n =>
+        emitted.update(_ :+ n) *>
+          (if (n.method: String) == Method.SubscriptionsAcknowledged.wire then ackSeen.complete(()).void else IO.unit)
+      listenReq = JsonRpcMessage.Request(
+        id = listenReqId,
+        method = Method.SubscriptionsListen.wire.assume[Not[Empty]],
+        params = Some(
+          SubscriptionsListenParams(
+            notifications = SubscriptionFilter(taskIds = Some(List("task-a", "task-b", "task-a"))),
+            _meta = listenMeta
+          ).asJson
+        )
+      )
+      listenFiber <- server.handleEmitting(listenReq, emit).start
+      _           <- ackSeen.get.timeout(2.seconds)
+      _           <- server.store.setStatusMessage("task-a", "processing")
+      _           <- server.store.requireInput("task-a", Map("confirm" -> Json.obj("method" -> "elicitation/create".asJson)))
+      _           <- server.store.update("task-a", Map("confirm" -> Json.obj("action" -> "accept".asJson)), None)
+      _           <- server.store.complete("task-a", CallToolResult.text("done-a"))
+      _           <- server.store.cancel("task-b", None)
+      reply       <- listenFiber.joinWithNever.timeout(2.seconds)
+      notifs      <- emitted.get
+    yield
+      val res = resultOf(reply).as[SubscriptionsListenResult].fold(fail("SubscriptionsListenResult decode failed", _), identity)
+      assertEquals(res.subscriptionId, listenReqId)
+
+      assert(notifs.nonEmpty, "expected ack + task notifications")
+      assertEquals(notifs.head.method: String, Method.SubscriptionsAcknowledged.wire)
+      val ack = notifs.head.params
+        .getOrElse(fail("missing ack params"))
+        .as[SubscriptionsAcknowledgedParams]
+        .fold(fail("ack decode failed", _), identity)
+      assertEquals(ack.notifications.taskIds.map(_.map(identity[String])), Some(List("task-a", "task-b")))
+      assertEquals(ack._meta.flatMap(_.subscriptionId), Some(listenReqId))
+
+      val taskNotifs = notifs.tail
+      assert(taskNotifs.forall(n => (n.method: String) == (TaskMethod.Notification: String)))
+      // Verify no resultType on notifications/tasks wire JSON
+      taskNotifs.foreach { n =>
+        val pJson = n.params.getOrElse(fail("missing notification params"))
+        assertEquals(pJson.hcursor.downField("resultType").focus, None)
+      }
+      val decoded = taskNotifs.map(n =>
+        n.params
+          .getOrElse(fail("missing notification params"))
+          .as[TaskStatusNotificationParams]
+          .fold(fail("TaskStatusNotificationParams decode failed", _), identity)
+      )
+      assert(decoded.forall(_._meta.flatMap(_.subscriptionId).contains(listenReqId)))
+      assertEquals(
+        decoded.map(p => (p.taskId: String, p.status, p.statusMessage.map(identity[String]))),
+        List(
+          ("task-a", TaskStatus.Working, Some("processing")),
+          ("task-a", TaskStatus.InputRequired, Some("processing")),
+          ("task-a", TaskStatus.Working, Some("processing")),
+          ("task-a", TaskStatus.Completed, Some("processing")),
+          ("task-b", TaskStatus.Cancelled, None)
+        )
+      )
+      val completedText = decoded(3).result.flatMap(_.content.headOption).collect { case ContentBlock.Text(t, _, _) => t: String }
+      assertEquals(completedText, Some("done-a"))
+
+  test("subscriptions/listen emits initial state for already-terminal and already-input_required tasks without hanging"):
+    val listenMeta = RequestMeta(
+      protocolVersion = LatestProtocolVersion,
+      clientCapabilities = ClientCapabilities(extensions = Some(Map(CapabilityName -> JsonObject.empty)))
+    )
+    for
+      server <- setupServer
+      _      <- server.store.create("t-done", 50L, 60000L, IO.unit, None)
+      _      <- server.store.complete("t-done", CallToolResult.text("already finished"))
+      _      <- server.store.create("t-ask", 50L, 60000L, IO.unit, None)
+      _      <- server.store.requireInput("t-ask", Map("k" -> Json.obj()))
+
+      // Already-terminal task finishes immediately after ack + single notification
+      termNotifs <- Ref.of[IO, List[JsonRpcMessage.Notification]](Nil)
+      termReply <- server
+        .handleEmitting(
+          JsonRpcMessage.Request(
+            RequestId.Text("sub-done"),
+            Method.SubscriptionsListen.wire.assume[Not[Empty]],
+            Some(SubscriptionsListenParams(SubscriptionFilter(taskIds = Some(List("t-done"))), listenMeta).asJson)
+          ),
+          n => termNotifs.update(_ :+ n)
+        )
+        .timeout(2.seconds)
+      gotTerm <- termNotifs.get
+
+      // Already-input_required task emits current input_required, then streams completion
+      askNotifs <- Ref.of[IO, List[JsonRpcMessage.Notification]](Nil)
+      gotAskNotif <- Deferred[IO, Unit]
+      askFiber <- server
+        .handleEmitting(
+          JsonRpcMessage.Request(
+            RequestId.Text("sub-ask"),
+            Method.SubscriptionsListen.wire.assume[Not[Empty]],
+            Some(SubscriptionsListenParams(SubscriptionFilter(taskIds = Some(List("t-ask"))), listenMeta).asJson)
+          ),
+          n =>
+            askNotifs.update(_ :+ n) *>
+              (if (n.method: String) == (TaskMethod.Notification: String) then gotAskNotif.complete(()).void else IO.unit)
+        )
+        .start
+      _        <- gotAskNotif.get.timeout(2.seconds)
+      _        <- server.store.update("t-ask", Map("k" -> Json.True), None)
+      _        <- server.store.complete("t-ask", CallToolResult.text("answered"))
+      _        <- askFiber.joinWithNever.timeout(2.seconds)
+      gotAsk   <- askNotifs.get
+    yield
+      assert(resultOf(termReply).as[SubscriptionsListenResult].isRight)
+      assertEquals(gotTerm.map(_.method: String), List(Method.SubscriptionsAcknowledged.wire, TaskMethod.Notification: String))
+      val termParam = gotTerm(1).params.getOrElse(fail("missing")).as[TaskStatusNotificationParams].fold(fail("decode", _), identity)
+      assertEquals(termParam.status, TaskStatus.Completed)
+      assertEquals(termParam._meta.flatMap(_.subscriptionId), Some(RequestId.Text("sub-done")))
+
+      val askStatuses = gotAsk.tail.map(
+        _.params.getOrElse(fail("missing")).as[TaskStatusNotificationParams].fold(fail("decode", _), identity).status
+      )
+      assertEquals(askStatuses, List(TaskStatus.InputRequired, TaskStatus.Working, TaskStatus.Completed))
+
+  test("subscriptions/listen enforces owner isolation and never leaks another owner's task updates"):
+    val listenMeta = RequestMeta(
+      protocolVersion = LatestProtocolVersion,
+      clientCapabilities = ClientCapabilities(extensions = Some(Map(CapabilityName -> JsonObject.empty)))
+    )
+    for
+      base   <- setupServer
+      alice   = base.forOwner(Some("alice"))
+      bob     = base.forOwner(Some("bob"))
+      _      <- base.store.create("task-alice", 50L, 60000L, IO.unit, Some("alice"))
+      _      <- base.store.create("task-bob", 50L, 60000L, IO.unit, Some("bob"))
+      emitted <- Ref.of[IO, List[JsonRpcMessage.Notification]](Nil)
+      ackSeen <- Deferred[IO, Unit]
+      listenReq = JsonRpcMessage.Request(
+        RequestId.Num(100L),
+        Method.SubscriptionsListen.wire.assume[Not[Empty]],
+        Some(
+          SubscriptionsListenParams(
+            notifications = SubscriptionFilter(taskIds = Some(List("task-alice", "task-bob", "task-missing"))),
+            _meta = listenMeta
+          ).asJson
+        )
+      )
+      fiber <- alice
+        .handleEmitting(
+          listenReq,
+          n =>
+            emitted.update(_ :+ n) *>
+              (if (n.method: String) == Method.SubscriptionsAcknowledged.wire then ackSeen.complete(()).void else IO.unit)
+        )
+        .start
+      _ <- ackSeen.get.timeout(2.seconds)
+      // Bob's task transitions while Alice is subscribed: Alice must NEVER see them
+      _ <- base.store.setStatusMessage("task-bob", "bob secret")
+      _ <- base.store.complete("task-bob", CallToolResult.text("bob result"))
+      // Alice's task completes
+      _ <- base.store.complete("task-alice", CallToolResult.text("alice result"))
+      _ <- fiber.joinWithNever.timeout(2.seconds)
+      aliceNotifs <- emitted.get
+
+      // Bob subscribing to only Alice's task gets an ack with no taskIds and finishes immediately
+      bobNotifs <- Ref.of[IO, List[JsonRpcMessage.Notification]](Nil)
+      bobReply <- bob
+        .handleEmitting(
+          JsonRpcMessage.Request(
+            RequestId.Num(101L),
+            Method.SubscriptionsListen.wire.assume[Not[Empty]],
+            Some(SubscriptionsListenParams(SubscriptionFilter(taskIds = Some(List("task-alice"))), listenMeta).asJson)
+          ),
+          n => bobNotifs.update(_ :+ n)
+        )
+        .timeout(2.seconds)
+      gotBob <- bobNotifs.get
+    yield
+      val aliceAck = aliceNotifs.head.params
+        .getOrElse(fail("missing"))
+        .as[SubscriptionsAcknowledgedParams]
+        .fold(fail("decode", _), identity)
+      assertEquals(aliceAck.notifications.taskIds.map(_.map(identity[String])), Some(List("task-alice")))
+
+      val aliceUpdates = aliceNotifs.tail.map(
+        _.params.getOrElse(fail("missing")).as[TaskStatusNotificationParams].fold(fail("decode", _), identity)
+      )
+      assertEquals(aliceUpdates.map(_.taskId: String), List("task-alice"))
+      assertEquals(aliceUpdates.map(_.status), List(TaskStatus.Completed))
+      assert(!aliceNotifs.map(n => (n: JsonRpcMessage).asJson).asJson.noSpaces.contains("bob secret"))
+
+      assert(resultOf(bobReply).as[SubscriptionsListenResult].isRight)
+      assertEquals(gotBob.map(_.method: String), List(Method.SubscriptionsAcknowledged.wire))
+      val bobAck = gotBob.head.params
+        .getOrElse(fail("missing"))
+        .as[SubscriptionsAcknowledgedParams]
+        .fold(fail("decode", _), identity)
+      assertEquals(bobAck.notifications.taskIds, None)
+
+  test("subscriptions/listen and tasks/* require io.modelcontextprotocol/tasks (-32021) and non-task listen delegates cleanly"):
+    val plainMeta = RequestMeta(
+      protocolVersion = LatestProtocolVersion,
+      clientCapabilities = ClientCapabilities()
+    )
+    def errorOf(reply: Option[JsonRpcMessage]): JsonRpcError = reply match
+      case Some(JsonRpcMessage.Failure(_, err)) => err
+      case other                                => fail(s"expected Failure, got $other")
+
+    val subProvider = new SubscriptionProvider[IO]:
+      def listen(params: SubscriptionsListenParams): IO[SubscriptionsListenResult] =
+        IO.pure(SubscriptionsListenResult(RequestId.Text("underlying-sub")))
+
+    for
+      random <- SecureRandom.javaSecuritySecureRandom[IO]
+      store  <- TaskStore.inMemory[IO]()
+      _      <- store.create("t-cap", 50L, 60000L, IO.unit, None)
+      base = McpServer[IO](info = serverInfo, subscriptions = Some(subProvider))
+      server = TaskServer[IO](base, store, random)
+
+      // subscriptions/listen WITH taskIds without tasks capability -> -32021
+      noCapListen <- server.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(1L),
+          Method.SubscriptionsListen.wire.assume[Not[Empty]],
+          Some(SubscriptionsListenParams(SubscriptionFilter(taskIds = Some(List("t-cap"))), plainMeta).asJson)
+        )
+      )
+      // subscriptions/listen WITHOUT taskIds (or empty taskIds) -> delegates to underlying without requiring tasks capability
+      plainListen <- server.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(2L),
+          Method.SubscriptionsListen.wire.assume[Not[Empty]],
+          Some(SubscriptionsListenParams(SubscriptionFilter(toolsListChanged = Some(true)), plainMeta).asJson)
+        )
+      )
+      emptyTaskIdsListen <- server.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(3L),
+          Method.SubscriptionsListen.wire.assume[Not[Empty]],
+          Some(SubscriptionsListenParams(SubscriptionFilter(taskIds = Some(Nil)), plainMeta).asJson)
+        )
+      )
+      // tasks/get, tasks/cancel, tasks/update without tasks capability -> -32021
+      noCapGet <- server.handle(
+        JsonRpcMessage.Request(RequestId.Num(4L), TaskMethod.Get, Some(Json.obj("taskId" -> "t-cap".asJson, "_meta" -> baseMeta)))
+      )
+      noCapCancel <- server.handle(
+        JsonRpcMessage.Request(RequestId.Num(5L), TaskMethod.Cancel, Some(Json.obj("taskId" -> "t-cap".asJson, "_meta" -> baseMeta)))
+      )
+      noCapUpdate <- server.handle(
+        JsonRpcMessage.Request(RequestId.Num(6L), TaskMethod.Update, Some(Json.obj("taskId" -> "t-cap".asJson, "_meta" -> baseMeta)))
+      )
+    yield
+      val listenErr = errorOf(noCapListen)
+      assertEquals(listenErr.code, ErrorCode.MissingRequiredClientCapability)
+      assert(
+        listenErr.data.exists(
+          _.hcursor.downField("requiredCapabilities").downField("extensions").downField(CapabilityName).succeeded
+        )
+      )
+      assertEquals(
+        resultOf(plainListen).as[SubscriptionsListenResult].map(_.subscriptionId),
+        Right(RequestId.Text("underlying-sub"))
+      )
+      assertEquals(
+        resultOf(emptyTaskIdsListen).as[SubscriptionsListenResult].map(_.subscriptionId),
+        Right(RequestId.Text("underlying-sub"))
+      )
+      assertEquals(errorOf(noCapGet).code, ErrorCode.MissingRequiredClientCapability)
+      assertEquals(errorOf(noCapCancel).code, ErrorCode.MissingRequiredClientCapability)
+      assertEquals(errorOf(noCapUpdate).code, ErrorCode.MissingRequiredClientCapability)
+
+  test("subscriptions/listen composes with an underlying streaming handler and augments its acknowledged notification"):
+    val listenMeta = RequestMeta(
+      protocolVersion = LatestProtocolVersion,
+      clientCapabilities = ClientCapabilities(extensions = Some(Map(CapabilityName -> JsonObject.empty)))
+    )
+    for
+      random      <- SecureRandom.javaSecuritySecureRandom[IO]
+      store       <- TaskStore.inMemory[IO]()
+      _           <- store.create("t-comp", 50L, 60000L, IO.unit, None)
+      doneGate    <- Deferred[IO, Unit]
+      ackReceived <- Deferred[IO, Unit]
+      taskDone    <- Deferred[IO, Unit]
+      underlyingStreaming = new ServerHandler[IO]:
+        def handle(message: JsonRpcMessage): IO[Option[JsonRpcMessage]] = IO.pure(None)
+        override def handleEmitting(message: JsonRpcMessage, emit: NotificationSink[IO]): IO[Option[JsonRpcMessage]] =
+          message match
+            case JsonRpcMessage.Request(id, m, _) if (m: String) == Method.SubscriptionsListen.wire =>
+              val ack = new JsonRpcMessage.Notification(
+                Method.SubscriptionsAcknowledged.wire.assume[Not[Empty]],
+                Some(SubscriptionsAcknowledgedParams(SubscriptionFilter(toolsListChanged = Some(true))).asJson)
+              )
+              emit(ack) *> doneGate.get.as(Some(JsonRpcMessage.Success(id, SubscriptionsListenResult(id).asJson)))
+            case _ => IO.pure(None)
+        def handleRecovering(message: JsonRpcMessage)(using cats.ApplicativeThrow[IO]): IO[Option[JsonRpcMessage]] = handle(message)
+
+      server  = TaskServer[IO](underlyingStreaming, store, random)
+      emitted <- Ref.of[IO, List[JsonRpcMessage.Notification]](Nil)
+      fiber <- server
+        .handleEmitting(
+          JsonRpcMessage.Request(
+            RequestId.Num(77L),
+            Method.SubscriptionsListen.wire.assume[Not[Empty]],
+            Some(
+              SubscriptionsListenParams(
+                SubscriptionFilter(toolsListChanged = Some(true), taskIds = Some(List("t-comp"))),
+                listenMeta
+              ).asJson
+            )
+          ),
+          n =>
+            emitted.update(_ :+ n) *>
+              (if (n.method: String) == Method.SubscriptionsAcknowledged.wire then ackReceived.complete(()).void
+               else if (n.method: String) == (TaskMethod.Notification: String) then taskDone.complete(()).void
+               else IO.unit)
+        )
+        .start
+      _      <- ackReceived.get.timeout(2.seconds)
+      _      <- store.complete("t-comp", CallToolResult.text("composed"))
+      _      <- taskDone.get.timeout(2.seconds)
+      _      <- doneGate.complete(())
+      reply  <- fiber.joinWithNever.timeout(2.seconds)
+      notifs <- emitted.get
+    yield
+      assert(resultOf(reply).as[SubscriptionsListenResult].isRight)
+      assertEquals(notifs.map(_.method: String), List(Method.SubscriptionsAcknowledged.wire, TaskMethod.Notification: String))
+      val ack = notifs.head.params.getOrElse(fail("missing")).as[SubscriptionsAcknowledgedParams].fold(fail("decode", _), identity)
+      assertEquals(ack.notifications.toolsListChanged, Some(true))
+      assertEquals(ack.notifications.taskIds.map(_.map(identity[String])), Some(List("t-comp")))
+
+  test("TaskServer.forOwner and TaskServer.withUnderlying share store and configuration cleanly"):
+    val scopedTool = McpTool[SlowReportArgs]("scoped_only", "Only on scoped underlying.") { args =>
+      IO.pure(s"Scoped: ${args.seconds}")
+    }
+    for
+      base <- setupServer
+      scopedUnderlying = McpServer[IO](
+        info = Implementation("scoped-server", "2.0.0"),
+        tools = Some(ToolSet.of(slowReportTool, scopedTool))
+      )
+      aliceServer = base.forOwner(Some("alice")).withUnderlying(scopedUnderlying)
+      bobServer   = base.forOwner(Some("bob"))
+
+      // Configuration & store are shared
+      _ = assert(aliceServer.store eq base.store)
+      _ = assert(bobServer.store eq base.store)
+      _ = assertEquals(aliceServer.taskTools, base.taskTools)
+      _ = assertEquals(aliceServer.defaultPollIntervalMs, base.defaultPollIntervalMs)
+      _ = assertEquals(aliceServer.defaultTtlMs, base.defaultTtlMs)
+      _ = assertEquals(aliceServer.owner, Some("alice"))
+      _ = assertEquals(bobServer.owner, Some("bob"))
+
+      // Underlying was replaced on aliceServer (serves scoped_only), while bobServer keeps original underlying
+      aliceToolsRes <- aliceServer.handle(
+        JsonRpcMessage.Request(RequestId.Num(1L), Method.ToolsList.wire.assume[Not[Empty]], Some(Json.obj("_meta" -> baseMeta)))
+      )
+      bobToolsRes <- bobServer.handle(
+        JsonRpcMessage.Request(RequestId.Num(2L), Method.ToolsList.wire.assume[Not[Empty]], Some(Json.obj("_meta" -> baseMeta)))
+      )
+
+      // Task created by aliceServer is owned by alice, visible to aliceServer, invisible to bobServer
+      createRes <- aliceServer.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(3L),
+          "tools/call",
+          Some(Json.obj("name" -> "generate_report".asJson, "arguments" -> Json.obj("seconds" -> 0.asJson), "_meta" -> tasksMeta))
+        )
+      )
+      taskId = taskIdOf(createRes)
+      aliceGet <- aliceServer.handle(
+        JsonRpcMessage.Request(RequestId.Num(4L), TaskMethod.Get, Some(Json.obj("taskId" -> taskId.asJson, "_meta" -> tasksMeta)))
+      )
+      bobGet <- bobServer.handle(
+        JsonRpcMessage.Request(RequestId.Num(5L), TaskMethod.Get, Some(Json.obj("taskId" -> taskId.asJson, "_meta" -> tasksMeta)))
+      )
+    yield
+      val aliceToolNames = resultOf(aliceToolsRes).as[ListToolsResult].fold(fail("decode", _), _.tools.map(_.name: String))
+      val bobToolNames   = resultOf(bobToolsRes).as[ListToolsResult].fold(fail("decode", _), _.tools.map(_.name: String))
+      assert(aliceToolNames.contains("scoped_only"))
+      assert(!bobToolNames.contains("scoped_only"))
+      assert(aliceGet.exists(_.isInstanceOf[JsonRpcMessage.Success]))
+      assert(bobGet.exists(_.isInstanceOf[JsonRpcMessage.Failure]))

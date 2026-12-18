@@ -38,13 +38,25 @@ final class TasksClient[F[_]: {Temporal, MonadThrow}] (
     ids: Ref[F, Long]
 ):
 
-  private val tasksCapabilities: ClientCapabilities =
+  val capabilities: ClientCapabilities =
     client.capabilities.copy(
-      extensions = Some(client.capabilities.extensions.getOrElse(Map.empty) + (CapabilityName -> JsonObject.empty))
+      extensions = Some(client.capabilities.extensions.getOrElse(Map.empty) + ((CapabilityName: String) -> JsonObject.empty))
     )
 
   private val metaJson: Json =
-    RequestMeta(LatestProtocolVersion, tasksCapabilities, Some(info)).asJson
+    RequestMeta(LatestProtocolVersion, capabilities, Some(info)).asJson
+
+  /** Returns a client sharing this client's transport and request-id counter,
+    * advertising `extra` alongside `io.modelcontextprotocol/tasks` and any
+    * extensions already declared on [[client]].
+    */
+  def withExtensions(extra: Map[String, JsonObject]): TasksClient[F] =
+    new TasksClient[F](
+      client.withExtensions(extra + ((CapabilityName: String) -> JsonObject.empty)),
+      transport,
+      info,
+      ids
+    )
 
   /** Sends a request with `io.modelcontextprotocol/tasks` capability declared in `_meta`. */
   def request[R: Decoder](method: String, params: JsonObject = JsonObject.empty): F[R] =
@@ -87,16 +99,16 @@ final class TasksClient[F[_]: {Temporal, MonadThrow}] (
 
   /** Polls the status of an ongoing task. */
   def getTask(taskId: String): F[GetTaskResult] =
-    request[GetTaskResult]("tasks/get", JsonObject("taskId" -> taskId.asJson))
+    request[GetTaskResult](TaskMethod.Get, JsonObject("taskId" -> taskId.asJson))
 
   /** Requests cooperative cancellation of a background task. */
   def cancelTask(taskId: String): F[CancelTaskResult] =
-    request[CancelTaskResult]("tasks/cancel", JsonObject("taskId" -> taskId.asJson))
+    request[CancelTaskResult](TaskMethod.Cancel, JsonObject("taskId" -> taskId.asJson))
 
   /** Supplies mid-flight input responses for a task in `input_required` state. */
   def updateTask(taskId: String, inputResponses: Map[String, Json] = Map.empty): F[UpdateTaskResult] =
     request[UpdateTaskResult](
-      "tasks/update",
+      TaskMethod.Update,
       JsonObject("taskId" -> taskId.asJson, "inputResponses" -> inputResponses.asJson)
     )
 
@@ -162,12 +174,29 @@ final class TasksClient[F[_]: {Temporal, MonadThrow}] (
 
 object TasksClient:
 
+  private val tasksExtension: Map[String, JsonObject] =
+    Map((CapabilityName: String) -> JsonObject.empty)
+
   def apply[F[_]: {Temporal, MonadThrow}](
       transport: ClientTransport[F],
       info: Implementation = Implementation(name = "iron-mcp-tasks-client", version = "1.0.0"),
-      handlers: InputHandlers[F] = InputHandlers.none[F]
+      handlers: InputHandlers[F] = InputHandlers.none[F],
+      extensions: Map[String, JsonObject] = Map.empty
   ): F[TasksClient[F]] =
     for
-      client <- McpClient[F](transport, info, handlers)
-      ids <- Ref.of[F, Long](0L)
+      client <- McpClient[F](transport, info, handlers, extensions).map(_.withExtensions(tasksExtension))
+      ids    <- Ref.of[F, Long](0L)
     yield new TasksClient[F](client, transport, info, ids)
+
+  /** Wraps an existing [[McpClient]] (e.g. one that already advertises other
+    * extensions such as `io.modelcontextprotocol/events`), merging
+    * `io.modelcontextprotocol/tasks` via [[McpClient.withExtensions]] without
+    * overwriting existing extensions.
+    */
+  def fromClient[F[_]: {Temporal, MonadThrow}](
+      client: McpClient[F],
+      transport: ClientTransport[F]
+  ): F[TasksClient[F]] =
+    Ref.of[F, Long](0L).map { ids =>
+      new TasksClient[F](client.withExtensions(tasksExtension), transport, client.info, ids)
+    }

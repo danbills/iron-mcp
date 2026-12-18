@@ -11,10 +11,13 @@ import org.http4s.client.Client
 import org.typelevel.ci.CIString
 
 import java.net.URI
+import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.{US_ASCII, UTF_8}
 import java.security.spec.ECGenParameterSpec
 import java.security.{KeyPair, KeyPairGenerator, MessageDigest, SecureRandom}
 import java.util.Base64
+import javax.crypto.{Cipher, SecretKey}
+import javax.crypto.spec.{GCMParameterSpec, SecretKeySpec}
 import scala.concurrent.duration.*
 
 /** Whether this resource server takes DPoP-bound tokens (RFC 9449).
@@ -32,6 +35,128 @@ enum DpopPolicy:
 
   /** Only DPoP-bound tokens, each with a valid proof. */
   case Required
+
+/** Stateless server-provided DPoP nonces (RFC 9449 §9, `ext-auth` DPoP profile).
+  *
+  * Each nonce is an opaque URL-safe string sealing the server's issue timestamp
+  * with AES-256-GCM (and optional associated-data binding, such as a key
+  * thumbprint or client identifier). Zero server-side state is kept: any replica
+  * sharing the 32-byte key can issue and verify nonces within `maxAge`.
+  *
+  * @param maxAge           how long an issued nonce remains valid
+  * @param clockSkew        tolerance for slightly ahead timestamps across replicas
+  * @param emitOnSuccess    when `true`, [[McpAuthServer]] also includes a fresh
+  *                         `DPoP-Nonce` header on successful DPoP responses so
+  *                         clients can refresh their cached nonce proactively
+  * @param bindToThumbprint when `true`, [[McpAuthServer]] binds each issued nonce
+  *                         to the token's DPoP key thumbprint (`cnf.jkt`) via AEAD
+  *                         associated data
+  */
+final class DpopNonce private (
+    key: SecretKey,
+    val maxAge: FiniteDuration,
+    val clockSkew: FiniteDuration,
+    val emitOnSuccess: Boolean,
+    val bindToThumbprint: Boolean
+):
+  /** Issues a fresh opaque URL-safe nonce sealed at `nowSeconds`. */
+  def issueAt(nowSeconds: Long, binding: Option[String] = None): String =
+    val iv = new Array[Byte](DpopNonce.IvBytes)
+    DpopNonce.random.nextBytes(iv)
+    val plain = ByteBuffer.allocate(DpopNonce.PlainBytes).putLong(nowSeconds).array()
+    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+    cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(DpopNonce.TagBits, iv))
+    cipher.updateAAD(DpopNonce.aad(binding))
+    val ciphertext = cipher.doFinal(plain)
+    val out = ByteBuffer.allocate(DpopNonce.SealedBytes).put(DpopNonce.Version).put(iv).put(ciphertext).array()
+    Base64.getUrlEncoder.withoutPadding.encodeToString(out)
+
+  /** Issues a fresh opaque URL-safe nonce using the effect clock. */
+  def issue[F[_]: Sync](binding: Option[String] = None): F[String] =
+    Sync[F].realTime.flatMap(now => Sync[F].delay(issueAt(now.toSeconds, binding)))
+
+  /** Decrypts and validates `nonce` against `nowSeconds` and `binding`.
+    * Returns the sealed issue timestamp (epoch seconds) on success.
+    */
+  def verifyAt(nonce: String, nowSeconds: Long, binding: Option[String] = None): Either[String, Long] =
+    if nonce.isEmpty || nonce.length > DpopNonce.MaxNonceChars || !DpopNonce.isBase64Url(nonce) then Left("malformed nonce")
+    else
+      val decoded = Either.catchNonFatal(Base64.getUrlDecoder.decode(nonce)).leftMap(_ => "malformed nonce")
+      decoded.flatMap { bytes =>
+        if bytes.length != DpopNonce.SealedBytes || bytes(0) != DpopNonce.Version then Left("invalid nonce")
+        else
+          Either
+            .catchNonFatal {
+              val iv = bytes.slice(1, 1 + DpopNonce.IvBytes)
+              val ct = bytes.drop(1 + DpopNonce.IvBytes)
+              val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+              cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(DpopNonce.TagBits, iv))
+              cipher.updateAAD(DpopNonce.aad(binding))
+              ByteBuffer.wrap(cipher.doFinal(ct)).getLong
+            }
+            .leftMap(_ => "invalid nonce")
+            .flatMap { issuedAt =>
+              if issuedAt > nowSeconds + clockSkew.toSeconds then Left("nonce timestamp is in the future")
+              else if issuedAt < nowSeconds - maxAge.toSeconds then Left("nonce has expired")
+              else Right(issuedAt)
+            }
+      }
+
+  /** Validates `nonce` using the effect clock. */
+  def verify[F[_]: Sync](nonce: String, binding: Option[String] = None): F[Either[String, Long]] =
+    Sync[F].realTime.flatMap(now => Sync[F].delay(verifyAt(nonce, now.toSeconds, binding)))
+
+object DpopNonce:
+  private val Version: Byte              = 1
+  private val IvBytes: Int               = 12
+  private val TagBits: Int               = 128
+  private val TagBytes: Int              = TagBits / 8
+  private val PlainBytes: Int            = 8
+  private val SealedBytes: Int           = 1 + IvBytes + PlainBytes + TagBytes
+  private val MaxNonceChars: Int         = 256
+  private val DomainUnbound: Array[Byte] = "iron-mcp-dpop-nonce.v1\u0000".getBytes(UTF_8)
+  private val DomainBoundPrefix: String  = "iron-mcp-dpop-nonce.v1\u0001"
+  private val random                     = new SecureRandom()
+
+  private def aad(binding: Option[String]): Array[Byte] =
+    binding.fold(DomainUnbound)(b => (DomainBoundPrefix + b).getBytes(UTF_8))
+
+  private def isBase64Url(s: String): Boolean =
+    var i = 0
+    while i < s.length do
+      val c = s(i)
+      val ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+      if !ok then return false
+      i += 1
+    true
+
+  /** Creates a stateless AEAD nonce issuer/validator from a 32-byte AES-256 key. */
+  def fromKey(
+      key: Array[Byte],
+      maxAge: FiniteDuration = 5.minutes,
+      clockSkew: FiniteDuration = 30.seconds,
+      emitOnSuccess: Boolean = false,
+      bindToThumbprint: Boolean = false
+  ): Either[String, DpopNonce] =
+    for
+      _ <- Either.cond(key.length == 32, (), "the DPoP nonce key must be 32 bytes (AES-256)")
+      _ <- Either.cond(maxAge > Duration.Zero, (), "maxAge must be positive")
+      _ <- Either.cond(clockSkew >= Duration.Zero, (), "clockSkew must be non-negative")
+    yield new DpopNonce(new SecretKeySpec(key.clone(), "AES"), maxAge, clockSkew, emitOnSuccess, bindToThumbprint)
+
+  /** Generates a random 32-byte AES-256 key for a single-instance server or tests. */
+  def generate[F[_]: Sync](
+      maxAge: FiniteDuration = 5.minutes,
+      clockSkew: FiniteDuration = 30.seconds,
+      emitOnSuccess: Boolean = false,
+      bindToThumbprint: Boolean = false
+  ): F[DpopNonce] =
+    Sync[F].delay {
+      val raw = new Array[Byte](32)
+      random.nextBytes(raw)
+      fromKey(raw, maxAge, clockSkew, emitOnSuccess, bindToThumbprint)
+        .fold(e => throw new IllegalArgumentException(e), identity)
+    }
 
 /** Remembers the proofs already used, so each is good once. */
 trait ReplayCache[F[_]]:
@@ -76,7 +201,12 @@ object Dpop:
       /** How old a proof may be; also how long its `jti` is remembered. */
       window: FiniteDuration = 2.minutes,
       clockSkew: FiniteDuration = 30.seconds,
-      maxProofBytes: Int = 4096
+      maxProofBytes: Int = 4096,
+      /** Optional server-provided DPoP nonce issuer/validator (RFC 9449 §9).
+        * When set, proofs must carry a valid, unexpired `nonce` claim; missing,
+        * expired, or invalid nonces fail with [[AuthError.UseDpopNonce]].
+        */
+      nonce: Option[DpopNonce] = None
   )
 
   /** What a checked proof says. */
@@ -107,7 +237,15 @@ object Dpop:
     * @param htu         the URL the client was sending to (the resource's public URL)
     * @param accessToken the token it accompanies, for `ath`
     */
-  def check(proof: String, htm: String, htu: String, accessToken: Option[String], now: Long, settings: Settings): Either[AuthError, Proof] =
+  def check(
+      proof: String,
+      htm: String,
+      htu: String,
+      accessToken: Option[String],
+      now: Long,
+      settings: Settings,
+      expectedThumbprint: Option[String] = None
+  ): Either[AuthError, Proof] =
     def bad(reason: String) = AuthError.InvalidDpopProof(reason)
     for
       parts <- Jwt.parse(proof, settings.maxProofBytes).leftMap(e => bad(e.description))
@@ -119,6 +257,13 @@ object Dpop:
       _     <- Either.cond(key.fits(alg), (), bad("the jwk does not fit the algorithm"))
       _     <- Jwt.verify(parts, key.key, Set(alg)).leftMap(_ => bad("the signature does not verify"))
       thumb <- jwk.thumbprint.leftMap(bad)
+      _ <- expectedThumbprint.traverse_ { jkt =>
+        Either.cond(
+          MessageDigest.isEqual(thumb.getBytes(US_ASCII), jkt.getBytes(US_ASCII)),
+          (),
+          bad("the proof's key is not the token's")
+        )
+      }
       c      = parts.payload.hcursor
       jti   <- c.get[String]("jti").leftMap(_ => bad("no jti")).filterOrElse(j => j.nonEmpty && j.length <= 256, bad("jti is empty or too long"))
       m     <- c.get[String]("htm").leftMap(_ => bad("no htm"))
@@ -135,6 +280,12 @@ object Dpop:
           Either.cond(MessageDigest.isEqual(ath.getBytes(UTF_8), tokenHash(token).getBytes(UTF_8)), (), bad("ath does not match the token"))
         }
       }
+      _ <- settings.nonce.traverse_ { dn =>
+        val binding = Option.when(dn.bindToThumbprint)(thumb)
+        c.get[String]("nonce")
+          .leftMap(_ => AuthError.UseDpopNonce("missing nonce"))
+          .flatMap(n => dn.verifyAt(n, now, binding).leftMap(AuthError.UseDpopNonce(_)))
+      }
     yield Proof(thumb, jti, iat)
 
   /** [[check]], then refuses a proof already used. */
@@ -145,9 +296,10 @@ object Dpop:
       accessToken: Option[String],
       now: Long,
       settings: Settings,
-      replay: ReplayCache[F]
+      replay: ReplayCache[F],
+      expectedThumbprint: Option[String] = None
   ): F[Either[AuthError, Proof]] =
-    check(proof, htm, htu, accessToken, now, settings) match
+    check(proof, htm, htu, accessToken, now, settings, expectedThumbprint) match
       case Left(e) => e.asLeft[Proof].pure[F]
       case Right(p) =>
         replay

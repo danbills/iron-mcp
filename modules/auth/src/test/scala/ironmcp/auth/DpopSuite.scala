@@ -1,7 +1,7 @@
 package ironmcp
 package auth
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import io.circe.{Decoder, Json, JsonObject, parser}
 import io.circe.syntax.*
 import io.github.iltotore.iron.autoRefine
@@ -13,6 +13,8 @@ import org.http4s.*
 import org.http4s.client.Client
 import org.http4s.implicits.*
 import org.typelevel.ci.CIString
+
+import scala.concurrent.duration.*
 
 class DpopSuite extends CatsEffectSuite:
   import AuthFixtures.*
@@ -227,3 +229,162 @@ class DpopSuite extends CatsEffectSuite:
           "c.localhost"    -> None
         )
       )
+
+  test("DpopNonce validates key/config, seals URL-safe timestamps, and rejects expired, future, tampered, or mismatched bindings"):
+    val rawKey = Array.tabulate[Byte](32)(i => (i * 7 + 3).toByte)
+    assert(DpopNonce.fromKey(new Array[Byte](16)).isLeft, "non-32-byte key rejected")
+    assert(DpopNonce.fromKey(rawKey, maxAge = 0.seconds).isLeft, "non-positive maxAge rejected")
+    assert(DpopNonce.fromKey(rawKey, clockSkew = -(1.second)).isLeft, "negative clockSkew rejected")
+
+    val keyCopy = rawKey.clone()
+    val dn = DpopNonce.fromKey(keyCopy, maxAge = 60.seconds, clockSkew = 10.seconds).fold(e => fail(e), identity)
+    // Mutating caller's array after construction must not alter the sealed key.
+    java.util.Arrays.fill(keyCopy, 0.toByte)
+
+    val t0 = 1_700_000_000L
+    val n1 = dn.issueAt(t0)
+    val n2 = dn.issueAt(t0)
+    assertNotEquals(n1, n2, "each issued nonce uses a fresh IV")
+    assert(n1.forall(c => c.isLetterOrDigit || c == '-' || c == '_'), s"nonce must be URL-safe: $n1")
+
+    assertEquals(dn.verifyAt(n1, t0), Right(t0))
+    assertEquals(dn.verifyAt(n1, t0 + 60), Right(t0))
+    assert(dn.verifyAt(n1, t0 + 61).isLeft, "expired nonce rejected")
+    assertEquals(dn.verifyAt(n1, t0 - 10), Right(t0))
+    assert(dn.verifyAt(n1, t0 - 11).isLeft, "future nonce beyond skew rejected")
+
+    // Tampered character / wrong key / malformed strings rejected.
+    val flipped = (if n1.head == 'A' then "B" else "A") + n1.tail
+    assert(dn.verifyAt(flipped, t0).isLeft, "tampered nonce rejected")
+    assert(dn.verifyAt("", t0).isLeft)
+    assert(dn.verifyAt(n1 + "=", t0).isLeft, "padded base64 rejected")
+    val otherKey = DpopNonce.fromKey(Array.fill[Byte](32)(9.toByte)).fold(e => fail(e), identity)
+    assert(otherKey.verifyAt(n1, t0).isLeft, "nonce from different key rejected")
+
+    // Optional binding (AEAD AAD) isolates bound and unbound nonces.
+    val boundNonce = dn.issueAt(t0, binding = Some("jkt-alice"))
+    assertEquals(dn.verifyAt(boundNonce, t0, binding = Some("jkt-alice")), Right(t0))
+    assert(dn.verifyAt(boundNonce, t0, binding = Some("jkt-bob")).isLeft, "mismatched binding rejected")
+    assert(dn.verifyAt(boundNonce, t0, binding = None).isLeft, "bound nonce rejected when unbound expected")
+    assert(dn.verifyAt(n1, t0, binding = Some("jkt-alice")).isLeft, "unbound nonce rejected when bound expected")
+
+  test("Dpop.check enforces DpopNonce and reports UseDpopNonce for missing/expired/tampered nonces"):
+    for
+      dn     <- DpopNonce.generate[IO](maxAge = 30.seconds, clockSkew = 5.seconds)
+      cfg     = Dpop.Settings(nonce = Some(dn))
+      t       = now
+      goodN   = dn.issueAt(t)
+      oldN    = dn.issueAt(t - 120)
+      noN    <- key.proof[IO]("POST", htu, Some("tok"), nonce = None)
+      okP    <- key.proof[IO]("POST", htu, Some("tok"), nonce = Some(goodN))
+      oldP   <- key.proof[IO]("POST", htu, Some("tok"), nonce = Some(oldN))
+      badP   <- key.proof[IO]("POST", htu, Some("tok"), nonce = Some("tampered-nonce"))
+    yield
+      assertEquals(Dpop.check(okP, "POST", htu, Some("tok"), t, cfg).map(_.thumbprint), Right(key.thumbprint))
+      assertEquals(Dpop.check(noN, "POST", htu, Some("tok"), t, cfg).left.map(_.code), Left("use_dpop_nonce"))
+      assertEquals(Dpop.check(oldP, "POST", htu, Some("tok"), t, cfg).left.map(_.code), Left("use_dpop_nonce"))
+      assertEquals(Dpop.check(badP, "POST", htu, Some("tok"), t, cfg).left.map(_.code), Left("use_dpop_nonce"))
+      // Wrong key thumbprint fails with invalid_dpop_proof, NOT use_dpop_nonce.
+      assertEquals(
+        Dpop.check(noN, "POST", htu, Some("tok"), t, cfg, expectedThumbprint = Some("different-jkt")).left.map(_.code),
+        Left("invalid_dpop_proof")
+      )
+
+  test("McpAuthServer with stateless DpopNonce challenges 401 use_dpop_nonce + DPoP-Nonce and accepts retry"):
+    for
+      dn     <- DpopNonce.generate[IO](maxAge = 60.seconds, emitOnSuccess = true)
+      events <- Ref.of[IO, List[AuthEvent]](Nil)
+      cfg     = McpAuthServer.Config(resource, List(issuer), AuthPolicy.fromTools(tool), dpop = DpopPolicy.Allowed).withDpopNonce(dn)
+      app     = McpAuthServer
+                  .routes(
+                    McpServer[IO](Implementation("s", "1"), tools = Some(ToolSet.of(tool))),
+                    hsValidator,
+                    cfg,
+                    McpAuthServer.Hooks.audited[IO](ev => events.update(_ :+ ev))
+                  )
+                  .orNotFound
+      tok     = bound(key)
+      p1     <- key.proof[IO]("POST", htu, Some(tok))
+      r1     <- app.run(request("DPoP", tok).putHeaders(Header.Raw(Dpop.HeaderName, p1)))
+      nonce1  = r1.headers.get(Dpop.NonceHeader).map(_.head.value).getOrElse(fail("missing DPoP-Nonce header"))
+      p2     <- key.proof[IO]("POST", htu, Some(tok), nonce = Some(nonce1))
+      r2     <- app.run(request("DPoP", tok).putHeaders(Header.Raw(Dpop.HeaderName, p2)))
+      pBad   <- key.proof[IO]("POST", htu, Some(tok), nonce = Some("forged"))
+      rBad   <- app.run(request("DPoP", tok).putHeaders(Header.Raw(Dpop.HeaderName, pBad)))
+      audit  <- events.get
+    yield
+      assertEquals(r1.status, Status.Unauthorized)
+      val cs1 = AuthChallenge.parse(r1.headers.get(AuthChallenge.HeaderName).toList.flatMap(_.toList.map(_.value)))
+      assertEquals(cs1.map(_.scheme), List("Bearer", "DPoP"))
+      // Bearer challenge carries resource_metadata & scope, NOT error="use_dpop_nonce" or algs.
+      assertEquals(cs1(0).error, None)
+      assertEquals(cs1(0).param("resource_metadata"), Some(resource.metadataUrl))
+      assertEquals(cs1(0).scopes, Set("mcp:read"))
+      assertEquals(cs1(0).param("algs"), None)
+      // DPoP challenge carries error="use_dpop_nonce", algs, scope, and resource_metadata.
+      assertEquals(cs1(1).error, Some("use_dpop_nonce"))
+      assertEquals(cs1(1).param("resource_metadata"), Some(resource.metadataUrl))
+      assertEquals(cs1(1).scopes, Set("mcp:read"))
+      assert(cs1(1).param("algs").exists(_.contains("ES256")))
+
+      assertEquals(r2.status, Status.Ok)
+      val nonceOnSuccess = r2.headers.get(Dpop.NonceHeader).map(_.head.value)
+      assert(nonceOnSuccess.isDefined, "emitOnSuccess should emit a fresh DPoP-Nonce header on 200 OK")
+
+      assertEquals(rBad.status, Status.Unauthorized)
+      assert(rBad.headers.get(Dpop.NonceHeader).isDefined, "tampered nonce gets a fresh DPoP-Nonce")
+
+      assertEquals(audit.map(_.reason), List("use_dpop_nonce", "ok", "use_dpop_nonce"))
+      assert(audit.forall(_.jkt.contains(key.thumbprint)))
+
+  test("Dpop.client seamlessly completes stateless DpopNonce handshake and thumbprint-bound nonces"):
+    for
+      dn     <- DpopNonce.generate[IO](maxAge = 60.seconds, emitOnSuccess = true, bindToThumbprint = true)
+      cfg     = McpAuthServer.Config(resource, List(issuer), AuthPolicy.fromTools(tool), dpop = DpopPolicy.Required).withDpopNonce(dn)
+      app     = McpAuthServer.routes(McpServer[IO](Implementation("s", "1"), tools = Some(ToolSet.of(tool))), hsValidator, cfg).orNotFound
+      client <- Dpop.client[IO](Client.fromHttpApp(app), key)
+      tok     = bound(key)
+      s1     <- client.run(request("DPoP", tok)).use(r => IO.pure(r.status))
+      s2     <- client.run(request("DPoP", tok)).use(r => IO.pure(r.status))
+      // A nonce issued for another key's thumbprint is rejected even when unexpired.
+      other  <- Dpop.Key.generate[IO]
+      otherN  = dn.issueAt(now, binding = Some(other.thumbprint))
+      wrongP <- key.proof[IO]("POST", htu, Some(tok), nonce = Some(otherN))
+      sWrong <- app.run(request("DPoP", tok).putHeaders(Header.Raw(Dpop.HeaderName, wrongP))).map(_.status)
+    yield
+      assertEquals(s1, Status.Ok)
+      assertEquals(s2, Status.Ok)
+      assertEquals(sWrong, Status.Unauthorized)
+
+  test("403 insufficient_scope repeats resource_metadata and scope on dual challenges and includes algs on DPoP"):
+    val exported = McpTool[NoArgs]("export", "Exports.")(_ => IO.pure("csv")).requires("mcp:read", "mcp:export")
+    val pol      = AuthPolicy.fromTools(tool, exported)
+    val reqApp = McpAuthServer
+      .routes(McpServer[IO](Implementation("s", "1"), tools = Some(ToolSet.of(tool, exported))), hsValidator, McpAuthServer.Config(resource, List(issuer), pol, dpop = DpopPolicy.Required))
+      .orNotFound
+    val allowApp = McpAuthServer
+      .routes(McpServer[IO](Implementation("s", "1"), tools = Some(ToolSet.of(tool, exported))), hsValidator, McpAuthServer.Config(resource, List(issuer), pol, dpop = DpopPolicy.Allowed))
+      .orNotFound
+    for
+      http   <- Dpop.client[IO](Client.fromHttpApp(reqApp), key)
+      rReq   <- http.run(mcp("tools/call", Some("export"), authorization = Some(s"DPoP ${bound(key)}")).withUri(uri"http://localhost:5309/mcp")).use(IO.pure)
+      rAllow <- allowApp.run(mcp("tools/call", Some("export"), token = Some(hs(claims(scope = "mcp:read")))).withUri(uri"http://localhost:5309/mcp"))
+    yield
+      assertEquals(rReq.status, Status.Forbidden)
+      val cReq = AuthChallenge.parse(rReq.headers.get(AuthChallenge.HeaderName).toList.flatMap(_.toList.map(_.value)))
+      assertEquals(cReq.map(_.scheme), List("DPoP"))
+      assertEquals(cReq.head.error, Some("insufficient_scope"))
+      assertEquals(cReq.head.scopes, Set("mcp:read", "mcp:export"))
+      assertEquals(cReq.head.param("resource_metadata"), Some(resource.metadataUrl))
+      assert(cReq.head.param("algs").exists(_.contains("ES256")))
+
+      assertEquals(rAllow.status, Status.Forbidden)
+      val cAllow = AuthChallenge.parse(rAllow.headers.get(AuthChallenge.HeaderName).toList.flatMap(_.toList.map(_.value)))
+      assertEquals(cAllow.map(_.scheme), List("Bearer", "DPoP"))
+      assertEquals(cAllow(0).scopes, Set("mcp:read", "mcp:export"))
+      assertEquals(cAllow(0).param("resource_metadata"), Some(resource.metadataUrl))
+      assertEquals(cAllow(0).param("algs"), None)
+      assertEquals(cAllow(1).error, Some("insufficient_scope"))
+      assertEquals(cAllow(1).scopes, Set("mcp:read", "mcp:export"))
+      assertEquals(cAllow(1).param("resource_metadata"), Some(resource.metadataUrl))
+      assert(cAllow(1).param("algs").exists(_.contains("ES256")))

@@ -2,7 +2,7 @@ package ironmcp
 package tasks
 
 import cats.{Applicative, ApplicativeThrow}
-import cats.effect.{Concurrent, Deferred, Temporal}
+import cats.effect.{Concurrent, Deferred, Ref, Temporal}
 import cats.effect.std.SecureRandom
 import cats.syntax.all.*
 import io.circe.*
@@ -49,6 +49,39 @@ final class TaskServer[F[_]: {Temporal, ApplicativeThrow}] (
 
   private val hook: OnUnhandled[F] = onUnhandled.getOrElse(OnUnhandled.noop[F])
 
+  /** Returns a lightweight per-request view bound to `newOwner`, sharing this server's
+    * store, randomness, task tools, input tools, timing defaults, and unhandled hook.
+    */
+  def forOwner(newOwner: Option[String]): TaskServer[F] =
+    new TaskServer[F](
+      underlying = underlying,
+      store = store,
+      random = random,
+      taskTools = taskTools,
+      defaultPollIntervalMs = defaultPollIntervalMs,
+      defaultTtlMs = defaultTtlMs,
+      owner = newOwner,
+      onUnhandled = onUnhandled,
+      inputTools = inputTools
+    )
+
+  /** Returns a lightweight per-request view wrapping `newUnderlying` (e.g. a caller-scoped
+    * `McpServer`), sharing this server's store, randomness, task tools, input tools, timing
+    * defaults, owner, and unhandled hook.
+    */
+  def withUnderlying(newUnderlying: ServerHandler[F]): TaskServer[F] =
+    new TaskServer[F](
+      underlying = newUnderlying,
+      store = store,
+      random = random,
+      taskTools = taskTools,
+      defaultPollIntervalMs = defaultPollIntervalMs,
+      defaultTtlMs = defaultTtlMs,
+      owner = owner,
+      onUnhandled = onUnhandled,
+      inputTools = inputTools
+    )
+
   def handle(message: JsonRpcMessage): F[Option[JsonRpcMessage]] =
     handleEmitting(message, _ => Applicative[F].unit)
 
@@ -58,15 +91,18 @@ final class TaskServer[F[_]: {Temporal, ApplicativeThrow}] (
     */
   override def handleEmitting(message: JsonRpcMessage, emit: NotificationSink[F]): F[Option[JsonRpcMessage]] = message match
     case req @ JsonRpcMessage.Request(id, method, params) =>
-      method match
-        case "tasks/get" =>
+      (method: String) match
+        case m if m == (TaskMethod.Get: String) =>
           handleGetTask(id, params)
 
-        case "tasks/cancel" =>
+        case m if m == (TaskMethod.Cancel: String) =>
           handleCancelTask(id, params)
 
-        case "tasks/update" =>
+        case m if m == (TaskMethod.Update: String) =>
           handleUpdateTask(id, params)
+
+        case m if m == Method.SubscriptionsListen.wire =>
+          handleSubscriptionsListen(req, emit)
 
         case "tools/call" =>
           handleToolsCall(req, emit)
@@ -108,7 +144,139 @@ final class TaskServer[F[_]: {Temporal, ApplicativeThrow}] (
       case Right((meta, p)) =>
         McpServer.checkVersion(meta) match
           case Left(error) => Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(id), error)))
-          case Right(_)    => run(p)
+          case Right(_) =>
+            if !hasTasksCapability(params) then
+              Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(id), TaskServer.missingTasksCapabilityError)))
+            else run(p)
+
+  private def handleSubscriptionsListen(
+      req: JsonRpcMessage.Request,
+      emit: NotificationSink[F]
+  ): F[Option[JsonRpcMessage]] =
+    val raw = req.params.getOrElse(Json.obj())
+    raw.as[SubscriptionsListenParams] match
+      case Left(failure) =>
+        Temporal[F].pure(Some(invalidParams(req.id, failure)))
+      case Right(p) =>
+        McpServer.checkVersion(p._meta) match
+          case Left(err) =>
+            Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(req.id), err)))
+          case Right(_) =>
+            val requestedIds = p.notifications.taskIds.getOrElse(Nil).distinct
+            if requestedIds.isEmpty then
+              underlying.handleEmitting(req, emit)
+            else if !hasTasksCapability(req.params) then
+              Temporal[F].pure(Some(JsonRpcMessage.Failure(Some(req.id), TaskServer.missingTasksCapabilityError)))
+            else
+              runTaskStatusListen(req, requestedIds, emit)
+
+  private def runTaskStatusListen(
+      req: JsonRpcMessage.Request,
+      requestedIds: List[NonEmptyString],
+      emit: NotificationSink[F]
+  ): F[Option[JsonRpcMessage]] =
+    val subMeta = Some(NotificationMeta(subscriptionId = Some(req.id)))
+
+    def taskNotification(params: TaskStatusNotificationParams): JsonRpcMessage.Notification =
+      JsonRpcMessage.Notification(TaskMethod.Notification, Some(params.asJson))
+
+    store.subscribeTransitions.use { transitions =>
+      for
+        // Authorize requested taskIds AFTER registering the transition subscription so no transition is missed.
+        checked <- requestedIds.traverse(id => store.get(id, owner).map(_.map(id -> _)))
+        authorized = checked.flatten
+        ackedIds   = authorized.map(_._1)
+        initialEmits = authorized.collect {
+          case (_, snap) if snap.status.isTerminal || snap.status == TaskStatus.InputRequired =>
+            TaskStatusNotificationParams.fromGetTaskResult(snap, subMeta)
+        }
+        initialSnapshots: Map[String, (TaskStatus, Iso8601Timestamp, Option[String])] = authorized.collect {
+          case (id, snap) if !snap.status.isTerminal =>
+            (id: String) -> (snap.status, snap.lastUpdatedAt, snap.statusMessage.map(identity[String]))
+        }.toMap
+        activeRef <- Ref.of[F, Map[String, (TaskStatus, Iso8601Timestamp, Option[String])]](initialSnapshots)
+        ackedRef  <- Ref.of[F, Boolean](false)
+        ackGate   <- Deferred[F, Unit]
+
+        defaultAckNotif = new JsonRpcMessage.Notification(
+          Method.SubscriptionsAcknowledged.wire.assume[Not[Empty]],
+          Some(
+            SubscriptionsAcknowledgedParams(
+              notifications = SubscriptionFilter(taskIds = Option.when(ackedIds.nonEmpty)(ackedIds)),
+              _meta = subMeta
+            ).asJson
+          )
+        )
+
+        interceptEmit: NotificationSink[F] = n =>
+          if (n.method: String) == Method.SubscriptionsAcknowledged.wire then
+            val augmented = n.copy(params = TaskServer.setAcknowledgedTaskIds(n.params, ackedIds))
+            emit(augmented) *> ackedRef.set(true) *> ackGate.complete(()).void
+          else emit(n)
+
+        streamTaskUpdates: F[Unit] =
+          ackGate.get *>
+            initialEmits.traverse_(p => emit(taskNotification(p))) *>
+            activeRef.get.flatMap { initialActive =>
+              if initialActive.isEmpty then Temporal[F].unit
+              else
+                transitions
+                  .evalMap { rec =>
+                    if !rec.visibleTo(owner) then Temporal[F].pure((None: Option[TaskStatusNotificationParams], false))
+                    else
+                      val recTs  = Iso8601Timestamp.fromEpochMillis(rec.lastUpdatedAt)
+                      val recMsg = rec.statusMessage.filter(_.nonEmpty)
+                      activeRef.modify { active =>
+                        active.get(rec.taskId) match
+                          case None =>
+                            (active, (None, active.isEmpty))
+                          case Some((prevStatus, prevTs, prevMsg)) =>
+                            val duplicate =
+                              rec.status == prevStatus && recTs == prevTs && recMsg == prevMsg
+                            if duplicate then (active, (None, active.isEmpty))
+                            else
+                              val nextActive =
+                                if rec.status.isTerminal then active - rec.taskId
+                                else active.updated(rec.taskId, (rec.status, recTs, recMsg))
+                              (nextActive, (Some(rec.toStatusNotification(Some(req.id))), nextActive.isEmpty))
+                      }
+                  }
+                  .evalTap { case (maybeNotif, _) =>
+                    maybeNotif.traverse_(p => emit(taskNotification(p)))
+                  }
+                  .takeWhile { case (_, allDone) => !allDone }
+                  .compile
+                  .drain
+            }
+
+        result <- Temporal[F].bracketCase(Concurrent[F].start(streamTaskUpdates)) { taskFiber =>
+          underlying.handleEmitting(req, interceptEmit).flatMap {
+            case Some(JsonRpcMessage.Failure(_, err)) if err.code == ErrorCode.MethodNotFound =>
+              // Underlying server has no SubscriptionProvider; TaskServer owns the stream.
+              emit(defaultAckNotif) *>
+                ackGate.complete(()).void *>
+                taskFiber.joinWithNever.as(
+                  Some(JsonRpcMessage.Success(req.id, SubscriptionsListenResult(req.id).asJson))
+                )
+            case Some(success @ JsonRpcMessage.Success(_, _)) =>
+              ackedRef.get.flatMap {
+                case true =>
+                  // Underlying ran its own acknowledged stream and finished.
+                  taskFiber.cancel.as(Some(success))
+                case false =>
+                  // Underlying answered immediately without emitting acknowledged.
+                  emit(defaultAckNotif) *>
+                    ackGate.complete(()).void *>
+                    taskFiber.joinWithNever.as(Some(success))
+              }
+            case other =>
+              taskFiber.cancel.as(other)
+          }
+        } { (taskFiber, _) =>
+          taskFiber.cancel
+        }
+      yield result
+    }
 
   private def handleGetTask(id: RequestId, params: Option[Json]): F[Option[JsonRpcMessage]] =
     withTaskParams[GetTaskParams](id, params) { p =>
@@ -249,6 +417,33 @@ final class TaskServer[F[_]: {Temporal, ApplicativeThrow}] (
     }
 
 object TaskServer:
+
+  private val missingTasksCapabilityError: JsonRpcError =
+    JsonRpcError(
+      ErrorCode.MissingRequiredClientCapability,
+      "Missing required client capability",
+      Some(
+        Json.obj(
+          "requiredCapabilities" -> Json.obj(
+            "extensions" -> Json.obj(
+              (CapabilityName: String) -> Json.obj()
+            )
+          )
+        )
+      )
+    )
+
+  private def setAcknowledgedTaskIds(params: Option[Json], ackedIds: List[NonEmptyString]): Option[Json] =
+    params.map { json =>
+      json.hcursor
+        .downField("notifications")
+        .withFocus(_.mapObject { obj =>
+          if ackedIds.nonEmpty then obj.add("taskIds", Json.arr(ackedIds.map(id => Json.fromString(id))*))
+          else obj.remove("taskIds")
+        })
+        .top
+        .getOrElse(json)
+    }
 
   def apply[F[_]: {Temporal, ApplicativeThrow}](
       underlying: ServerHandler[F],

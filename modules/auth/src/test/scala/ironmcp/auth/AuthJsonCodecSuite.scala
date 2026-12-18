@@ -114,3 +114,22 @@ class AuthJsonCodecSuite extends FunSuite:
     assertNoNullValues(jwkJson, "Jwk")
     assertEquals(objectOf(jwkJson).keys.toSet, Set("kty", "crv", "x"))
     assertEquals(parser.decode[Jwk](jwkJson.noSpaces), Right(jwk))
+
+    val jwks = JwksKeySet(List(jwk))
+    val jwksJson = jwks.asJson
+    assertNoNullValues(jwksJson, "JwksKeySet")
+    assertEquals(parser.decode[JwksKeySet](jwksJson.noSpaces), Right(jwks))
+
+    val wagAs = AuthorizationServerMetadata(
+      issuer = "https://as.example",
+      token_endpoint = "https://as.example/token",
+      grant_types_supported = Some(List(WorkloadIdentity.GrantType)),
+      authorization_grant_profiles_supported = Some(List(WorkloadIdentity.GrantProfile))
+    )
+    val wagJson = wagAs.asJson
+    assertNoNullValues(wagJson, "AuthorizationServerMetadata(WAG)")
+    assertEquals(
+      objectOf(wagJson).keys.toSet,
+      Set("issuer", "token_endpoint", "grant_types_supported", "authorization_grant_profiles_supported")
+    )
+    assertEquals(parser.decode[AuthorizationServerMetadata](wagJson.noSpaces), Right(wagAs))

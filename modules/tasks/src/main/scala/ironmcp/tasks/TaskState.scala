@@ -6,7 +6,17 @@ import io.circe.derivation.{Configuration, ConfiguredEncoder}
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.constraint.all.*
 import ironmcp.eventlog.{EventJournal, Evolve, JournalFailed}
-import ironmcp.protocol.{CacheTtlMsC, CallToolParams, CallToolResult, Iso8601Timestamp, JsonRpcError, PositiveLongC, WireCodec}
+import ironmcp.protocol.{
+  CacheTtlMsC,
+  CallToolParams,
+  CallToolResult,
+  Iso8601Timestamp,
+  JsonRpcError,
+  NotificationMeta,
+  PositiveLongC,
+  RequestId,
+  WireCodec
+}
 import ironmcp.tasks.TaskModels.*
 
 /** Answers a `tasks/update` brought for the requests keyed `asked`, which the task has not taken yet. */
@@ -56,6 +66,12 @@ final case class TaskRecord(
       error = error,
       inputRequests = inputRequests,
       statusMessage = statusMessage.flatMap(_.refineOption[Not[Empty]])
+    )
+
+  def toStatusNotification(subscriptionId: Option[RequestId] = None): TaskStatusNotificationParams =
+    TaskStatusNotificationParams.fromGetTaskResult(
+      toGetResult,
+      subscriptionId.map(id => NotificationMeta(subscriptionId = Some(id)))
     )
 
 object TaskRecord:

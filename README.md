@@ -197,7 +197,7 @@ written in Scala and will not decode off the wire.
 
 ```scala
 type MetaKey   = String :| MetaKeyC
-type ToolName  = String :| Match["^[a-zA-Z0-9_-]{1,128}$"]
+type ToolName  = String :| Match["^[a-zA-Z0-9_.-]{1,128}$"]
 type MetaObject = Map[MetaKey, Json]
 ```
 
@@ -240,8 +240,8 @@ the model can read and correct it. An Iron violation lands there too:
 | `ToolSet[F]` | `Applicative` |
 | `McpTool[A](...) { handler }` | `ApplicativeThrow`: a handler that fails becomes an `isError` result naming the tool |
 | `Stdio.serve`, `StdioClient.spawn` | `Async` (blocking stdin/stdout, a child process) |
-| `Stdio.pipe`, `McpClient` | `MonadThrow` (+ `Ref.Make` for the client's request ids) |
-| `ClientTransport.lines` | `Concurrent` (matching replies to requests) |
+| `McpClient` | `MonadThrow` (+ `Ref.Make` for the client's request ids) |
+| `Stdio.pipe`, `ClientTransport.lines` | `Concurrent` (concurrent request fibers / matching replies to requests) |
 
 `McpTool[Greet](...)` infers `F` from the handler, so `IO` callers write the same
 code as before, and the tests run whole servers in plain `Either[Throwable, *]`.
@@ -278,24 +278,35 @@ derivation cannot express the shape:
 | `ResourceContents` | `text` xor `blob`, never both |
 | `CompletionReference` | `ref/prompt` vs `ref/resource` |
 
-`Wire.encode` applies `deepDropNullValues`: MCP distinguishes an absent optional
-from a null one, and several hosts reject `null` where they expect omission.
+Protocol models derive `WireCodec` (shallow `None` omission plus Scala default
+values on decode): absent optional fields are omitted rather than written as
+`null`, while intentional `null` values inside user payloads (`arguments`,
+`structuredContent`, `_meta`, skill `frontmatter`) and JSON-RPC `Failure(None, _)`
+(`"id": null`) survive intact.
 
 ## Layout
 
 | Path | Role |
 |---|---|
 | `protocol/Refined.scala` | Iron aliases lifted from the spec |
-| `protocol/JsonRpc.scala` | envelope, request ids, the nine error codes |
+| `protocol/JsonRpc.scala` | envelope, request ids, the 15 error codes |
 | `protocol/Meta.scala` | the `_meta` envelope; `protocolVersion` + `clientCapabilities` required |
 | `protocol/{Tools,Resources,Prompts,Completion,Discover,Subscriptions,Notifications}.scala` | the full server surface |
 | `server/Providers.scala` | one trait per capability, polymorphic in `F` |
 | `server/McpServer.scala` | dispatch, version checks, capability derivation |
 | `server/McpTool.scala`, `server/Interaction.scala` | typed tools; `McpTool.interactive`, `Elicit`, `RequestStateCodec` |
 | `transport/{Wire,Stdio}.scala` | newline-delimited JSON-RPC on stdin/stdout |
-| `client/McpClient.scala` | the client: typed calls, `callToolGathering`, `InputHandlers` |
+| `client/McpClient.scala` | the client: typed calls, `callToolGathering`, `InputHandlers`, multi-extension capabilities |
 | `client/{ClientTransport,StdioClient}.scala` | in-process, stdio framing, child processes |
 | `modules/http` (`iron-mcp-http`) | Streamable HTTP on http4s ember, server and client, JVM-only |
+| `modules/auth` (`iron-mcp-auth`) | OAuth 2.1 resource server, DPoP (with stateless `DpopNonce`), CIMD draft-03, enterprise ID-JAG & WAG client, JVM-only |
+| `modules/otel`, `modules/otel-auth` | OpenTelemetry GenAI semantic conventions & auth audit metrics, JVM-only |
+| `modules/eventlog` (`iron-mcp-eventlog`) | cross-built event-sourced log and file journal |
+| `modules/tasks` (`iron-mcp-tasks`) | Tasks extension (`io.modelcontextprotocol/tasks`, `2026-07-28`), JVM + Native |
+| `modules/events`, `modules/events-http` | Events extension (`io.modelcontextprotocol/events`, SEP-3415) + SSRF-safe webhooks and Streamable HTTP headers |
+| `modules/skills` (`iron-mcp-skills`) | Skills extension (`io.modelcontextprotocol/skills`, SEP-2640), static & dynamic skills + `resources/directory/read`, JVM + Native |
+| `modules/server-card` (`iron-mcp-server-card`) | MCP Server Cards (`io.modelcontextprotocol/server-card`, SEP-2127) and `/.well-known/ai-catalog.json`, JVM-only |
+| `modules/apps`, `modules/apps-view` | MCP Apps (`io.modelcontextprotocol/ui`, `ext-apps` v2.2.0), server (JVM + Native) + Scala.js View |
 
 ### Streamable HTTP
 
@@ -317,10 +328,23 @@ request, which is how an access token's claims reach the tools.
 
 ### Skills over MCP
 
-Publish static Agent Skills with the optional `iron-mcp-skills` module on JVM
-and Scala Native. Register directories at startup, then serve their manifests
-through `skills/list` and `skills/get` and their files through `resources/read`.
-See the [Skills guide](docs/out/mcp-skills.md).
+Publish static or dynamic Agent Skills with the optional `iron-mcp-skills`
+module on JVM and Scala Native. Register directories at startup or attach
+`DynamicSkill`s, then serve manifests through `skills/list` and `skills/get`,
+directories through `resources/directory/read`, and files through
+`resources/read`. See the [Skills guide](docs/out/mcp-skills.md).
+
+### Events and Server Cards
+
+- **Events** (`iron-mcp-events` on JVM + Native, plus `iron-mcp-events-http` on
+  the JVM): typed `McpEvent` definitions, `DynamicEventSet`, `ReplayBuffer`,
+  polling/streaming (`events/poll`, `events/stream`), and SSRF-hardened
+  Standard Webhooks (`v1` HMAC-SHA256 and `v1a` Ed25519). See
+  [docs/out/events.md](docs/out/events.md).
+- **Server Cards** (`iron-mcp-server-card`, JVM-only): pre-connection metadata
+  at `<mcpPath>/server-card` and `/.well-known/ai-catalog.json` (SEP-2127),
+  with `ETag`/`304`, CORS, and `ServerCardClient`. See
+  [docs/out/server-card.md](docs/out/server-card.md).
 
 ### MCP Apps
 
@@ -402,7 +426,7 @@ sbt "demoNative/mcpb"         # the native binary as an MCP Bundle (.mcpb)
 echo '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{
   "io.modelcontextprotocol/protocolVersion":"2026-07-28",
   "io.modelcontextprotocol/clientCapabilities":{}}}}' \
-| ./target/out/native0.5/scala-3.9.0/iron-mcp-demo/native/ironmcp.demo.Main
+| ./target/out/native0.5/scala-3.10.1/iron-mcp-demo/native/ironmcp.demo.Main
 ```
 
 The Native binary is ~17 MB and answers `server/discover` in about 44 ms
@@ -416,8 +440,8 @@ packing, it runs the binary with `tools/list` and fails the build if the
 manifest's tools differ. To check the result:
 
 ```bash
-npx @anthropic-ai/mcpb@2.1.2 validate target/out/native0.5/scala-3.9.0/iron-mcp-demo/mcpb/manifest.json
-npx @anthropic-ai/mcpb@2.1.2 info target/out/native0.5/scala-3.9.0/iron-mcp-demo/iron-mcp-demo-<version>.mcpb
+npx @anthropic-ai/mcpb@2.1.2 validate target/out/native0.5/scala-3.10.1/iron-mcp-demo/mcpb/manifest.json
+npx @anthropic-ai/mcpb@2.1.2 info target/out/native0.5/scala-3.10.1/iron-mcp-demo/iron-mcp-demo-<version>.mcpb
 ```
 
 A Native binary runs only on the platform it was linked on, so build one
@@ -430,22 +454,21 @@ bundle per platform.
   are gone.
 - **`LTO.thin` breaks the Native link** with `undefined reference to
   snFatalErrorPrefix`. Left off.
-- **Scala 3.9.0**, the next LTS (succeeding 3.3). Native works because
-  `nscplugin_3.9.0` is published for Scala Native 0.5.12; the compiler must
-  match the Scala version exactly.
+- **Scala 3.10.1**. Native works because `nscplugin_3.10.1` is published for
+  Scala Native 0.5.12; the compiler must match the Scala version exactly.
 - **Warnings are errors.** The build runs `-Wunused:all -Wvalue-discard -Werror`
   on every module, test sources and Scala Native included. Code shared between
   the JVM and Native must be clean on both: a `@nowarn` that suppresses
   something on one platform is itself a warning on the other, so mark the
   symbol `@annotation.unused` instead (see `Stdio.serve`).
-- **Scala 3.9.0 crashes on clause interleaving with named arguments**
+- **Scala 3.9+/3.10.1 crashes on clause interleaving with named arguments**
   (`unexpected tree for type application`), which is why `McpTool.apply`
   returns a `Builder` instead of taking a second type-parameter clause.
 
 ## Stack
 
-Scala 3.9.0 · Iron 3.3.2 · Circe 0.14.16 · cats-effect 3.7.0 · fs2 3.13.0 ·
-Scala Native 0.5.12 · sbt 2.0.9. The JVM-only HTTP module and examples add
+Scala 3.10.1 · Iron 3.3.2 · Circe 0.14.16 · cats-effect 3.7.0 · fs2 3.13.0 ·
+Scala Native 0.5.12 · sbt 2.1.0. The JVM-only HTTP module and examples add
 http4s 0.23.37 (Ember) and cats-free 2.13.0.
 
 ## Status

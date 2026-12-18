@@ -4,6 +4,7 @@ package http
 
 import cats.data.NonEmptyList
 import cats.effect.{IO, Ref}
+import cats.syntax.all.*
 import io.circe.{Decoder, Encoder, Json, JsonObject}
 import io.github.iltotore.iron.autoRefine
 import ironmcp.http.{McpHeaders, McpHttp, McpHttpClient}
@@ -14,6 +15,8 @@ import munit.CatsEffectSuite
 import org.http4s.*
 import org.http4s.client.Client
 import org.http4s.implicits.*
+
+import scala.concurrent.duration.*
 
 class EventsHttpSuite extends CatsEffectSuite:
 
@@ -213,3 +216,130 @@ class EventsHttpSuite extends CatsEffectSuite:
       val subHdrs = byMethod.getOrElse("events/subscribe", fail("missing events/subscribe"))
       assertEquals(subHdrs.get(McpHeaders.paramHeader("Region")).map(_.head.value), Some("us-west1"))
       assertEquals(subHdrs.get(McpHeaders.paramHeader("Priority")), None)
+
+  test("EventsHttp.paramHeadersF reflects DynamicEventSet register, replace, and remove immediately in McpHttp"):
+    final case class ZoneFilter(zone: String) derives Decoder, JsonSchemaOf
+
+    val orderEventV2: McpEvent[IO] = McpEvent[ZoneFilter, OrderPayload](
+      name = "order.created",
+      description = "Updated event with zone header",
+      delivery = NonEmptyList.of(EventDeliveryMode.Poll),
+      headerParams = Map("zone" -> "Zone")
+    ).build[IO]()
+
+    val baseConfig = McpHttp.Config(paramHeaders = (method, _) =>
+      if method == "tools/call" then Map("tenant" -> "Tenant") else Map.empty
+    )
+
+    def pollReq(id: Long, args: Json): JsonRpcMessage.Request =
+      new JsonRpcMessage.Request(
+        RequestId.Num(id),
+        "events/poll",
+        Some(Json.obj("name" -> Json.fromString("order.created"), "arguments" -> args, "_meta" -> metaJson))
+      )
+
+    for
+      dynamicSet <- EventSet.dynamic[IO]()
+      routes      = McpHttp.routes(echoServer, baseConfig, EventsHttp.paramHeadersF(dynamicSet)).orNotFound
+      plainClient = McpHttpClient.transport[IO](Client.fromHttpApp(routes), endpoint)
+      regionClient = McpHttpClient.transport[IO](
+                       Client.fromHttpApp(routes),
+                       endpoint,
+                       IO.pure(Headers.empty),
+                       _ => IO.unit,
+                       paramHeaders = EventsHttp.paramHeaders(List(orderEvent.definition))
+                     )
+      zoneClient = McpHttpClient.transport[IO](
+                     Client.fromHttpApp(routes),
+                     endpoint,
+                     IO.pure(Headers.empty),
+                     _ => IO.unit,
+                     paramHeaders = EventsHttp.paramHeaders(List(orderEventV2.definition))
+                   )
+      // Static non-event config.paramHeaders is preserved
+      toolRejected <- plainClient.request(
+                        new JsonRpcMessage.Request(
+                          RequestId.Num(1),
+                          "tools/call",
+                          Some(Json.obj("name" -> Json.fromString("t"), "arguments" -> Json.obj("tenant" -> Json.fromString("acme")), "_meta" -> metaJson))
+                        )
+                      )
+      // Before registration: no header required yet
+      beforeReg <- plainClient.request(pollReq(2, Json.obj("region" -> Json.fromString("us-east1"))))
+      // Register orderEvent -> immediately requires Mcp-Param-Region
+      _               <- dynamicSet.register(orderEvent)
+      afterRegMissing <- plainClient.request(pollReq(3, Json.obj("region" -> Json.fromString("us-east1"))))
+      afterRegPresent <- regionClient.request(pollReq(4, Json.obj("region" -> Json.fromString("us-east1"))))
+      // Replace with orderEventV2 -> immediately switches to Mcp-Param-Zone
+      _                 <- dynamicSet.register(orderEventV2)
+      afterRepMissing   <- plainClient.request(pollReq(5, Json.obj("zone" -> Json.fromString("eu-west1"))))
+      afterRepZoneValid <- zoneClient.request(pollReq(6, Json.obj("zone" -> Json.fromString("eu-west1"))))
+      // Remove order.created -> immediately stops requiring Mcp-Param-Zone
+      removed     <- dynamicSet.remove("order.created")
+      afterRemove <- plainClient.request(pollReq(7, Json.obj("zone" -> Json.fromString("eu-west1"))))
+    yield
+      toolRejected match
+        case JsonRpcMessage.Failure(Some(RequestId.Num(1)), err) => assertEquals(err.code, ErrorCode.HeaderMismatch)
+        case other                                               => fail(s"expected HeaderMismatch for tools/call, got $other")
+      assert(beforeReg.isInstanceOf[JsonRpcMessage.Success], s"expected success before register, got $beforeReg")
+      afterRegMissing match
+        case JsonRpcMessage.Failure(Some(RequestId.Num(3)), err) => assertEquals(err.code, ErrorCode.HeaderMismatch)
+        case other                                               => fail(s"expected HeaderMismatch after register, got $other")
+      assert(afterRegPresent.isInstanceOf[JsonRpcMessage.Success], s"expected success with Mcp-Param-Region, got $afterRegPresent")
+      afterRepMissing match
+        case JsonRpcMessage.Failure(Some(RequestId.Num(5)), err) => assertEquals(err.code, ErrorCode.HeaderMismatch)
+        case other                                               => fail(s"expected HeaderMismatch after replace, got $other")
+      assert(afterRepZoneValid.isInstanceOf[JsonRpcMessage.Success], s"expected success with Mcp-Param-Zone, got $afterRepZoneValid")
+      assert(removed)
+      assert(afterRemove.isInstanceOf[JsonRpcMessage.Success], s"expected success after remove, got $afterRemove")
+
+  test("EventsHttp.withLiveEventParamHeaders and liveParamHeaders track DynamicEventSet changes for McpHttp.Config and McpHttpClient"):
+    val baseConfig = McpHttp.Config(paramHeaders = (method, _) =>
+      if method == "tools/call" then Map("tenant" -> "Tenant") else Map.empty
+    )
+    val orderParams = Some(Json.obj("name" -> Json.fromString("order.created")))
+    val pollRequest = new JsonRpcMessage.Request(
+      RequestId.Num(10),
+      "events/poll",
+      Some(
+        Json.obj(
+          "name"      -> Json.fromString("order.created"),
+          "arguments" -> Json.obj("region" -> Json.fromString("us-west1")),
+          "_meta"     -> metaJson
+        )
+      )
+    )
+
+    def awaitUntil(cond: => Boolean): IO[Unit] =
+      IO(cond).flatMap(ok => if ok then IO.unit else IO.sleep(10.millis) *> awaitUntil(cond)).timeout(2.seconds)
+
+    EventSet.dynamic[IO](List(plainEvent)).flatMap { dynamicSet =>
+      (
+        EventsHttp.withLiveEventParamHeaders(baseConfig, dynamicSet),
+        EventsHttp.liveParamHeaders(dynamicSet),
+        EventsHttp.liveParamHeaders(EventSet.of[IO](orderEvent))
+      ).tupled.use { (liveConfig, liveClientLookup, staticLiveLookup) =>
+        val routes      = McpHttp.routes(echoServer, liveConfig).orNotFound
+        val liveClient  = McpHttpClient.transport[IO](Client.fromHttpApp(routes), endpoint, IO.pure(Headers.empty), _ => IO.unit, liveClientLookup)
+        val plainClient = McpHttpClient.transport[IO](Client.fromHttpApp(routes), endpoint)
+        for
+          _ <- IO(assertEquals(liveConfig.paramHeaders("tools/call", None), Map("tenant" -> "Tenant")))
+          _ <- IO(assertEquals(staticLiveLookup("events/poll", orderParams), Map("region" -> "Region", "priority" -> "Priority", "urgent" -> "Urgent")))
+          _ <- IO(assertEquals(liveConfig.paramHeaders("events/poll", orderParams), Map.empty))
+          // Register orderEvent -> both server Config and client lookup update automatically
+          _               <- dynamicSet.register(orderEvent)
+          _               <- awaitUntil(liveConfig.paramHeaders("events/poll", orderParams).nonEmpty && liveClientLookup("events/poll", orderParams).nonEmpty)
+          afterRegOk      <- liveClient.request(pollRequest)
+          afterRegMissing <- plainClient.request(pollRequest)
+          // Remove orderEvent -> both server Config and client lookup clear automatically
+          _           <- dynamicSet.remove("order.created")
+          _           <- awaitUntil(liveConfig.paramHeaders("events/poll", orderParams).isEmpty && liveClientLookup("events/poll", orderParams).isEmpty)
+          afterRemove <- plainClient.request(pollRequest)
+        yield
+          assert(afterRegOk.isInstanceOf[JsonRpcMessage.Success], s"expected liveClient success, got $afterRegOk")
+          afterRegMissing match
+            case JsonRpcMessage.Failure(Some(RequestId.Num(10)), err) => assertEquals(err.code, ErrorCode.HeaderMismatch)
+            case other                                                => fail(s"expected HeaderMismatch, got $other")
+          assert(afterRemove.isInstanceOf[JsonRpcMessage.Success], s"expected success after remove, got $afterRemove")
+      }
+    }

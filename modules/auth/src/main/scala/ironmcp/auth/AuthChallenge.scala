@@ -13,10 +13,14 @@ import org.typelevel.ci.CIString
   */
 final case class AuthChallenge(scheme: String, params: Map[String, String]):
 
-  /** The challenge as a header value, every parameter a quoted-string. */
+  /** The challenge as a header value, every parameter a quoted-string in a
+    * deterministic order.
+    */
   def render: String =
     if params.isEmpty then scheme
-    else s"$scheme ${params.toList.map((k, v) => s"$k=${AuthChallenge.quote(v)}").mkString(", ")}"
+    else
+      val ordered = params.toList.sortBy { (k, _) => (AuthChallenge.paramOrder.getOrElse(k, 100), k) }
+      s"$scheme ${ordered.map((k, v) => s"$k=${AuthChallenge.quote(v)}").mkString(", ")}"
 
   def param(name: String): Option[String] = params.get(name.toLowerCase)
 
@@ -28,6 +32,20 @@ final case class AuthChallenge(scheme: String, params: Map[String, String]):
 object AuthChallenge:
 
   val HeaderName: CIString = CIString("WWW-Authenticate")
+
+  private val paramOrder: Map[String, Int] = Map(
+    "error"             -> 0,
+    "error_description" -> 1,
+    "algs"              -> 2,
+    "scope"             -> 3,
+    "resource_metadata" -> 4
+  )
+
+  /** Renders multiple challenges as a single RFC 9110 §11.6.1 comma-separated
+    * `WWW-Authenticate` header value.
+    */
+  def renderAll(challenges: List[AuthChallenge]): String =
+    challenges.map(_.render).mkString(", ")
 
   /** A value as a quoted-string: `\` and `"` escaped, and anything outside
     * visible ASCII (control characters, CR and LF above all) replaced, so no
@@ -52,7 +70,8 @@ object AuthChallenge:
       resourceMetadataUrl: String,
       scope: Set[String] = Set.empty,
       schemes: List[String] = List("Bearer"),
-      dpopAlgs: Set[JwsAlgorithm] = Set.empty
+      dpopAlgs: Set[JwsAlgorithm] = Set.empty,
+      dpopNonce: Option[String] = None
   ): Response[F] =
     error match
       case AuthError.KeysUnavailable(_) =>
@@ -64,41 +83,57 @@ object AuthChallenge:
         val status = error match
           case AuthError.InvalidRequest(_) => Status.BadRequest
           case _                           => Status.Unauthorized
+        val asymmetricAlgs = dpopAlgs.filter(_.isAsymmetric)
         val common = List("resource_metadata" -> resourceMetadataUrl) ++ Option.when(scope.nonEmpty)("scope" -> scope.toList.sorted.mkString(" "))
         val errorParams =
           if error == AuthError.MissingToken then Nil
           else List("error" -> error.code, "error_description" -> error.publicDescription)
         val challenges = schemes.map { scheme =>
-          val algs = Option.when(scheme == "DPoP" && dpopAlgs.nonEmpty)("algs" -> dpopAlgs.map(_.name).toList.sorted.mkString(" "))
-          // A DPoP proof problem belongs on the DPoP challenge only.
+          val algs = Option.when(scheme.equalsIgnoreCase("DPoP") && asymmetricAlgs.nonEmpty)(
+            "algs" -> asymmetricAlgs.map(_.name).toList.sorted.mkString(" ")
+          )
+          // A DPoP proof or nonce problem belongs on the DPoP challenge only.
           val errs = error match
-            case AuthError.InvalidDpopProof(_) | AuthError.DpopRequired if scheme != "DPoP" => Nil
-            case _                                                                       => errorParams
+            case AuthError.InvalidDpopProof(_) | AuthError.UseDpopNonce(_) | AuthError.DpopRequired if !scheme.equalsIgnoreCase("DPoP") => Nil
+            case _                                                                                                                      => errorParams
           AuthChallenge(scheme, (errs ++ common ++ algs).toMap).render
         }
         val response = Response[F](status).withEntity(body(error)).withContentType(`Content-Type`(MediaType.application.json))
+        val nonceHeader = dpopNonce.map(n => Header.Raw(Dpop.NonceHeader, n)).toList
         // One header per challenge; putHeaders would keep only the last.
-        response.withHeaders(Headers(response.headers.headers ++ challenges.map(c => Header.Raw(HeaderName, c))))
+        response.withHeaders(Headers(response.headers.headers ++ challenges.map(c => Header.Raw(HeaderName, c)) ++ nonceHeader))
 
   /** `403 insufficient_scope`, naming every scope the request needs (not just
     * the missing ones), so a client can ask for exactly that set (SEP-2350).
     * With no scopes (a target nobody may use), there is nothing to ask for and
     * the challenge has no `scope`.
+    *
+    * When `additionalSchemes` is non-empty (dual-challenge `Bearer` + `DPoP`),
+    * `resource_metadata` and `scope` are repeated on every challenge per
+    * RFC 9110 §11.6.1, and `algs` is attached to the `DPoP` challenge.
     */
-  def forbidden[F[_]](required: Set[String], resourceMetadataUrl: String, scheme: String = "Bearer"): Response[F] =
-    val error = AuthError.InsufficientScope(required, Set.empty)
-    val challenge = AuthChallenge(
-      scheme,
-      Map(
-        "error"             -> error.code,
-        "error_description" -> error.publicDescription,
-        "resource_metadata" -> resourceMetadataUrl
-      ) ++ Option.when(required.nonEmpty)("scope" -> required.toList.sorted.mkString(" "))
-    )
-    Response[F](Status.Forbidden)
-      .putHeaders(Header.Raw(HeaderName, challenge.render))
+  def forbidden[F[_]](
+      required: Set[String],
+      resourceMetadataUrl: String,
+      scheme: String = "Bearer",
+      dpopAlgs: Set[JwsAlgorithm] = Set.empty,
+      additionalSchemes: List[String] = Nil
+  ): Response[F] =
+    val error          = AuthError.InsufficientScope(required, Set.empty)
+    val asymmetricAlgs = dpopAlgs.filter(_.isAsymmetric)
+    val common         = List("resource_metadata" -> resourceMetadataUrl) ++ Option.when(required.nonEmpty)("scope" -> required.toList.sorted.mkString(" "))
+    val errorParams    = List("error" -> error.code, "error_description" -> error.publicDescription)
+    val allSchemes     = (scheme :: additionalSchemes).distinct
+    val challenges = allSchemes.map { s =>
+      val algs = Option.when(s.equalsIgnoreCase("DPoP") && asymmetricAlgs.nonEmpty)(
+        "algs" -> asymmetricAlgs.map(_.name).toList.sorted.mkString(" ")
+      )
+      AuthChallenge(s, (errorParams ++ common ++ algs).toMap).render
+    }
+    val response = Response[F](Status.Forbidden)
       .withEntity(body(error))
       .withContentType(`Content-Type`(MediaType.application.json))
+    response.withHeaders(Headers(response.headers.headers ++ challenges.map(c => Header.Raw(HeaderName, c))))
 
   private def body(error: AuthError): Json =
     Json.obj(

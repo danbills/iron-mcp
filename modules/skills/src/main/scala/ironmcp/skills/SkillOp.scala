@@ -1,24 +1,16 @@
 package ironmcp.skills
 
-import io.circe.{Codec, Decoder, Encoder, Json, JsonObject}
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
+import io.circe.{Decoder, Encoder, Json, JsonObject}
 import io.circe.syntax.*
 import io.github.iltotore.iron.circe.given
 import ironmcp.protocol.*
-import scala.deriving.Mirror
 
-private[skills] val skillsCodecConfig: Configuration = Configuration.default.withDefaults
+/** Extension capability settings published under `io.modelcontextprotocol/skills`. */
+final case class SkillsCapabilities(
+    directoryRead: Option[Boolean] = None
+) derives WireCodec
 
-private[skills] inline def skillsCodec[A](using Mirror.ProductOf[A]): Codec.AsObject[A] =
-  Codec.AsObject.from(
-    ConfiguredDecoder.derived[A](using skillsCodecConfig),
-    ConfiguredEncoder.derived[A](using skillsCodecConfig).mapJsonObject(_.filter(!_._2.isNull))
-  )
-
-final case class SkillResource(uri: Uri, digest: String, size: Long)
-
-object SkillResource:
-  given Codec.AsObject[SkillResource] = skillsCodec[SkillResource]
+final case class SkillResource(uri: Uri, digest: String, size: Long) derives WireCodec
 
 enum SkillResources:
   case Static(files: List[SkillResource])
@@ -36,33 +28,57 @@ object SkillResources:
   }
 
 /** Skill manifest. Frontmatter retains extension and author-defined keys. */
-final case class Skill(uri: Uri, frontmatter: JsonObject, resources: SkillResources, _meta: Option[MetaObject] = None)
+final case class Skill(
+    uri: Uri,
+    frontmatter: JsonObject,
+    resources: SkillResources,
+    _meta: Option[MetaObject] = None
+) derives WireCodec
 
-object Skill:
-  given Codec.AsObject[Skill] = skillsCodec[Skill]
+final case class ListSkillsParams(
+    _meta: RequestMeta,
+    cursor: Option[Cursor] = None
+) derives WireCodec
 
 final case class ListSkillsResult(
     skills: List[Skill],
     ttlMs: CacheTtlMs,
     cacheScope: CacheScope,
     nextCursor: Option[Cursor] = None,
-    resultType: ResultType = ResultType.Complete
-)
+    resultType: ResultType = ResultType.Complete,
+    _meta: Option[ResultMeta] = None
+) derives WireCodec
 
-object ListSkillsResult:
-  given Codec.AsObject[ListSkillsResult] = skillsCodec[ListSkillsResult]
+final case class GetSkillParams(
+    uri: Uri,
+    _meta: RequestMeta
+) derives WireCodec
 
 final case class GetSkillResult(
     skill: Skill,
     ttlMs: CacheTtlMs,
     cacheScope: CacheScope,
-    resultType: ResultType = ResultType.Complete
-)
+    resultType: ResultType = ResultType.Complete,
+    _meta: Option[ResultMeta] = None
+) derives WireCodec
 
-object GetSkillResult:
-  given Codec.AsObject[GetSkillResult] = skillsCodec[GetSkillResult]
+final case class ReadResourceDirectoryParams(
+    uri: Uri,
+    _meta: RequestMeta,
+    cursor: Option[Cursor] = None
+) derives WireCodec
+
+final case class ReadResourceDirectoryResult(
+    resources: List[Resource],
+    ttlMs: CacheTtlMs,
+    cacheScope: CacheScope,
+    nextCursor: Option[Cursor] = None,
+    resultType: ResultType = ResultType.Complete,
+    _meta: Option[ResultMeta] = None
+) derives WireCodec
 
 enum SkillOp[A]:
   case ListPage(cursor: Option[Cursor]) extends SkillOp[Either[JsonRpcError, ListSkillsResult]]
   case Get(uri: Uri) extends SkillOp[Option[Skill]]
   case ReadFile(uri: Uri) extends SkillOp[Option[ResourceContents]]
+  case ReadDirectory(uri: Uri, cursor: Option[Cursor]) extends SkillOp[Either[JsonRpcError, ReadResourceDirectoryResult]]

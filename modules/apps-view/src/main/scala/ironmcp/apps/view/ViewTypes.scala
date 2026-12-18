@@ -1,11 +1,9 @@
 package ironmcp.apps.view
 
 import io.circe.*
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.circe.syntax.*
 import io.github.iltotore.iron.circe.given
-import ironmcp.protocol.{Implementation, ProtocolVersion, RequestId, Tool}
-import scala.deriving.Mirror
+import ironmcp.protocol.{Implementation, ProtocolVersion, RequestId, Tool, WireCodec}
 
 /** The types of the MCP Apps View dialect (ext-apps `spec.types.ts`, protocol
   * `2026-01-26`) that are not already MCP types in `ironmcp.protocol`.
@@ -17,14 +15,6 @@ private def stringEnum[A](values: Array[A], what: String): Codec[A] =
   Codec.from(
     Decoder[String].emap(raw => values.find(_.toString == raw).toRight(s"not a $what: $raw")),
     Encoder[String].contramap(_.toString)
-  )
-
-private[view] val viewCodecConfig: Configuration = Configuration.default.withDefaults
-
-private[view] inline def viewCodec[A](using Mirror.ProductOf[A]): Codec.AsObject[A] =
-  Codec.AsObject.from(
-    ConfiguredDecoder.derived[A](using viewCodecConfig),
-    ConfiguredEncoder.derived[A](using viewCodecConfig).mapJsonObject(_.filter(!_._2.isNull))
   )
 
 enum Theme:
@@ -46,10 +36,7 @@ object Platform:
   given Codec[Platform] = stringEnum(values, "platform")
 
 /** `{}` capabilities: present means supported. */
-final case class ListChanged(listChanged: Option[Boolean] = None)
-
-object ListChanged:
-  given Codec.AsObject[ListChanged] = viewCodec[ListChanged]
+final case class ListChanged(listChanged: Option[Boolean] = None) derives WireCodec
 
 /** The content kinds a host accepts in `ui/message` or `ui/update-model-context`. */
 final case class Modalities(
@@ -59,19 +46,13 @@ final case class Modalities(
     resource: Option[JsonObject] = None,
     resourceLink: Option[JsonObject] = None,
     structuredContent: Option[JsonObject] = None
-)
-
-object Modalities:
-  given Codec.AsObject[Modalities] = viewCodec[Modalities]
+) derives WireCodec
 
 /** What sandbox features the host supports for the View iframe. */
 final case class SandboxCapabilities(
     permissions: Option[JsonObject] = None,
     csp: Option[JsonObject] = None
-)
-
-object SandboxCapabilities:
-  given Codec.AsObject[SandboxCapabilities] = viewCodec[SandboxCapabilities]
+) derives WireCodec
 
 /** Host supports saving View state via `ui/set-view-state`.
   *
@@ -82,10 +63,7 @@ object SandboxCapabilities:
 final case class ViewStateCapability(
     maxBytes: Int,
     readOnly: Option[Boolean] = None
-)
-
-object ViewStateCapability:
-  given Codec.AsObject[ViewStateCapability] = viewCodec[ViewStateCapability]
+) derives WireCodec
 
 /** Parameters for `ui/set-view-state` (View -> Host).
   *
@@ -118,10 +96,7 @@ final case class HostCapabilities(
     viewState: Option[ViewStateCapability] = None,
     message: Option[Modalities] = None,
     sampling: Option[JsonObject] = None
-)
-
-object HostCapabilities:
-  given Codec.AsObject[HostCapabilities] = viewCodec[HostCapabilities]
+) derives WireCodec
 
 /** What the View declares in `ui/initialize`. */
 final case class AppCapabilities(
@@ -129,10 +104,7 @@ final case class AppCapabilities(
     tools: Option[ListChanged] = None,
     @deprecated("Declare UiResourceMeta.availableDisplayModes on the UI resource instead.", "ext-apps 2.2.0")
     availableDisplayModes: Option[List[DisplayMode]] = None
-)
-
-object AppCapabilities:
-  given Codec.AsObject[AppCapabilities] = viewCodec[AppCapabilities]
+) derives WireCodec
 
 /** `containerDimensions`: a fixed size or a maximum, per axis. The spec's union
   * of objects flattens to four optional fields.
@@ -142,23 +114,14 @@ final case class ContainerDimensions(
     maxWidth: Option[Double] = None,
     height: Option[Double] = None,
     maxHeight: Option[Double] = None
-)
+) derives WireCodec
 
-object ContainerDimensions:
-  given Codec.AsObject[ContainerDimensions] = viewCodec[ContainerDimensions]
-
-final case class DeviceCapabilities(touch: Option[Boolean] = None, hover: Option[Boolean] = None)
-
-object DeviceCapabilities:
-  given Codec.AsObject[DeviceCapabilities] = viewCodec[DeviceCapabilities]
+final case class DeviceCapabilities(touch: Option[Boolean] = None, hover: Option[Boolean] = None) derives WireCodec
 
 final case class SafeAreaInsets(top: Double, right: Double, bottom: Double, left: Double) derives Codec.AsObject
 
 /** The tool call this View instance renders. */
-final case class ToolInfo(tool: Tool, id: Option[RequestId] = None)
-
-object ToolInfo:
-  given Codec.AsObject[ToolInfo] = viewCodec[ToolInfo]
+final case class ToolInfo(tool: Tool, id: Option[RequestId] = None) derives WireCodec
 
 /** `styles`: the host's CSS custom properties (`--color-background-primary`,
   * ...) and font CSS. A variable the host leaves undefined is left out.
@@ -307,5 +270,4 @@ object InitializeResult:
       context      <- cursor.get[Option[HostContext]]("hostContext")
     yield InitializeResult(version, hostInfo, capabilities.getOrElse(HostCapabilities()), context.getOrElse(HostContext.empty))
 
-  given Encoder.AsObject[InitializeResult] =
-    ConfiguredEncoder.derived[InitializeResult](using viewCodecConfig).mapJsonObject(_.filter(!_._2.isNull))
+  given Encoder.AsObject[InitializeResult] = WireCodec.encoder[InitializeResult]

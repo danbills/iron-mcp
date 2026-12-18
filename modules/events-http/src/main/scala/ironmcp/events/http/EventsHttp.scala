@@ -2,11 +2,15 @@ package ironmcp
 package events
 package http
 
-import cats.Functor
+import cats.{Applicative, Functor}
+import cats.effect.{Async, Resource, Sync}
+import cats.effect.syntax.all.*
 import cats.syntax.all.*
 import io.circe.{Json, JsonObject}
 import io.circe.syntax.*
 import ironmcp.http.{McpHeaders, McpHttp}
+
+import java.util.concurrent.atomic.AtomicReference
 
 /** Bridge between `iron-mcp-events` (`EventType` / `EventProvider`) and `iron-mcp-http`
   * (`McpHeaders`, `McpHttp`, `McpHttpClient`) for `Mcp-Param-*` header mirroring on the
@@ -72,3 +76,61 @@ object EventsHttp:
       provider: EventProvider[F]
   ): F[McpHttp.Config] =
     provider.allEvents.map(events => withEventParamHeaders(config, events.map(_.definition)))
+
+  /** Effectful `Mcp-Param-*` lookup backed directly by `provider.find`, for use with
+    * [[McpHttp.routes]] / [[McpHttp.routesFor]] when event definitions change at runtime
+    * (e.g. [[DynamicEventSet]]).
+    *
+    * Queries `provider` only on the 4 named event methods (`events/poll`, `events/stream`,
+    * `events/subscribe`, `events/unsubscribe`), seeing registrations, replacements, and
+    * removals immediately with no background refresh lag.
+    */
+  def paramHeadersF[F[_]](
+      provider: EventProvider[F]
+  )(using F: Applicative[F]): (String, Option[Json]) => F[Map[String, String]] =
+    (method, params) =>
+      if !EventsMethod.NamedRequests.contains(method) then F.pure(Map.empty)
+      else
+        params.flatMap(_.hcursor.get[String]("name").toOption) match
+          case None => F.pure(Map.empty)
+          case Some(name) =>
+            provider.find(name).map {
+              case Some(event) => extractEventParamHeaders(event.definition).getOrElse(Map.empty)
+              case None        => Map.empty
+            }
+
+  /** Builds a live synchronous `paramHeaders` lookup backed by an `AtomicReference` and kept in
+    * sync with `provider.subscribeListChanged`.
+    *
+    * Works directly with [[McpHttp.Config.paramHeaders]], `McpAuthServer.Config`, `OtelHttp`,
+    * and [[ironmcp.http.McpHttpClient.transport]] with no signature changes. Release the
+    * `Resource` to stop the background refresh fiber.
+    */
+  def liveParamHeaders[F[_]: Async](
+      provider: EventProvider[F]
+  ): Resource[F, (String, Option[Json]) => Map[String, String]] =
+    for
+      changes <- provider.subscribeListChanged
+      initial <- Resource.eval(provider.allEvents.map(events => paramHeaders(events.map(_.definition))))
+      ref     <- Resource.eval(Sync[F].delay(new AtomicReference[(String, Option[Json]) => Map[String, String]](initial)))
+      refresh  = provider.allEvents.flatMap(events => Sync[F].delay(ref.set(paramHeaders(events.map(_.definition)))))
+      _       <-
+        if provider.supportsListChanged then
+          changes.evalMap(_ => refresh.attempt.void).compile.drain.background.void
+        else Resource.unit[F]
+    yield (method, params) => ref.get()(method, params)
+
+  /** Attaches live event `Mcp-Param-*` header validation from `provider` to an [[McpHttp.Config]],
+    * preserving any existing non-event `paramHeaders` mappings on `config`.
+    */
+  def withLiveEventParamHeaders[F[_]: Async](
+      config: McpHttp.Config,
+      provider: EventProvider[F]
+  ): Resource[F, McpHttp.Config] =
+    val existing = config.paramHeaders
+    liveParamHeaders(provider).map { live =>
+      config.copy(paramHeaders = (method, params) =>
+        val fromEvents = live(method, params)
+        if fromEvents.nonEmpty then fromEvents else existing(method, params)
+      )
+    }

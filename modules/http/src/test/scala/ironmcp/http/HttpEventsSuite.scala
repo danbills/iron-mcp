@@ -10,6 +10,7 @@ import io.github.iltotore.iron.autoRefine
 import ironmcp.client.McpClientError
 import ironmcp.protocol.{ErrorCode, JsonRpcError, JsonRpcMessage, LatestProtocolVersion, RequestId, ReservedMeta}
 import ironmcp.server.{NotificationSink, ServerHandler}
+import ironmcp.transport.Wire
 import munit.CatsEffectSuite
 import org.http4s.*
 import org.http4s.client.Client
@@ -692,3 +693,49 @@ class HttpEventsSuite extends CatsEffectSuite:
     yield
       assertEquals(notifs, List("notifications/events/active"))
       assert(outcome.left.exists(_.isInstanceOf[McpClientError.Closed]), outcome.toString)
+
+  test("McpHttp.routes with effectful paramHeadersF merges with Config.paramHeaders and updates per request"):
+    for
+      dynamicMap <- Ref.of[IO, Map[String, String]](Map.empty)
+      baseConfig = McpHttp.Config(paramHeaders = (method, _) =>
+                     if method == "tools/call" then Map("tenant" -> "Tenant") else Map.empty
+                   )
+      app = McpHttp
+              .routes(
+                echoEventServer,
+                baseConfig,
+                (method, _) => if method == "events/poll" then dynamicMap.get else IO.pure(Map.empty)
+              )
+              .orNotFound
+      pollBody = Wire.encode(
+                   new JsonRpcMessage.Request(
+                     RequestId.Num(99),
+                     "events/poll",
+                     Some(
+                       Json.obj(
+                         "name"      -> Json.fromString("alerts"),
+                         "arguments" -> Json.obj("region" -> Json.fromString("us-east1")),
+                         "_meta"     -> metaJson
+                       )
+                     )
+                   )
+                 )
+      req = Request[IO](Method.POST, uri"/mcp")
+              .withEntity(pollBody)
+              .withContentType(headers.`Content-Type`(MediaType.application.json))
+              .putHeaders(
+                Header.Raw(McpHeaders.ProtocolVersion, LatestProtocolVersion),
+                Header.Raw(McpHeaders.Method, "events/poll"),
+                Header.Raw(McpHeaders.Name, "alerts")
+              )
+      r1 <- app.run(req)
+      _  <- dynamicMap.set(Map("region" -> "Region"))
+      r2 <- app.run(req)
+      r3 <- app.run(req.putHeaders(Header.Raw(McpHeaders.paramHeader("Region"), "us-east1")))
+      _  <- dynamicMap.set(Map.empty)
+      r4 <- app.run(req)
+    yield
+      assertEquals(r1.status, Status.Ok)
+      assertEquals(r2.status, Status.BadRequest)
+      assertEquals(r3.status, Status.Ok)
+      assertEquals(r4.status, Status.Ok)

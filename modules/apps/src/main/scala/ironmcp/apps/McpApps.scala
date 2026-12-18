@@ -2,7 +2,6 @@ package ironmcp
 package apps
 
 import io.circe.*
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.circe.syntax.*
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
@@ -10,7 +9,6 @@ import io.github.iltotore.iron.circe.given
 import io.github.iltotore.iron.constraint.all.*
 import ironmcp.protocol.*
 import ironmcp.server.McpTool
-import scala.deriving.Mirror
 
 /** MCP Apps (`io.modelcontextprotocol/ui`, Handbook §7.4): a tool names an
   * HTML View, served as a `ui://` resource, that an Apps-capable host renders
@@ -145,23 +143,12 @@ object UiEntrypoint:
         }
   }
 
-private[apps] val appsCodecConfig: Configuration = Configuration.default.withDefaults
-
-private[apps] inline def appsCodec[A](using Mirror.ProductOf[A]): Codec.AsObject[A] =
-  Codec.AsObject.from(
-    ConfiguredDecoder.derived[A](using appsCodecConfig),
-    ConfiguredEncoder.derived[A](using appsCodecConfig).mapJsonObject(_.filter(!_._2.isNull))
-  )
-
 /** `_meta.ui` on a tool. */
 final case class UiToolMeta(
     resourceUri: Option[UiUri] = None,
     visibility: Option[List[Visibility]] = None,
     entrypoints: Option[List[UiEntrypoint]] = None
-)
-
-object UiToolMeta:
-  given Codec.AsObject[UiToolMeta] = appsCodec[UiToolMeta]
+) derives WireCodec
 
 /** Which origins a View may reach. Each list left out means none: the default
   * sandbox allows no network access.
@@ -171,10 +158,7 @@ final case class UiCsp(
     resourceDomains: Option[List[NonEmptyString]] = None,
     frameDomains: Option[List[NonEmptyString]] = None,
     baseUriDomains: Option[List[NonEmptyString]] = None
-)
-
-object UiCsp:
-  given Codec.AsObject[UiCsp] = appsCodec[UiCsp]
+) derives WireCodec
 
 /** Browser features a View asks the host to grant its iframe (the iframe's
   * `allow` attribute). Each present field is a request; the host decides.
@@ -184,11 +168,9 @@ final case class UiPermissions(
     microphone: Option[JsonObject] = None,
     geolocation: Option[JsonObject] = None,
     clipboardWrite: Option[JsonObject] = None
-)
+) derives WireCodec
 
 object UiPermissions:
-  given Codec.AsObject[UiPermissions] = appsCodec[UiPermissions]
-
   private val requested = Some(JsonObject.empty)
   val camera: UiPermissions         = UiPermissions(camera = requested)
   val microphone: UiPermissions     = UiPermissions(microphone = requested)
@@ -215,10 +197,7 @@ final case class UiResourceMeta(
     prefersBorder: Option[Boolean] = None,
     availableDisplayModes: Option[List[DisplayMode]] = None,
     preferredDisplayMode: Option[DisplayMode] = None
-)
-
-object UiResourceMeta:
-  given Codec.AsObject[UiResourceMeta] = appsCodec[UiResourceMeta]
+) derives WireCodec
 
 extension [F[_]](tool: McpTool[F])
   /** Links the tool to the View at `resourceUri`. With no `visibility`, the

@@ -112,3 +112,69 @@ class McpClientSuite extends CatsEffectSuite:
   test("an HTTP error's message names the status, and the challenge when there is one"):
     assertEquals(McpClientError.Http(401, List("Bearer realm=\"x\""), "").getMessage, "HTTP 401 (Bearer realm=\"x\")")
     assertEquals(McpClientError.Http(503, Nil, "busy").getMessage, "HTTP 503")
+
+  test("extensions default to absent and can be declared via apply and merged via withExtensions"):
+    val tasksExt  = "io.modelcontextprotocol/tasks"
+    val eventsExt = "io.modelcontextprotocol/events"
+    val customExt = "example.com/custom"
+    val customV1  = JsonObject("version" -> 1.asJson)
+    val customV2  = JsonObject("version" -> 2.asJson)
+
+    def wireExtensions(r: JsonRpcMessage.Request): Option[Map[String, JsonObject]] =
+      params(r)("_meta")
+        .flatMap(_.as[RequestMeta].toOption)
+        .flatMap(_.clientCapabilities.extensions)
+
+    for
+      sent <- IO.ref(List.empty[JsonRpcMessage.Request])
+      transport = new ClientTransport[IO]:
+                    def request(message: JsonRpcMessage.Request) =
+                      sent.update(_ :+ message).as(JsonRpcMessage.Success(message.id, Json.obj()))
+                    def notify(message: JsonRpcMessage.Notification) = IO.unit
+      base <- McpClient[IO](transport, handlers = InputHandlers.roots[IO](IO.pure(Nil)))
+      stillEmpty = base.withExtensions(Map.empty)
+      withTasks <- McpClient[IO](transport, extensions = Map(tasksExt -> JsonObject.empty, customExt -> customV1))
+      composed = withTasks.withExtensions(Map(eventsExt -> JsonObject.empty, customExt -> customV2))
+      fromBase = base.withExtensions(Map(tasksExt -> JsonObject.empty, eventsExt -> JsonObject.empty))
+      _        <- base.request[Json]("ping")
+      _        <- stillEmpty.request[Json]("ping")
+      _        <- withTasks.request[Json]("ping")
+      _        <- composed.request[Json]("ping")
+      _        <- fromBase.request[Json]("ping")
+      requests <- sent.get
+    yield
+      assertEquals(base.extensions, Map.empty[String, JsonObject])
+      assertEquals(base.capabilities.extensions, None)
+      assertEquals(stillEmpty.capabilities.extensions, None)
+      assertEquals(withTasks.extensions, Map(tasksExt -> JsonObject.empty, customExt -> customV1))
+      assertEquals(withTasks.capabilities.extensions, Some(Map(tasksExt -> JsonObject.empty, customExt -> customV1)))
+      assertEquals(
+        composed.extensions,
+        Map(tasksExt -> JsonObject.empty, eventsExt -> JsonObject.empty, customExt -> customV2)
+      )
+      assertEquals(
+        composed.capabilities.extensions,
+        Some(Map(tasksExt -> JsonObject.empty, eventsExt -> JsonObject.empty, customExt -> customV2))
+      )
+      assert(fromBase.capabilities.roots.isDefined)
+      assertEquals(fromBase.capabilities.extensions, Some(Map(tasksExt -> JsonObject.empty, eventsExt -> JsonObject.empty)))
+      // base, stillEmpty, and fromBase share one request-id counter
+      assertEquals(requests(0).id, RequestId.Num(1L))
+      assertEquals(requests(1).id, RequestId.Num(2L))
+      assertEquals(requests(4).id, RequestId.Num(3L))
+      // withTasks and composed share a separate request-id counter
+      assertEquals(requests(2).id, RequestId.Num(1L))
+      assertEquals(requests(3).id, RequestId.Num(2L))
+      // Verify exact wire _meta.io.modelcontextprotocol/clientCapabilities.extensions
+      assertEquals(wireExtensions(requests(0)), None)
+      assertEquals(
+        params(requests(0))("_meta").flatMap(_.hcursor.downField("io.modelcontextprotocol/clientCapabilities").downField("extensions").focus),
+        None
+      )
+      assertEquals(wireExtensions(requests(1)), None)
+      assertEquals(wireExtensions(requests(2)), Some(Map(tasksExt -> JsonObject.empty, customExt -> customV1)))
+      assertEquals(
+        wireExtensions(requests(3)),
+        Some(Map(tasksExt -> JsonObject.empty, eventsExt -> JsonObject.empty, customExt -> customV2))
+      )
+      assertEquals(wireExtensions(requests(4)), Some(Map(tasksExt -> JsonObject.empty, eventsExt -> JsonObject.empty)))

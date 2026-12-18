@@ -18,14 +18,19 @@ val server = SkillCatalog.load[IO]("reports/monthly-report" -> Path.of("skills/m
 }
 ```
 
-Pass the resulting server to the ordinary stdio or HTTP transport. The catalog
-holds a startup snapshot, so restart or redeploy to publish changes. For
-authenticated HTTP, pass `catalog.forCaller[IO](allows)` inside the per-request
-server factory. Derive `allows` from the resource policy and request claims.
+Pass the resulting server to the ordinary stdio or HTTP transport. Static
+catalogs hold a startup snapshot, so restart or redeploy to publish changes; for
+per-request or runtime-generated skills, attach a `DynamicSkill[IO]` via
+`SkillCatalog.dynamic` or `catalog.interpreterWith(dynamicSkills)` (advertised
+with `"resources": "dynamic"`). For authenticated HTTP, pass
+`catalog.forCaller[IO](allows)` (or `catalog.forCallerWith[IO](dynamicSkills, allows)`)
+inside the per-request server factory. Derive `allows` from the resource policy
+and request claims.
 
-A supporting client discovers the extension, lists manifests or looks up a
-manifest by the URI of its `SKILL.md`, and fetches individual files with
-`resources/read`. Use `SkillsClient` for list and lookup. The host owns approval
-and content verification.
+A supporting client discovers the extension (including `directoryRead: true` by
+default), lists manifests or looks up a manifest by the URI of its `SKILL.md`,
+lists directory contents with `resources/directory/read` (`SkillsClient.readResourceDirectory`),
+and fetches individual files with `resources/read`. Use `SkillsClient` for list,
+lookup, and directory reads. The host owns approval and content verification.
 
 [Compose skill lookups with Cats Free](free.md#compose-skill-lookups).

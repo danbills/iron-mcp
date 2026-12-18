@@ -2,7 +2,7 @@ package ironmcp
 package auth
 
 import io.circe.*
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
+import ironmcp.protocol.WireCodec
 
 /** RFC 9728 Protected Resource Metadata.
   *
@@ -23,12 +23,7 @@ final case class ProtectedResourceMetadata(
 )
 
 object ProtectedResourceMetadata:
-  private given Configuration = Configuration.default.withDefaults
-  given Codec.AsObject[ProtectedResourceMetadata] =
-    Codec.AsObject.from(
-      ConfiguredDecoder.derived[ProtectedResourceMetadata],
-      ConfiguredEncoder.derived[ProtectedResourceMetadata].mapJsonObject(_.filter(!_._2.isNull))
-    )
+  given Codec.AsObject[ProtectedResourceMetadata] = WireCodec.derived
 
 /** The claims of an access token that passed every check.
   *
@@ -123,12 +118,7 @@ final case class TokenResponse(
     scope.fold(Set.empty[String])(_.split("\\s+").filter(_.nonEmpty).toSet)
 
 object TokenResponse:
-  private given Configuration = Configuration.default.withDefaults
-  given Codec.AsObject[TokenResponse] =
-    Codec.AsObject.from(
-      ConfiguredDecoder.derived[TokenResponse],
-      ConfiguredEncoder.derived[TokenResponse].mapJsonObject(_.filter(!_._2.isNull))
-    )
+  given Codec.AsObject[TokenResponse] = WireCodec.derived
 
 /** Why a request was refused.
   *
@@ -158,14 +148,16 @@ enum AuthError:
   case KeysUnavailable(reason: String)
   case InsufficientScope(required: Set[String], granted: Set[String])
   case InvalidDpopProof(reason: String)
+  case UseDpopNonce(reason: String)
   case DpopRequired
 
-  /** The OAuth error code (RFC 6750 §3.1, RFC 9449 §7.1). */
+  /** The OAuth error code (RFC 6750 §3.1, RFC 9449 §7.1, §9). */
   def code: String = this match
     case MissingToken                => ""
     case InvalidRequest(_)           => "invalid_request"
     case InsufficientScope(_, _)     => "insufficient_scope"
     case InvalidDpopProof(_)         => "invalid_dpop_proof"
+    case UseDpopNonce(_)             => "use_dpop_nonce"
     case KeysUnavailable(_)          => "temporarily_unavailable"
     case _                           => "invalid_token"
 
@@ -191,6 +183,7 @@ enum AuthError:
     case KeysUnavailable(_)         => "The server cannot check tokens right now"
     case InsufficientScope(_, _)    => "The access token does not grant the scope this request needs"
     case InvalidDpopProof(_)        => "The DPoP proof is invalid"
+    case UseDpopNonce(_)            => "Resource server requires nonce in DPoP proof"
     case DpopRequired               => "This server requires a DPoP-bound access token"
 
   /** The details, for the audit log. */
@@ -215,6 +208,7 @@ enum AuthError:
     case KeysUnavailable(r)           => s"keys unavailable: $r"
     case InsufficientScope(req, g)    => s"requires [${req.toList.sorted.mkString(" ")}], granted [${g.toList.sorted.mkString(" ")}]"
     case InvalidDpopProof(r)          => s"invalid DPoP proof: $r"
+    case UseDpopNonce(r)              => s"DPoP nonce required: $r"
     case DpopRequired                 => "a Bearer token where DPoP is required"
 
   /** A short stable name, for audit records and metrics labels. */
@@ -239,6 +233,7 @@ enum AuthError:
     case KeysUnavailable(_)      => "keys_unavailable"
     case InsufficientScope(_, _) => "insufficient_scope"
     case InvalidDpopProof(_)     => "dpop_proof"
+    case UseDpopNonce(_)         => "use_dpop_nonce"
     case DpopRequired            => "dpop_required"
 
 /** How a client asks again after a `403 insufficient_scope` (SEP-2350). */
