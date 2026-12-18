@@ -59,7 +59,8 @@ final case class ElicitFormParams(
     message: NonEmptyString,
     requestedSchema: ObjectSchema,
     // Optional on the wire: the spec's own examples sometimes leave it out.
-    mode: Option[ElicitFormMode] = Some("form")
+    mode: Option[ElicitFormMode] = Some("form"),
+    _meta: Option[MetaObject] = None
 ) derives WireCodec
 
 /** URL-mode `elicitation/create` params: the client shows `message` and offers
@@ -71,7 +72,8 @@ final case class ElicitUrlParams(
     message: NonEmptyString,
     url: Uri,
     elicitationId: NonEmptyString,
-    mode: ElicitUrlMode = "url"
+    mode: ElicitUrlMode = "url",
+    _meta: Option[MetaObject] = None
 ) derives WireCodec
 
 enum ElicitAction:
@@ -89,4 +91,8 @@ object ElicitAction:
 /** What the client sends back for one `elicitation/create`. `content` is the
   * user's untrusted input; decode it into a refined type before using it.
   */
-final case class ElicitResult(action: ElicitAction, content: Option[JsonObject] = None) derives WireCodec
+final case class ElicitResult(
+    action: ElicitAction,
+    content: Option[JsonObject] = None,
+    _meta: Option[MetaObject] = None
+) derives WireCodec
