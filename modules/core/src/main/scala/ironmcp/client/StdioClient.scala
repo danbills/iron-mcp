@@ -28,7 +28,10 @@ import scala.concurrent.duration.*
   * a line from the child longer than `maxLineBytes` closes the connection
   * (every pending request fails with [[McpClientError.Closed]]), since its
   * reply can no longer be told apart; and once `maxQueuedLines` lines wait for
-  * a child that is not reading its stdin, sending waits too.
+  * a child that is not reading its stdin, sending fails at once with
+  * [[StdioClient.Backlogged]] rather than waiting, so a caller's timeout or
+  * cancellation still works and a notification handler that sends cannot
+  * deadlock against a server that has stopped reading.
   *
   * Needs `Async`, to run the process and read its blocking streams.
   */
@@ -42,6 +45,10 @@ object StdioClient:
       maxLineBytes: Int :| Positive = 4194304,
       maxQueuedLines: Int :| Positive = 1024
   )
+
+  /** The child has not read the last [[Limits.maxQueuedLines]] lines sent to it. */
+  final case class Backlogged(maxQueuedLines: Int)
+      extends Exception(s"the server has not read the last $maxQueuedLines lines sent to it")
 
   /** A line from the child was longer than [[Limits.maxLineBytes]]. */
   final case class LineTooLong(maxLineBytes: Int) extends Exception(s"the server sent a line longer than $maxLineBytes bytes")
@@ -79,7 +86,7 @@ object StdioClient:
                          case Line.Oversized  => F.raiseError[String](LineTooLong(limits.maxLineBytes))
                        }
                        .onFinalize(stdoutDone.complete(()).void),
-                     line => lines.offer(Some(line)),
+                     line => lines.tryOffer(Some(line)).flatMap(F.raiseUnless(_)(Backlogged(limits.maxQueuedLines))),
                      onNotification.getOrElse(NotificationSink.discard[F])
                    )
       // Runs before the transport and the process are released: end stdin (the

@@ -35,7 +35,7 @@ import java.nio.charset.StandardCharsets.UTF_8
   * with `-32600`; a request beyond `maxConcurrentRequests` in flight is
   * answered at once with `-32025` (resource exhausted) rather than queued, so
   * `notifications/cancelled` is always read; a request whose id is already in
-  * flight is refused with `-32600`; and at most `maxQueuedMessages` replies and
+  * flight is refused with `-32600` against a null id; and at most `maxQueuedMessages` replies and
   * notifications wait for stdout, after which requests wait to write and
   * stdin is no longer read.
   */
@@ -104,7 +104,9 @@ object Stdio:
       def admit(req: JsonRpcMessage.Request): F[Unit] =
         active.get.flatMap { running =>
           if running.contains(req.id) then
-            refuse(Some(req.id), ErrorCode.InvalidRequest, "a request with this id is already in flight", "id" -> io.circe.Encoder[RequestId].apply(req.id))
+            // Against a null id: with the request's own, the client would take
+            // the refusal as the reply to the request already running.
+            refuse(None, ErrorCode.InvalidRequest, "a request with this id is already in flight", "id" -> io.circe.Encoder[RequestId].apply(req.id))
           else if running.size >= limits.maxConcurrentRequests then
             refuse(
               Some(req.id),

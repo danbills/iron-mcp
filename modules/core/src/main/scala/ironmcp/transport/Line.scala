@@ -18,7 +18,8 @@ private[ironmcp] object Line:
   private val Newline: Byte = '\n'.toByte
   private val Return: Byte  = '\r'.toByte
 
-  /** Splits bytes into UTF-8 lines on `\n` (a `\r` before it is dropped), never
+  /** Splits bytes into UTF-8 lines on `\n` (a `\r` before it is dropped, and a
+    * byte-order mark before the first line, as `text.utf8.decode` does), never
     * holding more than `maxBytes` of one line: fs2's `text.lines` buffers a line
     * however long it grows, so a peer that never sends a newline could fill the
     * heap. The bytes of a longer line are discarded as they arrive, up to its
@@ -51,4 +52,8 @@ private[ironmcp] object Line:
         case None                 => Pull.output1(text(line))
       }
 
-    in => go(in, Chunk.empty, false).stream
+    in =>
+      go(in, Chunk.empty, false).stream.zipWithIndex.map {
+        case (Line.Text(first), 0L) => Line.Text(first.stripPrefix("\uFEFF"))
+        case (line, _)              => line
+      }

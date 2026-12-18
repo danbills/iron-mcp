@@ -317,7 +317,8 @@ a longer one is discarded and answered with `-32600`), 64 requests in flight
 (`maxConcurrentRequests`; one more is answered at once with `-32025`, so
 `notifications/cancelled` is always read), and 1024 replies and notifications
 waiting for stdout (`maxQueuedMessages`; past that, stdin is read no further).
-A request reusing the id of one still in flight is refused with `-32600`.
+A request reusing the id of one still in flight is refused with `-32600`,
+against a null id.
 
 ```scala
 Stdio.serve(server, Stdio.Limits(maxLineBytes = 1048576, maxConcurrentRequests = 16))
@@ -325,7 +326,8 @@ Stdio.serve(server, Stdio.Limits(maxLineBytes = 1048576, maxConcurrentRequests =
 
 `StdioClient.spawn(..., limits = StdioClient.Limits(...))` bounds the other
 side: a line from the child over `maxLineBytes` closes the connection, and at
-most `maxQueuedLines` lines wait for a child that is not reading its stdin.
+most `maxQueuedLines` lines wait for a child that is not reading its stdin
+(one more fails at once with `StdioClient.Backlogged`).
 
 ### Streamable HTTP
 

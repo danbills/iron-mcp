@@ -44,6 +44,9 @@ class StdioLimitsSuite extends CatsEffectSuite:
     assertEquals(split(4, "", 1), Nil)
     assertEquals(split(4, "ok\n", 1), List(Line.Text("ok")))
 
+  test("Line.split drops a byte-order mark before the first line only"):
+    assertEquals(split(16, "\uFEFFab\n\uFEFFcd\n", 1), List(Line.Text("ab"), Line.Text("\uFEFFcd")))
+
   test("Line.split holds no more than maxBytes of a line that never ends"):
     val endless = Stream.chunk(Chunk.array(Array.fill(1 << 16)('x'.toByte))).repeat.take(8L << 20) ++ Stream.chunk(Chunk.array("\nok\n".getBytes(UTF_8)))
     assertEquals(endless.through(Line.split[fs2.Pure](1024)).toList, List(Line.Oversized, Line.Text("ok")))
@@ -126,6 +129,8 @@ class StdioLimitsSuite extends CatsEffectSuite:
         reply   <- next
       yield
         assertEquals(refused.downField("error").get[Int]("code"), Right(-32600))
+        assert(refused.downField("id").focus.exists(_.isNull), refused.value.noSpaces)
+        assertEquals(refused.downField("error").downField("data").get[Int]("id"), Right(7))
         assertEquals(reply.get[Int]("id"), Right(7))
         assert(reply.downField("result").succeeded, reply.value.noSpaces)
     }
