@@ -65,6 +65,28 @@ class HandlerTimeoutsSuite extends CatsEffectSuite:
     assertEquals(HandlerTimeouts().limitFor("resources/read", None), None)
     assertEquals(HandlerTimeouts(2.seconds).limitFor("anything", None), Some(2.seconds))
 
+  test("default leaves long-lived streams alone; an explicit method entry still bounds them"):
+    val timeouts = HandlerTimeouts(default = Some(1.second), methods = Map("events/stream" -> 1.minute))
+    assertEquals(timeouts.limitFor("subscriptions/listen", None), None)
+    assertEquals(timeouts.limitFor("events/stream", None), Some(1.minute))
+    assertEquals(timeouts.copy(longLived = Set.empty).limitFor("subscriptions/listen", None), Some(1.second))
+
+  test("a handler that will not cancel is still answered on time"):
+    val stubborn = new ServerHandler[IO]:
+      def handle(message: JsonRpcMessage) = IO.uncancelable(_ => IO.sleep(5.seconds)).as(None)
+      def handleRecovering(message: JsonRpcMessage)(using cats.ApplicativeThrow[IO]) = handle(message)
+    stubborn.withTimeouts(HandlerTimeouts(30.millis)).handle(request("x/stuck")).timeout(2.seconds).map { reply =>
+      assertEquals(failure(reply).message: String, "x/stuck timed out after 30 milliseconds")
+    }
+
+  test("a handler's own error passes through a limit untouched"):
+    val boom = new ServerHandler[IO]:
+      def handle(message: JsonRpcMessage) = IO.raiseError(new RuntimeException("boom"))
+      def handleRecovering(message: JsonRpcMessage)(using cats.ApplicativeThrow[IO]) = handle(message)
+    boom.withTimeouts(HandlerTimeouts(1.second)).handle(request("x/boom")).attempt.map { result =>
+      assertEquals(result.left.map(_.getMessage), Left("boom"))
+    }
+
   test("a limit must be positive"):
     intercept[IllegalArgumentException](HandlerTimeouts(Duration.Zero))
     intercept[IllegalArgumentException](HandlerTimeouts(methods = Map("x/slow" -> (-1).second)))

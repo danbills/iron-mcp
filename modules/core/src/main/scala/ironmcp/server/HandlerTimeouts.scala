@@ -15,8 +15,15 @@ import scala.concurrent.duration.FiniteDuration
   * then the method's entry in `methods`, then `default`. With none of them, the
   * request runs as long as it takes, which is what [[McpServer]] does alone.
   *
-  * A request that runs out of time is cancelled (its fiber is canceled, so its
-  * finalizers run) and answered at once:
+  * `default` does not apply to the methods in `longLived`: a stream that is
+  * meant to stay open (`subscriptions/listen`, the Events extension's
+  * `events/stream`) is not a slow request. An entry in `methods` still bounds
+  * one of them.
+  *
+  * A request that runs out of time is answered at once, and its fiber is
+  * canceled without waiting: a handler stuck in an uncancelable region or a
+  * non-interruptible blocking call does not hold the reply back (its
+  * finalizers run when it does give way). The answer is:
   *
   *   - `tools/call` gets a `CallToolResult` with `isError`, because a tool that
   *     does not finish is a tool that failed at its job, and the model can read
@@ -29,7 +36,8 @@ import scala.concurrent.duration.FiniteDuration
 final case class HandlerTimeouts(
     default: Option[FiniteDuration] = None,
     methods: Map[String, FiniteDuration] = Map.empty,
-    tools: Map[String, FiniteDuration] = Map.empty
+    tools: Map[String, FiniteDuration] = Map.empty,
+    longLived: Set[String] = HandlerTimeouts.LongLived
 ):
   (default.toList ++ methods.values ++ tools.values).foreach { limit =>
     require(limit.length > 0, s"a handler timeout must be positive, got $limit")
@@ -41,9 +49,14 @@ final case class HandlerTimeouts(
       if method == (Method.ToolsCall.wire: String) then
         params.flatMap(_.hcursor.get[String]("name").toOption).flatMap(tools.get)
       else None
-    tool.orElse(methods.get(method)).orElse(default)
+    tool.orElse(methods.get(method)).orElse(default.filterNot(_ => longLived.contains(method)))
 
 object HandlerTimeouts:
+
+  /** Methods whose requests are streams meant to stay open, so `default`
+    * leaves them alone: `subscriptions/listen` and `events/stream`.
+    */
+  val LongLived: Set[String] = Set(Method.SubscriptionsListen.wire, "events/stream")
 
   /** One limit for every request. */
   def apply(limit: FiniteDuration): HandlerTimeouts = HandlerTimeouts(default = Some(limit))
@@ -78,7 +91,13 @@ object HandlerTimeouts:
       message match
         case request @ JsonRpcMessage.Request(_, method, params) =>
           timeouts.limitFor(method, params) match
-            case Some(limit) => F.timeoutTo(run, limit, F.pure(Some(timedOut(request, limit))))
+            case Some(limit) =>
+              // The handler's own errors travel as values, so the only error
+              // left is timeoutAndForget's TimeoutException.
+              F.flatMap(F.handleError(F.timeoutAndForget(F.map(F.attempt(run))(Some(_)), limit))(_ => None)) {
+                case Some(outcome) => F.fromEither(outcome)
+                case None          => F.pure(Some(timedOut(request, limit)))
+              }
             case None        => run
         case _ => run
 
