@@ -22,9 +22,11 @@ jvm="$root/target/it/fixture-jvm"
 
 # sbt 2 prints virtual paths: ${OUT} is target/out, ${CSR_CACHE} the coursier cache, and jars carry a >sha256-...
 # suffix (AGENTS.md, "sbt 2 Behavior That Bites"). sbt 2.1's `export` prints nothing, so this reads `show`'s
-# `[info] * Attributed(<path>)` lines.
+# `[info] * Attributed(<path>)` lines. With CI=true (GitHub Actions) the server colours its output despite -no-colors,
+# so ANSI escapes are stripped first.
 jvm_classpath() {
-  sbt -batch -no-colors "show fixtureJVM/Runtime/fullClasspath" 2>&1 | sed -n 's/^\[info\] \* Attributed(\(.*\))$/\1/p' \
+  sbt -batch -no-colors "show fixtureJVM/Runtime/fullClasspath" 2>&1 | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' \
+    | sed -n 's/^\[info\] \* Attributed(\(.*\))$/\1/p' \
     | sed -e "s#\${OUT}#$root/target/out#" -e "s#\${CSR_CACHE}#$HOME/.cache/coursier/v1#" -e "s#\${IVY_HOME}#$HOME/.ivy2#" -e 's#>.*$##' \
     | paste -sd:
 }
