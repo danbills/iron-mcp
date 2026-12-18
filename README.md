@@ -308,6 +308,25 @@ values on decode): absent optional fields are omitted rather than written as
 | `modules/server-card` (`iron-mcp-server-card`) | MCP Server Cards (`io.modelcontextprotocol/server-card`, SEP-2127) and `/.well-known/ai-catalog.json`, JVM-only |
 | `modules/apps`, `modules/apps-view` | MCP Apps (`io.modelcontextprotocol/ui`, `ext-apps` v2.2.0), server (JVM + Native) + Scala.js View |
 
+### Stdio limits
+
+`Stdio.serve` and `Stdio.pipe` bound what one peer can make the server hold,
+with `Stdio.Limits`: lines up to 4 MiB (`maxLineBytes`, counted in UTF-8 bytes
+and enforced while reading, so a line with no newline never fills the heap;
+a longer one is discarded and answered with `-32600`), 64 requests in flight
+(`maxConcurrentRequests`; one more is answered at once with `-32025`, so
+`notifications/cancelled` is always read), and 1024 replies and notifications
+waiting for stdout (`maxQueuedMessages`; past that, stdin is read no further).
+A request reusing the id of one still in flight is refused with `-32600`.
+
+```scala
+Stdio.serve(server, Stdio.Limits(maxLineBytes = 1048576, maxConcurrentRequests = 16))
+```
+
+`StdioClient.spawn(..., limits = StdioClient.Limits(...))` bounds the other
+side: a line from the child over `maxLineBytes` closes the connection, and at
+most `maxQueuedLines` lines wait for a child that is not reading its stdin.
+
 ### Streamable HTTP
 
 ```scala

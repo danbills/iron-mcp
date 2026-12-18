@@ -52,3 +52,8 @@ class StdioServeSuite extends CatsEffectSuite:
 
   test("run is serve as a stream, for a main method"):
     served(s"$discover\n")(Stdio.run(server).compile.drain).map(lines => assertEquals(lines.size, 1))
+
+  test("serve answers a line longer than maxLineBytes with -32600 and goes on reading"):
+    served(s"{\"pad\":\"${"x" * 300}\"}\n$discover\n")(Stdio.serve(server, Stdio.Limits(maxLineBytes = 256))).map { lines =>
+      assertEquals(lines.map(l => parse(l).flatMap(_.hcursor.downField("error").get[Int]("code")).toOption), List(Some(-32600), None))
+    }

@@ -63,3 +63,16 @@ class StdioProcessSuite extends CatsEffectSuite:
       case JsonRpcMessage.Success(_, result) => assertEquals(result, Json.obj("n" -> Json.arr(Json.fromInt(1), Json.fromInt(2))))
       case other                             => fail(s"$other")
     }
+
+  test("a line from the child longer than maxLineBytes closes the connection, failing the pending request"):
+    val script =
+      """read line
+        |printf '{"jsonrpc":"2.0","id":1,"result":{"pad":"%0200d"}}\n' 0
+        |cat > /dev/null""".stripMargin
+    StdioClient
+      .spawn[IO]("sh", List("-c", script), limits = StdioClient.Limits(maxLineBytes = 128, maxQueuedLines = 4))
+      .use(_.request(request).attempt)
+      .map {
+        case Left(McpClientError.Closed(reason)) => assert(reason.contains("longer than 128 bytes"), reason)
+        case other                               => fail(s"not closed: $other")
+      }
