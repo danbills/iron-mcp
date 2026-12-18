@@ -29,8 +29,18 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
   - `SsrfGuard` and `HttpWebhookTransport` (delivery-time DNS resolution, IANA non-globally-routable IPv4/IPv6 filtering, IP pinning with original `Host` and TLS SNI/hostname verification, redirect refusal, categorized error sanitization, plus offline `fromClient`/`fromHttpApp` adapters).
   - `Ed25519WebhookSigner` (JDK Ed25519 `v1a` signatures and RFC 8037 OKP JWK export/import for Server Cards).
   - `WebhookReceiverRoutes` and `SecretLookup` (256 KiB body limit, raw-byte signature verification, synchronous challenge echo, `503`/`425` subscribe/delivery race handling, and `/.well-known/mcp-webhook-receiver.json`).
-  - `EventsHttp` bridging `EventType` / `EventProvider` `x-mcp-header` annotations to `McpHttp.Config.paramHeaders` and `McpHttpClient`.
+  - `EventsHttp` bridging `EventType` / `EventProvider` `x-mcp-header` annotations to `McpHttp.Config.paramHeaders` and `McpHttpClient`, plus `EventsHttp.paramHeadersF`, `liveParamHeaders`, and `withLiveEventParamHeaders` for live `DynamicEventSet` header tracking.
+- **`iron-mcp-tasks`**:
+  - Implemented `ext-tasks` `2026-07-28` push subscriptions: `TaskMethod`, `TaskStatusNotificationParams` (`notifications/tasks` with `_meta["io.modelcontextprotocol/subscriptionId"]` and explicit `"ttlMs": null`), `TaskStore.subscribeTransitions` (in-memory and journaled), and `TaskServer` handling of `subscriptions/listen` (`taskIds`) with `-32021` capability checks, owner authorization, `notifications/subscriptions/acknowledged`, and race-free streaming.
+  - Preserved unknown top-level extension fields (`extensions: Map[String, Json]`) on `CreateTaskResult`, `GetTaskResult`, and `TaskStatusNotificationParams` via compile-time Mirror `openTaskWireCodec` (`ext-tasks` PR #32).
+  - Added `TaskServer.forOwner` / `TaskServer.withUnderlying` lightweight per-request views and `TasksClient.fromClient` / `withExtensions` / `capabilities` for multi-extension client composition.
+- **`iron-mcp-skills`**:
+  - Implemented `ext-skills` v0.1.0 `resources/directory/read` (`ReadResourceDirectoryParams`, `ReadResourceDirectoryResult`, `SkillsCapabilities`, `SkillOp.ReadDirectory`, `McpSkills.directoryMimeType`, static directory indexing in `SkillCatalog.load`, path-traversal guards returning `-32602`, and `SkillsClient.readResourceDirectory` / `directoryReadSupported`).
+  - Added `DynamicSkill[F]` (`resources: "dynamic"`) with on-demand `readFile` / `readDirectory` hooks and `SkillCatalog.empty` / `dynamic` / `dynamicForCaller` / `interpreterWith` / `forCallerWith`.
 - **`iron-mcp-auth`**:
+  - Added stateless AEAD `DpopNonce` (AES-256-GCM, optional JWK thumbprint binding, configurable `maxAge`/`clockSkew`/`emitOnSuccess`), `AuthError.UseDpopNonce`, `Dpop.Settings.nonce`, and `McpAuthServer.Config.withDpopNonce` emitting `401` `use_dpop_nonce` + `DPoP-Nonce` headers (`ext-auth` `dpop.mdx`).
+  - Added deterministic dual-challenge `Bearer` + `DPoP` `WWW-Authenticate` headers in `AuthChallenge` and `McpAuthServer` across `401` and `403` (`insufficient_scope`) responses, with asymmetric-only `dpopAlgs` filtering and `DPoP`-scoped error parameters.
+  - Added `WorkloadIdentity` (Workload Identity Federation / WAG client, `ext-auth` `workload-identity-federation.mdx`, `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `typ: oauth-wag+jwt`, optional DPoP + `use_dpop_nonce` retry, unauthenticated POST via `OAuthEndpoint.postUnauthenticated`) and `AuthorizationServerMetadata.supportsWorkloadIdentity`.
   - Updated `ClientMetadataDocument` to CIMD `draft-ietf-oauth-client-id-metadata-document-03` (MCP PR #3521): added `token_endpoint_auth_methods_supported` (defaulting to `["none"]`) alongside backwards-compatible singular `token_endpoint_auth_method`, `effectiveAuthMethods` / `selectAuthMethod`, rejection of `client_secret` / `client_secret_expires_at` / shared-secret methods / private JWKs / `jwks`+`jwks_uri` co-presence, stricter `draft-03` §3 `client_id` validation, `WireCodec` migration preserving nested nulls, and SSRF-/redirect-hardened `ClientMetadataDocument.fetch` (RFC 6890 filtering, no redirects, 5 KiB default cap, exact `client_id` match).
   - `Target.Event(name, webhookMutation)` and `AuthPolicy.event` / `withEvent` / `allowsEvent` / `method` helpers for per-event authorization, enforcing SEP-3415 mandatory authentication on `events/subscribe` and `events/unsubscribe` (never resolving to `Access.Public`).
   - `TokenClaims.principal: Option[String]` (`"$iss $sub"`, falling back to `clientId`) for collision-free cross-issuer principal binding in `EventsServer.forPrincipal`.
@@ -38,9 +48,10 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
   - Generalized `OtelServer`, `OtelStdio`, and `OtelHttp` from `McpServer[F]` to any `ServerHandler[F]` (enabling composition with `TaskServer`, `EventsServer`, and `SkillsServer`) and added `McpSemantics.extractTarget` across `events/*`, `tasks/*`, and `skills/get`.
 - **`iron-mcp-protocol`, `iron-mcp-core`, and `iron-mcp-http`**:
   - Restored optional `_meta: Option[MetaObject] = None` on `CreateMessageParams`, `ElicitFormParams`, `ElicitUrlParams`, `ElicitResult`, and `ListRootsResult` (MCP `draft` PR #3469).
-  - SEP-3415 error codes (`NotFound -32023`, `Forbidden -32024`, `ResourceExhausted -32025`, `Unsupported -32026`, `CallbackEndpointError -32027`) and `eventsListChanged` on `SubscriptionFilter`.
+  - SEP-3415 error codes (`NotFound -32023`, `Forbidden -32024`, `ResourceExhausted -32025`, `Unsupported -32026`, `CallbackEndpointError -32027`) and `eventsListChanged` / `taskIds` on `SubscriptionFilter`.
+  - Multi-extension client capability composition on `McpClient` (`extensions: Map[String, JsonObject]`, `capabilities`, `withExtensions`).
   - Concurrent per-request fiber execution and `notifications/cancelled` cancellation in `Stdio.pipe`.
-  - `Mcp-Name` mirroring for named event methods (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`), `Mcp-Param-*` header extraction/validation (`McpHeaders`, `McpHttp.Config.paramHeaders`, `McpHttpClient`), `onNotification` / `timeout` / `idleConnectionTime` on `McpHttpClient.ember`, and hardened SSE streaming lifecycle in `McpHttp`.
+  - `Mcp-Name` mirroring for named event methods (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`), `Mcp-Param-*` header extraction/validation (`McpHeaders`, `McpHttp.Config.paramHeaders`, effectful `paramHeadersF` overloads on `McpHttp.routes` / `routesFor`, `McpHttpClient`), `onNotification` / `timeout` / `idleConnectionTime` on `McpHttpClient.ember`, and hardened SSE streaming lifecycle in `McpHttp`.
 
 ### Fixed
 
@@ -49,6 +60,9 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
 - **`iron-mcp-tasks`**: Validated `CallToolParams._meta` and protocol version (`McpServer.checkVersion`) synchronously before spawning background tasks for both `taskTools` and `inputTools`; enforced TTL expiration in `TaskStore.cancel` and `TaskStore.update` (matching `get`) and switched `TaskState`/`TaskEvent` codecs to `WireCodec` to preserve nested `Json.Null`.
 - **`iron-mcp-http`**: Exposed and forwarded `onNotification` on `McpHttpClient.ember` (previously discarded SSE notifications such as `notifications/progress` and `events/stream` pushes).
 - **`iron-mcp-skills`**: Added missing Maven Central POM `description` in `build.sbt`.
+- **`iron-mcp-apps-view`**: Matched `ErrorCode.Forbidden` (`-32024`) directly by error code in `ViewAuth.classify`.
+- **`apps-probe`**: Overrode `handleEmitting` and `handleEmittingRecovering` on `Logged` so emitted notifications are forwarded.
+- **Cross-module `WireCodec` cleanup**: Replaced remaining legacy `.filter(!_._2.isNull)` / `ConfiguredCodec` helpers across `iron-mcp-auth`, `iron-mcp-skills`, `iron-mcp-apps`, and `iron-mcp-apps-view` with `ironmcp.protocol.WireCodec`, preserving intentional nested `Json.Null` values.
 
 ## [0.14.0] — 2026-12-10
 

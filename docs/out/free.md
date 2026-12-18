@@ -20,14 +20,14 @@ enum SkyOp[A]:
 val testSky = new (SkyOp ~> cats.Id):
   def apply[A](op: SkyOp[A]): A = op match
     case SkyOp.TitleOn(_) => "A total solar eclipse"
-// testSky: FunctionK[[A >: Nothing <: Any] =>> SkyOp[A], Id] = repl.MdocSession$MdocApp$$anon$1@264300c7
+// testSky: FunctionK[[A >: Nothing <: Any] =>> SkyOp[A], Id] = repl.MdocSession$MdocApp$$anon$1@24f890d8
 
 val title = Free.liftF(SkyOp.TitleOn("2024-04-08"))
 // title: Free[SkyOp, String] = Suspend(TitleOn("2024-04-08"))
 val caption = title.map(value => s"Tonight's sky story: $value")
 // caption: Free[SkyOp, String] = FlatMapped(
 //   c = Suspend(TitleOn("2024-04-08")),
-//   f = cats.free.Free$$Lambda/0x00000000158b3228@d3bf018
+//   f = cats.free.Free$$Lambda/0x000000006cdd39d0@69b7d41f
 // )
 val offlineResult = caption.foldMap(testSky)
 // offlineResult: String = "Tonight's sky story: A total solar eclipse"

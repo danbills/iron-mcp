@@ -109,13 +109,13 @@ val orderEvent: McpEvent[IO] = orderEventBuilder.fromBuffer[IO](
 //     _meta = None
 //   ),
 //   schemaEpoch = "9fb9d47df09ab1fb",
-//   validateArgs = ironmcp.events.McpEvent$Builder$$Lambda/0x000000000ea52ab0@db4b063,
-//   authorize = ironmcp.events.McpEvent$Builder$$Lambda/0x000000000ea52e88@4b099527,
+//   validateArgs = ironmcp.events.McpEvent$Builder$$Lambda/0x000000006ca567a8@db4b063,
+//   authorize = ironmcp.events.McpEvent$Builder$$Lambda/0x000000006ca56b80@4b099527,
 //   pollHandler = Some(
-//     ironmcp.events.McpEvent$Builder$$Lambda/0x000000000ea53818@6e798094
+//     ironmcp.events.McpEvent$Builder$$Lambda/0x000000006ca57510@6e798094
 //   ),
 //   streamHandler = Some(
-//     ironmcp.events.McpEvent$Builder$$Lambda/0x000000000ea56000@b8606a9
+//     ironmcp.events.McpEvent$Builder$$Lambda/0x000000006ca57b40@b8606a9
 //   ),
 //   webhookSource = Some(
 // ...
@@ -194,13 +194,13 @@ val discoveryDemo: IO[(Boolean, Boolean, List[String])] = for {
 // discoveryDemo: IO[Tuple3[Boolean, Boolean, List[String]]] = FlatMap(
 //   ioe = FlatMap(
 //     ioe = Delay(
-//       thunk = cats.effect.IO$$$Lambda/0x000000000e988678@1dd8e1fe,
+//       thunk = cats.effect.IO$$$Lambda/0x000000006c98a218@7d9c4c15,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.events.EventsClient$$$Lambda/0x000000000ea73788@487af78c,
+//     f = ironmcp.events.EventsClient$$$Lambda/0x000000006ca75798@1f53e98,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea2e780@3f823bf7,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000006ca2e780@1607dbde,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
@@ -252,13 +252,13 @@ val pollDemo: IO[List[OrderPlaced]] = for {
 // pollDemo: IO[List[OrderPlaced]] = FlatMap(
 //   ioe = FlatMap(
 //     ioe = Delay(
-//       thunk = cats.effect.IO$$$Lambda/0x000000000e988678@74cfbd91,
+//       thunk = cats.effect.IO$$$Lambda/0x000000006c98a218@69df402d,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.events.EventsClient$$$Lambda/0x000000000ea73788@2e4275e7,
+//     f = ironmcp.events.EventsClient$$$Lambda/0x000000006ca75798@76bc55e7,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000eace450@319b2134,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000006cad4450@5e95b456,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
@@ -308,13 +308,13 @@ val streamDemo: IO[List[OrderPlaced]] = for {
 // streamDemo: IO[List[OrderPlaced]] = FlatMap(
 //   ioe = FlatMap(
 //     ioe = Delay(
-//       thunk = cats.effect.IO$$$Lambda/0x000000000e988678@1fe8f973,
+//       thunk = cats.effect.IO$$$Lambda/0x000000006c98a218@76645d71,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.events.EventsClient$$$Lambda/0x000000000ea73788@16c2ec2a,
+//     f = ironmcp.events.EventsClient$$$Lambda/0x000000006ca75798@6529b5b8,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ead6c28@2b124e58,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000006cb34c10@712ec797,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
@@ -440,14 +440,14 @@ val webhookDemo: IO[(SubscribeEventsResult, WebhookBody)] = {
   }
 }
 // webhookDemo: IO[Tuple2[SubscribeEventsResult, WebhookBody]] = Uncancelable(
-//   body = cats.effect.IO$$$Lambda/0x000000000eb06418@4368588f,
+//   body = cats.effect.IO$$$Lambda/0x000000006cb07308@26afae0,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
 val (subscription, receivedWebhook) = webhookDemo.unsafeRunSync()
 // subscription: SubscribeEventsResult = SubscribeEventsResult(
 //   id = "sub_bb31ec6ca92b3167",
-//   refreshBefore = Some("2026-12-18T17:48:52.282Z"),
+//   refreshBefore = Some("2026-12-18T20:30:26.722Z"),
 //   cursor = Some("3"),
 //   truncated = false,
 //   deliveryStatus = None,
@@ -506,13 +506,13 @@ val httpDemo: IO[PollEventsResult] = for {
 // httpDemo: IO[PollEventsResult] = FlatMap(
 //   ioe = Map(
 //     ioe = Delay(
-//       thunk = cats.effect.kernel.SyncRef$$Lambda/0x000000000eabd348@1b1302f0,
+//       thunk = cats.effect.kernel.SyncRef$$Lambda/0x000000006cac07a8@5631a009,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.events.http.EventsHttp$$$Lambda/0x000000000ed3c178@1ab10e04,
+//     f = ironmcp.events.http.EventsHttp$$$Lambda/0x000000006cd40e48@7e9d4b02,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ec26ce8@2368f384,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000006cd3c7b0@79883939,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
