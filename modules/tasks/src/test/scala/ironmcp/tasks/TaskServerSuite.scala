@@ -140,6 +140,7 @@ class TaskServerSuite extends CatsEffectSuite:
       getRes <- server.handle(getReq)
       _ = assert(getRes.isDefined)
       getJson = resultOf(getRes)
+      _ = assertEquals(getJson.hcursor.get[String]("resultType"), Right("complete"))
       _ = assertEquals(getJson.hcursor.get[TaskStatus]("status"), Right(TaskStatus.Completed))
       _ = assertEquals(getJson.hcursor.get[Iso8601Timestamp]("createdAt"), json.hcursor.get[Iso8601Timestamp]("createdAt"))
       _ = assert(getJson.hcursor.get[Iso8601Timestamp]("lastUpdatedAt").isRight)
@@ -172,6 +173,9 @@ class TaskServerSuite extends CatsEffectSuite:
       )
       cancelRes <- server.handle(cancelReq)
       _ = assert(cancelRes.isDefined)
+      cancelJson = resultOf(cancelRes)
+      _ = assertEquals(cancelJson.asObject.map(_.keys.toSet), Some(Set("resultType")))
+      _ = assertEquals(cancelJson.hcursor.get[String]("resultType"), Right("complete"))
 
       // Poll tasks/get to verify status is Cancelled
       getReq = JsonRpcMessage.Request(
@@ -181,6 +185,7 @@ class TaskServerSuite extends CatsEffectSuite:
       )
       getRes <- server.handle(getReq)
       getJson = resultOf(getRes)
+      _ = assertEquals(getJson.hcursor.get[String]("resultType"), Right("complete"))
       _ = assertEquals(getJson.hcursor.get[TaskStatus]("status"), Right(TaskStatus.Cancelled))
     yield ()
 
@@ -336,4 +341,112 @@ class TaskServerSuite extends CatsEffectSuite:
           assertEquals(err.data.flatMap(_.hcursor.get[String]("requested").toOption), Some("2025-11-25"))
           assertEquals(err.data.flatMap(_.hcursor.get[List[String]]("supported").toOption), Some(List(LatestProtocolVersion: String)))
         case other => fail(s"expected Failure, got $other")
-      assertEquals(resultOf(okUpdate).hcursor.get[TaskStatus]("status"), Right(TaskStatus.Working))
+      assertEquals(resultOf(okUpdate).asObject.map(_.keys.toSet), Some(Set("resultType")))
+      assertEquals(resultOf(okUpdate).hcursor.get[String]("resultType"), Right("complete"))
+
+  test("tools/call rejects unsupported protocolVersion and invalid/missing _meta before creating background tasks for both taskTools and inputTools"):
+    val oldTasksMeta = RequestMeta(
+      protocolVersion = "2025-11-25",
+      clientCapabilities = ClientCapabilities(extensions = Some(Map(CapabilityName -> JsonObject.empty)))
+    ).asJson
+    // Shorthand tasks capability in _meta but missing required protocolVersion/clientCapabilities
+    val incompleteTasksMeta = Json.obj(CapabilityName -> Json.obj())
+
+    def errorCodeOf(reply: Option[JsonRpcMessage]): Option[Int] = reply match
+      case Some(JsonRpcMessage.Failure(_, err)) => Some(err.code.code)
+      case _                                    => None
+
+    val askTool = TaskTool[IO, SlowReportArgs]("ask_report", "Asks before reporting.") { (args, _) =>
+      IO.pure(s"Asked: ${args.seconds}")
+    }
+
+    for
+      random <- SecureRandom.javaSecuritySecureRandom[IO]
+      store  <- TaskStore.inMemory[IO](defaultPollIntervalMs = 50L)
+      baseServer = McpServer[IO](
+        info = serverInfo,
+        tools = Some(ToolSet.of(slowReportTool, askTool.mcpTool))
+      )
+      server = TaskServer[IO](
+        underlying = baseServer,
+        store = store,
+        random = random,
+        taskTools = Set("generate_report"),
+        defaultPollIntervalMs = 50L,
+        inputTools = List(askTool)
+      )
+      // taskTools: bad protocolVersion -> -32022, no task created
+      badVerTask <- server.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(1),
+          "tools/call",
+          Some(Json.obj("name" -> "generate_report".asJson, "arguments" -> Json.obj("seconds" -> 0.asJson), "_meta" -> oldTasksMeta))
+        )
+      )
+      // taskTools: incomplete _meta declaring tasks -> -32602, no task created
+      badMetaTask <- server.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(2),
+          "tools/call",
+          Some(Json.obj("name" -> "generate_report".asJson, "arguments" -> Json.obj("seconds" -> 0.asJson), "_meta" -> incompleteTasksMeta))
+        )
+      )
+      // taskTools: missing _meta -> -32602, no task created
+      noMetaTask <- server.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(3),
+          "tools/call",
+          Some(Json.obj("name" -> "generate_report".asJson, "arguments" -> Json.obj("seconds" -> 0.asJson)))
+        )
+      )
+      // inputTools: bad protocolVersion -> -32022, no task created
+      badVerInput <- server.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(4),
+          "tools/call",
+          Some(Json.obj("name" -> "ask_report".asJson, "arguments" -> Json.obj("seconds" -> 0.asJson), "_meta" -> oldTasksMeta))
+        )
+      )
+      // inputTools: incomplete _meta declaring tasks -> -32602, no task created
+      badMetaInput <- server.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(5),
+          "tools/call",
+          Some(Json.obj("name" -> "ask_report".asJson, "arguments" -> Json.obj("seconds" -> 0.asJson), "_meta" -> incompleteTasksMeta))
+        )
+      )
+      // inputTools: missing _meta -> -32602, no task created
+      noMetaInput <- server.handle(
+        JsonRpcMessage.Request(
+          RequestId.Num(6),
+          "tools/call",
+          Some(Json.obj("name" -> "ask_report".asJson, "arguments" -> Json.obj("seconds" -> 0.asJson)))
+        )
+      )
+      unfinished <- store.unfinished
+    yield
+      assertEquals(errorCodeOf(badVerTask), Some(-32022))
+      assertEquals(errorCodeOf(badMetaTask), Some(-32602))
+      assertEquals(errorCodeOf(noMetaTask), Some(-32602))
+      assertEquals(errorCodeOf(badVerInput), Some(-32022))
+      assertEquals(errorCodeOf(badMetaInput), Some(-32602))
+      assertEquals(errorCodeOf(noMetaInput), Some(-32602))
+      assertEquals(unfinished, Nil)
+
+  test("tasks/cancel and tasks/update return -32602 for expired finished tasks"):
+    def errorCodeOf(reply: Option[JsonRpcMessage]): Option[Int] = reply match
+      case Some(JsonRpcMessage.Failure(_, err)) => Some(err.code.code)
+      case _                                    => None
+
+    for
+      server <- setupServer
+      _      <- server.store.create("t-exp", 50L, 20L, IO.unit, None)
+      _      <- server.store.complete("t-exp", CallToolResult.text("done"))
+      _      <- IO.sleep(50.millis)
+      getExp <- server.handle(JsonRpcMessage.Request(RequestId.Num(1), "tasks/get", Some(Json.obj("taskId" -> "t-exp".asJson, "_meta" -> tasksMeta))))
+      canExp <- server.handle(JsonRpcMessage.Request(RequestId.Num(2), "tasks/cancel", Some(Json.obj("taskId" -> "t-exp".asJson, "_meta" -> tasksMeta))))
+      updExp <- server.handle(JsonRpcMessage.Request(RequestId.Num(3), "tasks/update", Some(Json.obj("taskId" -> "t-exp".asJson, "inputResponses" -> Json.obj(), "_meta" -> tasksMeta))))
+    yield
+      assertEquals(errorCodeOf(getExp), Some(-32602))
+      assertEquals(errorCodeOf(canExp), Some(-32602))
+      assertEquals(errorCodeOf(updExp), Some(-32602))

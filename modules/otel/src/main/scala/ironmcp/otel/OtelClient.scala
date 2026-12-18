@@ -1,7 +1,7 @@
 package ironmcp
 package otel
 
-import cats.effect.{Async, Clock}
+import cats.effect.{Clock, MonadCancelThrow}
 import cats.syntax.all.*
 import io.circe.{Json, JsonObject}
 import ironmcp.client.ClientTransport
@@ -20,15 +20,11 @@ object OtelClient:
       transport: ClientTransport[F],
       telemetry: McpTelemetry[F],
       networkTransport: String = "unknown"
-  )(using F: Async[F]): ClientTransport[F] = new ClientTransport[F]:
+  )(using F: MonadCancelThrow[F], clock: Clock[F]): ClientTransport[F] = new ClientTransport[F]:
 
     def request(message: JsonRpcMessage.Request): F[JsonRpcMessage] =
       val methodStr = message.method: String
-      val targetOpt: Option[String] = methodStr match
-        case "tools/call"     => message.params.flatMap(_.hcursor.get[String]("name").toOption)
-        case "resources/read" => message.params.flatMap(_.hcursor.get[String]("uri").toOption)
-        case "prompts/get"    => message.params.flatMap(_.hcursor.get[String]("name").toOption)
-        case _                => None
+      val targetOpt = McpSemantics.extractTarget(methodStr, message.params)
 
       val spanName = targetOpt.fold(methodStr)(t => s"$methodStr $t")
       val initialAttrs = List(

@@ -51,7 +51,7 @@ final case class OrderPlaced(
 
 val orderBuffer: ReplayBuffer[IO] =
   ReplayBuffer.inMemory[IO](maxRetained = 256).unsafeRunSync()
-// orderBuffer: ReplayBuffer[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.events.ReplayBuffer$$anon$1@60af27a3
+// orderBuffer: ReplayBuffer[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.events.ReplayBuffer$$anon$1@53f489cf
 
 val orderEventBuilder = McpEvent[OrderFilter, OrderPlaced](
   name = "orders.placed",
@@ -63,7 +63,7 @@ val orderEventBuilder = McpEvent[OrderFilter, OrderPlaced](
   ),
   headerParams = Map("tenant" -> "Tenant", "region" -> "Region")
 )
-// orderEventBuilder: Builder[OrderFilter, OrderPlaced] = ironmcp.events.McpEvent$Builder@ad9fb9a
+// orderEventBuilder: Builder[OrderFilter, OrderPlaced] = ironmcp.events.McpEvent$Builder@5d7ca3df
 
 val orderEvent: McpEvent[IO] = orderEventBuilder.fromBuffer[IO](
   bufferFor = _ => IO.pure(orderBuffer),
@@ -109,13 +109,13 @@ val orderEvent: McpEvent[IO] = orderEventBuilder.fromBuffer[IO](
 //     _meta = None
 //   ),
 //   schemaEpoch = "9fb9d47df09ab1fb",
-//   validateArgs = ironmcp.events.McpEvent$Builder$$Lambda/0x0000000062a767a8@49e83721,
-//   authorize = ironmcp.events.McpEvent$Builder$$Lambda/0x0000000062a76b80@b8f94b1,
+//   validateArgs = ironmcp.events.McpEvent$Builder$$Lambda/0x000000000ea52ab0@db4b063,
+//   authorize = ironmcp.events.McpEvent$Builder$$Lambda/0x000000000ea52e88@4b099527,
 //   pollHandler = Some(
-//     ironmcp.events.McpEvent$Builder$$Lambda/0x0000000062a77510@2f8625a1
+//     ironmcp.events.McpEvent$Builder$$Lambda/0x000000000ea53818@6e798094
 //   ),
 //   streamHandler = Some(
-//     ironmcp.events.McpEvent$Builder$$Lambda/0x0000000062a77b40@e141985
+//     ironmcp.events.McpEvent$Builder$$Lambda/0x000000000ea56000@b8606a9
 //   ),
 //   webhookSource = Some(
 // ...
@@ -139,12 +139,12 @@ Use `EventSet.of(...)` for a fixed catalog, or `EventSet.dynamic[IO](...)` (`Dyn
 ```scala
 val dynamicCatalog: DynamicEventSet[IO] =
   EventSet.dynamic[IO](initial = List(orderEvent)).unsafeRunSync()
-// dynamicCatalog: DynamicEventSet[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.events.DynamicEventSet@60fb972
+// dynamicCatalog: DynamicEventSet[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.events.DynamicEventSet@27c1e12a
 
 val baseServer: McpServer[IO] = McpServer[IO](
   info = Implementation(name = "orders-service", version = "1.0.0")
 )
-// baseServer: McpServer[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.server.McpServer@77605b5c
+// baseServer: McpServer[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.server.McpServer@795d5c4b
 
 val eventsServer: EventsServer[IO] = EventsServer[IO](
   underlying = baseServer,
@@ -155,7 +155,7 @@ val eventsServer: EventsServer[IO] = EventsServer[IO](
     maxConcurrentStreamsPerPrincipal = Some(4)
   )
 )
-// eventsServer: EventsServer[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.events.EventsServer@52b5477a
+// eventsServer: EventsServer[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.events.EventsServer@420d5f64
 ```
 
 For multi-tenant or authenticated transports (and mandatory for webhook subscriptions), bind the caller's identity per request with `forPrincipal`. The returned view shares the underlying stream concurrency limiter with zero extra allocations:
@@ -164,7 +164,14 @@ For multi-tenant or authenticated transports (and mandatory for webhook subscrip
 val acmeServer: EventsServer[IO] = eventsServer.forPrincipal(Some("acme"))
 ```
 
-If an authenticated transport also builds a per-request scoped `McpServer`, combine `eventsServer.withUnderlying(scopedMcp).forPrincipal(Some(claims.subject))`.
+If an authenticated transport (`iron-mcp-auth`) builds a per-request scoped server, declare event scopes on `AuthPolicy` with `policy.withEvent("orders.placed", "events:orders:read")` (webhook `events/subscribe` and `events/unsubscribe` always require authentication even if an event is `Access.Public`), filter the catalog per caller so hidden event types never leak in `events/list` or cursors, and bind `claims.principal`:
+
+```scala
+val scopedEvents = eventsServer
+  .withUnderlying(scopedMcp)
+  .withProvider(dynamicCatalog.filter(et => policy.allowsEvent(et.name, claims)))
+  .forPrincipal(claims.principal)
+```
 
 ---
 
@@ -187,13 +194,13 @@ val discoveryDemo: IO[(Boolean, Boolean, List[String])] = for {
 // discoveryDemo: IO[Tuple3[Boolean, Boolean, List[String]]] = FlatMap(
 //   ioe = FlatMap(
 //     ioe = Delay(
-//       thunk = cats.effect.IO$$$Lambda/0x00000000629aa218@528185a1,
+//       thunk = cats.effect.IO$$$Lambda/0x000000000e988678@1dd8e1fe,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.events.EventsClient$$$Lambda/0x0000000062a95798@23d3bd00,
+//     f = ironmcp.events.EventsClient$$$Lambda/0x000000000ea73788@487af78c,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000062a4e780@46048d72,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ea2e780@3f823bf7,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
@@ -245,13 +252,13 @@ val pollDemo: IO[List[OrderPlaced]] = for {
 // pollDemo: IO[List[OrderPlaced]] = FlatMap(
 //   ioe = FlatMap(
 //     ioe = Delay(
-//       thunk = cats.effect.IO$$$Lambda/0x00000000629aa218@344d05f1,
+//       thunk = cats.effect.IO$$$Lambda/0x000000000e988678@74cfbd91,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.events.EventsClient$$$Lambda/0x0000000062a95798@6abf2254,
+//     f = ironmcp.events.EventsClient$$$Lambda/0x000000000ea73788@2e4275e7,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000062af4450@54baa9be,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000eace450@319b2134,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
@@ -301,13 +308,13 @@ val streamDemo: IO[List[OrderPlaced]] = for {
 // streamDemo: IO[List[OrderPlaced]] = FlatMap(
 //   ioe = FlatMap(
 //     ioe = Delay(
-//       thunk = cats.effect.IO$$$Lambda/0x00000000629aa218@3637d146,
+//       thunk = cats.effect.IO$$$Lambda/0x000000000e988678@1fe8f973,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.events.EventsClient$$$Lambda/0x0000000062a95798@6a0928fc,
+//     f = ironmcp.events.EventsClient$$$Lambda/0x000000000ea73788@16c2ec2a,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000062b54c10@79371a6b,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ead6c28@2b124e58,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
@@ -340,11 +347,11 @@ println(s"public=$publicOk, metadata=$metaOk, private=$privateOk")
 
 // Production outbound transport (resolves DNS per delivery, blocks private IPs):
 val prodTransport: WebhookTransport[IO] = HttpWebhookTransport.default[IO]
-// prodTransport: WebhookTransport[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.events.http.HttpWebhookTransport$$anon$1@4d2ea907
+// prodTransport: WebhookTransport[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.events.http.HttpWebhookTransport$$anon$1@2c344d99
 
 // Optional Ed25519 signer ("v1a,<base64>") + Server Card JWK:
 val ed25519Signer = Ed25519WebhookSigner.generate(kid = "orders-2026-01")
-// ed25519Signer: Ed25519WebhookSigner = ironmcp.events.http.Ed25519WebhookSigner@5aad240f
+// ed25519Signer: Ed25519WebhookSigner = ironmcp.events.http.Ed25519WebhookSigner@6e7f53d8
 println(s"Server Card JWK kty=${ed25519Signer.jwk("kty")}, crv=${ed25519Signer.jwk("crv")}")
 // Server Card JWK kty=Some("OKP"), crv=Some("Ed25519")
 ```
@@ -433,14 +440,14 @@ val webhookDemo: IO[(SubscribeEventsResult, WebhookBody)] = {
   }
 }
 // webhookDemo: IO[Tuple2[SubscribeEventsResult, WebhookBody]] = Uncancelable(
-//   body = cats.effect.IO$$$Lambda/0x0000000062b26418@7841bbaa,
+//   body = cats.effect.IO$$$Lambda/0x000000000eb06418@4368588f,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
 val (subscription, receivedWebhook) = webhookDemo.unsafeRunSync()
 // subscription: SubscribeEventsResult = SubscribeEventsResult(
 //   id = "sub_bb31ec6ca92b3167",
-//   refreshBefore = Some("2026-12-18T14:36:18.927Z"),
+//   refreshBefore = Some("2026-12-18T17:48:52.282Z"),
 //   cursor = Some("3"),
 //   truncated = false,
 //   deliveryStatus = None,
@@ -499,13 +506,13 @@ val httpDemo: IO[PollEventsResult] = for {
 // httpDemo: IO[PollEventsResult] = FlatMap(
 //   ioe = Map(
 //     ioe = Delay(
-//       thunk = cats.effect.kernel.SyncRef$$Lambda/0x0000000062adf888@70f4f805,
+//       thunk = cats.effect.kernel.SyncRef$$Lambda/0x000000000eabd348@1b1302f0,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.events.http.EventsHttp$$$Lambda/0x0000000062d21630@5319602f,
+//     f = ironmcp.events.http.EventsHttp$$$Lambda/0x000000000ed3c178@1ab10e04,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000062d1c7b0@123ccc65,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ec26ce8@2368f384,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
@@ -523,7 +530,16 @@ println(s"HTTP poll cursor=${httpPoll.cursor}, nextPollMs=${httpPoll.nextPollMs}
 // HTTP poll cursor=Some(4), nextPollMs=50
 ```
 
-In production HTTP clients, pass the same `paramHeaders` lookup to `McpHttpClient.ember(endpoint, paramHeaders = paramLookup)`.
+In production HTTP clients, pass `paramHeaders`, an `onNotification` router (for SSE `events/stream` push notifications and progress), and an `idleConnectionTime` above `3 * heartbeatMs` (or `Duration.Inf`) so Ember does not close quiet SSE streams:
+
+```scala
+val transportRes = McpHttpClient.ember[IO](
+  endpoint = endpoint,
+  paramHeaders = paramLookup,
+  onNotification = Some(router),
+  idleConnectionTime = Some(Duration.Inf)
+)
+```
 
 ---
 

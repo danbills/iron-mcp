@@ -126,7 +126,7 @@ class TaskInputSuite extends CatsEffectSuite:
       _                  <- IO.sleep(20.millis)
       after              <- store.get(id, None)
     yield
-      assertEquals(cancelled.status, TaskStatus.Cancelled)
+      assertEquals(cancelled, CancelTaskResult())
       assertEquals(after.map(_.status), Some(TaskStatus.Cancelled))
   }
 
@@ -152,7 +152,10 @@ class TaskInputSuite extends CatsEffectSuite:
       _     <- store.create("t-x", 10L, 10000L, IO.unit, None)
       _     <- store.requireInput("t-x", Map("k" -> Json.obj()))
       upd   <- store.update("t-x", Map("k" -> Json.True), None)
-    yield assertEquals(upd.map(_.status), Some(TaskStatus.Working))
+      snap  <- store.get("t-x", None)
+    yield
+      assertEquals(upd, Some(UpdateTaskResult()))
+      assertEquals(snap.map(_.status), Some(TaskStatus.Working))
   }
 
   test("a plain tool's input_required result is reported, not lost") {

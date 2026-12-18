@@ -4,21 +4,39 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+### Breaking
+
+- **`iron-mcp-tasks`**: Aligned wire results with the `ext-tasks` `2026-07-28` schema (`schema/2026-07-28/schema.ts`):
+  - `CancelTaskResult` and `UpdateTaskResult` are now empty acknowledgements `(resultType: ResultType = ResultType.Complete, _meta: Option[ResultMeta] = None)` (`{"resultType": "complete"}`), removing `taskId` and `status`.
+  - `CreateTaskResult` and `GetTaskResult` now require `createdAt: Iso8601Timestamp` and `lastUpdatedAt: Iso8601Timestamp` (instead of `Option`), emit explicit `"ttlMs": null` when unlimited (`ttlMs = None`), and include optional `statusMessage` / `_meta`; `GetTaskResult` now encodes `"resultType": "complete"` and rejects non-`complete` on decode.
+
 ### Added
 
 - **`iron-mcp-events`** (cross-built JVM + Scala Native): MCP Events extension (`io.modelcontextprotocol/events`, Beta / SEP-3415).
-  - Typed `McpEvent` definitions with compile-time derived Iron/JSON Schemas for `inputSchema` and `payloadSchema`, `x-mcp-header` annotations, `EventSet`, and `DynamicEventSet` with `notifications/events/list_changed`.
-  - `ReplayBuffer` (`inMemory` bounded cursor replay + live fan-out with slow-consumer gap detection; `nonReplayable` live-only), `EventsServer` (capability advertisement, `events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`, `forPrincipal` per-request binding, concurrent stream quotas, and heartbeats), and `EventsClient` (`listEvents`/`listAllEvents` with `x-mcp-header` validation, `poll`/`pollStream`, `stream`/`streamResilient` with a `3 * heartbeatMs` stall watchdog and jittered exponential backoff, `subscribe`/`unsubscribe`, and typed helpers).
+  - Typed `McpEvent` definitions with compile-time derived Iron/JSON Schemas for `inputSchema` and `payloadSchema`, `x-mcp-header` annotations, `EventSet`, `DynamicEventSet` with `notifications/events/list_changed`, and `EventProvider.filter` (re-paginated catalog filtering that hides unauthorized event names from cursors while preserving `listChanged`).
+  - `ReplayBuffer` (`inMemory` bounded cursor replay + live fan-out with slow-consumer gap detection; `nonReplayable` live-only), `EventsServer` (capability advertisement, `events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`, `forPrincipal` / `withProvider` / `withUnderlying` per-request views sharing the stream limiter, concurrent stream quotas, and heartbeats), and `EventsClient` (`listEvents`/`listAllEvents` with `x-mcp-header` validation, `poll`/`pollStream`, `stream`/`streamResilient` with a `3 * heartbeatMs` stall watchdog and jittered exponential backoff, `subscribe`/`unsubscribe`, and typed helpers).
   - Outbound webhook engine: `WebhookSigning` (cross-platform Standard Webhooks HMAC-SHA256 `v1` signing/verification with dual-secret rotation), event-sourced `WebhookStore` built on `iron-mcp-eventlog` (`FileWebhookStore` on the JVM), and `WebhookDispatcher` (5-step endpoint verification, canonical `SubscriptionKey`, 3-state `TtlSpec`, per-principal quotas, bounded retries, safe out-of-order watermark tracking, rolling failure-window suspension, control envelopes, expiry sweeping, and `recover`).
 - **`iron-mcp-events-http`** (JVM-only): Streamable HTTP and webhook transport support for `iron-mcp-events`.
   - `SsrfGuard` and `HttpWebhookTransport` (delivery-time DNS resolution, IANA non-globally-routable IPv4/IPv6 filtering, IP pinning with original `Host` and TLS SNI/hostname verification, redirect refusal, categorized error sanitization, plus offline `fromClient`/`fromHttpApp` adapters).
   - `Ed25519WebhookSigner` (JDK Ed25519 `v1a` signatures and RFC 8037 OKP JWK export/import for Server Cards).
   - `WebhookReceiverRoutes` and `SecretLookup` (256 KiB body limit, raw-byte signature verification, synchronous challenge echo, `503`/`425` subscribe/delivery race handling, and `/.well-known/mcp-webhook-receiver.json`).
   - `EventsHttp` bridging `EventType` / `EventProvider` `x-mcp-header` annotations to `McpHttp.Config.paramHeaders` and `McpHttpClient`.
+- **`iron-mcp-auth`**:
+  - `Target.Event(name, webhookMutation)` and `AuthPolicy.event` / `withEvent` / `allowsEvent` / `method` helpers for per-event authorization, enforcing SEP-3415 mandatory authentication on `events/subscribe` and `events/unsubscribe` (never resolving to `Access.Public`).
+  - `TokenClaims.principal: Option[String]` (`"$iss $sub"`, falling back to `clientId`) for collision-free cross-issuer principal binding in `EventsServer.forPrincipal`.
+- **`iron-mcp-otel`**:
+  - Generalized `OtelServer`, `OtelStdio`, and `OtelHttp` from `McpServer[F]` to any `ServerHandler[F]` (enabling composition with `TaskServer`, `EventsServer`, and `SkillsServer`) and added `McpSemantics.extractTarget` across `events/*`, `tasks/*`, and `skills/get`.
 - **`iron-mcp-protocol`, `iron-mcp-core`, and `iron-mcp-http`**:
   - SEP-3415 error codes (`NotFound -32023`, `Forbidden -32024`, `ResourceExhausted -32025`, `Unsupported -32026`, `CallbackEndpointError -32027`) and `eventsListChanged` on `SubscriptionFilter`.
   - Concurrent per-request fiber execution and `notifications/cancelled` cancellation in `Stdio.pipe`.
-  - `Mcp-Name` mirroring for named event methods (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`), `Mcp-Param-*` header extraction/validation (`McpHeaders`, `McpHttp.Config.paramHeaders`, `McpHttpClient`), and hardened SSE streaming lifecycle in `McpHttp`.
+  - `Mcp-Name` mirroring for named event methods (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`), `Mcp-Param-*` header extraction/validation (`McpHeaders`, `McpHttp.Config.paramHeaders`, `McpHttpClient`), `onNotification` / `timeout` / `idleConnectionTime` on `McpHttpClient.ember`, and hardened SSE streaming lifecycle in `McpHttp`.
+
+### Fixed
+
+- **`iron-mcp-auth`**: Scoped `AuthPolicy.publicListing` strictly to read-only discovery and listing methods (`AuthPolicy.ListingMethods`), keeping non-listing methods (`tasks/*`, `subscriptions/listen`, `skills/get`, `ping`, unknown methods) fail-closed behind `Access.SignedIn`; refused named-target methods (`Target.NamedMethods`) when `Mcp-Name` is missing or empty.
+- **`iron-mcp-otel`**: Delegated `OtelHttp.routes` / `routesFor` directly to `McpHttp.routesFor` instead of duplicating HTTP parsing/framing, keeping CORS, `415` `Content-Type` enforcement, duplicate `Origin`/`Host` rejection, `MCP-Protocol-Version` response headers, `Mcp-Name`/`Mcp-Param-*` validation, SSE streaming, and notification delivery in lockstep with `McpHttp`.
+- **`iron-mcp-tasks`**: Validated `CallToolParams._meta` and protocol version (`McpServer.checkVersion`) synchronously before spawning background tasks for both `taskTools` and `inputTools`; enforced TTL expiration in `TaskStore.cancel` and `TaskStore.update` (matching `get`) and switched `TaskState`/`TaskEvent` codecs to `WireCodec` to preserve nested `Json.Null`.
+- **`iron-mcp-http`**: Exposed and forwarded `onNotification` on `McpHttpClient.ember` (previously discarded SSE notifications such as `notifications/progress` and `events/stream` pushes).
 
 ## [0.14.0] — 2026-12-10
 

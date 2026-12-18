@@ -261,3 +261,211 @@ class McpAuthServerSuite extends CatsEffectSuite:
         java.nio.file.Files.delete(path)
       })
     }
+
+  test("AuthPolicy.publicListing opens only discovery/listing methods and keeps non-listing methods fail-closed"):
+    val openPolicy = policy.publicListing
+    assertEquals(openPolicy.methods, Access.SignedIn)
+
+    val expectedPublic = List(
+      "server/discover",
+      "tools/list",
+      "resources/list",
+      "resources/templates/list",
+      "prompts/list",
+      "events/list",
+      "skills/list"
+    )
+    expectedPublic.foreach { m =>
+      assertEquals(openPolicy.access(Target.of(m, None)), Some(Access.Public), s"$m should be public")
+      assert(openPolicy.allows(Target.of(m, None), None), s"$m should allow anonymous callers")
+    }
+
+    val expectedClosed = List(
+      "tasks/get",
+      "tasks/cancel",
+      "tasks/update",
+      "tasks/list",
+      "tasks/result",
+      "subscriptions/listen",
+      "skills/get",
+      "ping",
+      "unknown/method"
+    )
+    expectedClosed.foreach { m =>
+      assertEquals(openPolicy.access(Target.of(m, None)), Some(Access.SignedIn), s"$m should require sign-in")
+      assert(!openPolicy.allows(Target.of(m, None), None), s"$m must deny anonymous callers")
+    }
+
+    val namedMethods = List(
+      "tools/call",
+      "resources/read",
+      "prompts/get",
+      "events/poll",
+      "events/stream",
+      "events/subscribe",
+      "events/unsubscribe"
+    )
+    val signedIn = TokenClaims(issuer, Some("alice"), List(audience), exp = now + 3600, scope = Some("reports:read reports:export"))
+    namedMethods.foreach { m =>
+      assertEquals(openPolicy.access(Target.of(m, None)), None, s"$m without Mcp-Name must fail closed as None")
+      assertEquals(openPolicy.access(Target.of(m, Some(""))), None, s"$m with empty Mcp-Name must fail closed as None")
+      assert(!openPolicy.allows(Target.of(m, None), None), s"$m without Mcp-Name must deny anonymous")
+      assert(!openPolicy.allows(Target.of(m, None), Some(signedIn)), s"$m without Mcp-Name must deny signed-in")
+      assertEquals(openPolicy.copy(methods = Access.Public).access(Target.of(m, None)), None, s"$m without Mcp-Name must stay None even if methods=Public")
+    }
+
+    // End-to-end HTTP verification under routesForOptional + publicListing
+    val echoHandler = new ServerHandler[IO]:
+      def handle(message: ironmcp.protocol.JsonRpcMessage): IO[Option[ironmcp.protocol.JsonRpcMessage]] =
+        message match
+          case ironmcp.protocol.JsonRpcMessage.Request(id, _, _) =>
+            IO.pure(Some(ironmcp.protocol.JsonRpcMessage.Success(id, Json.obj("ok" -> true.asJson))))
+          case _ => IO.pure(None)
+      def handleRecovering(message: ironmcp.protocol.JsonRpcMessage)(using cats.ApplicativeThrow[IO]): IO[Option[ironmcp.protocol.JsonRpcMessage]] =
+        handle(message)
+
+    val app = McpAuthServer
+      .routesForOptional(hsValidator, config.copy(policy = openPolicy))((_, _) => IO.pure(Right(echoHandler)))
+      .orNotFound
+
+    for
+      allowedStatuses <- cats.syntax.all.toTraverseOps(expectedPublic).traverse(m => app.run(mcp(m)).map(r => m -> r.status))
+      deniedStatuses  <- cats.syntax.all.toTraverseOps(expectedClosed).traverse(m => app.run(mcp(m)).map(r => m -> r.status))
+      eventDenied     <- cats.syntax.all
+                           .toTraverseOps(List("events/poll", "events/stream", "events/subscribe", "events/unsubscribe"))
+                           .traverse(m => app.run(mcp(m, Some("order.created"))).map(r => m -> r.status))
+    yield
+      allowedStatuses.foreach { (m, st) => assertEquals(st, Status.Ok, s"anonymous $m should succeed") }
+      deniedStatuses.foreach { (m, st) => assertEquals(st, Status.Unauthorized, s"anonymous $m must return 401") }
+      eventDenied.foreach { (m, st) => assertEquals(st, Status.Unauthorized, s"anonymous $m must return 401") }
+
+  test("Target.Event enforces event scopes, fail-closed unlisted events, and SEP-3415 mandatory auth on webhooks"):
+    val eventPolicy = policy
+      .withEvent("public.feed", Access.Public)
+      .withEvent("order.created", "events:orders")
+      .publicListing
+
+    assertEquals(Target.of("events/poll", Some("order.created")), Target.Event("order.created", webhookMutation = false))
+    assertEquals(Target.of("events/stream", Some("order.created")), Target.Event("order.created", webhookMutation = false))
+    assertEquals(Target.of("events/subscribe", Some("order.created")), Target.Event("order.created", webhookMutation = true))
+    assertEquals(Target.of("events/unsubscribe", Some("order.created")), Target.Event("order.created", webhookMutation = true))
+    assertEquals(Target.Event("order.created").label, "event:order.created")
+    assertEquals(Target.Event("order.created", webhookMutation = true).label, "event:order.created:webhook")
+
+    // Metadata scopes include event scopes
+    assert(eventPolicy.scopes.contains("events:orders"))
+
+    // SEP-3415 mandatory auth invariant: Access.Public upgrades to Access.SignedIn for subscribe/unsubscribe
+    assertEquals(eventPolicy.access(Target.of("events/poll", Some("public.feed"))), Some(Access.Public))
+    assertEquals(eventPolicy.access(Target.of("events/stream", Some("public.feed"))), Some(Access.Public))
+    assertEquals(eventPolicy.access(Target.of("events/subscribe", Some("public.feed"))), Some(Access.SignedIn))
+    assertEquals(eventPolicy.access(Target.of("events/unsubscribe", Some("public.feed"))), Some(Access.SignedIn))
+    assert(!eventPolicy.allows(Target.of("events/subscribe", Some("public.feed")), None))
+    assert(!eventPolicy.allows(Target.of("events/unsubscribe", Some("public.feed")), None))
+
+    // Scoped event preserves required scopes on webhook subscribe/unsubscribe
+    assertEquals(eventPolicy.access(Target.of("events/subscribe", Some("order.created"))), Some(Access.Scopes(Set("events:orders"))))
+    assertEquals(eventPolicy.access(Target.of("events/unsubscribe", Some("order.created"))), Some(Access.Scopes(Set("events:orders"))))
+
+    // Unlisted event fails closed as None
+    assertEquals(eventPolicy.access(Target.of("events/poll", Some("secret.event"))), None)
+    assertEquals(eventPolicy.access(Target.of("events/subscribe", Some("secret.event"))), None)
+
+    // allowsEvent helpers (Option[TokenClaims] and TokenClaims overloads)
+    val noScopeClaims    = TokenClaims(issuer, Some("alice"), List(audience), exp = now + 3600)
+    val orderScopeClaims = TokenClaims(issuer, Some("alice"), List(audience), exp = now + 3600, scope = Some("events:orders"))
+    assert(eventPolicy.allowsEvent("public.feed", None))
+    assert(!eventPolicy.allowsEvent("order.created", None))
+    assert(!eventPolicy.allowsEvent("order.created", Some(noScopeClaims)))
+    assert(!eventPolicy.allowsEvent("order.created", noScopeClaims))
+    assert(eventPolicy.allowsEvent("order.created", Some(orderScopeClaims)))
+    assert(eventPolicy.allowsEvent("order.created", orderScopeClaims))
+    assert(!eventPolicy.allowsEvent("secret.event", orderScopeClaims))
+
+    // End-to-end HTTP checks under routesForOptional
+    val echoHandler = new ServerHandler[IO]:
+      def handle(message: ironmcp.protocol.JsonRpcMessage): IO[Option[ironmcp.protocol.JsonRpcMessage]] =
+        message match
+          case ironmcp.protocol.JsonRpcMessage.Request(id, _, _) =>
+            IO.pure(Some(ironmcp.protocol.JsonRpcMessage.Success(id, Json.obj("ok" -> true.asJson))))
+          case _ => IO.pure(None)
+      def handleRecovering(message: ironmcp.protocol.JsonRpcMessage)(using cats.ApplicativeThrow[IO]): IO[Option[ironmcp.protocol.JsonRpcMessage]] =
+        handle(message)
+
+    val app        = McpAuthServer.routesForOptional(hsValidator, config.copy(policy = eventPolicy))((_, _) => IO.pure(Right(echoHandler))).orNotFound
+    val plainTok   = Some(hs(claims()))
+    val ordersTok  = Some(hs(claims(scope = "events:orders")))
+    for
+      // Public event: poll & stream allowed anonymously, subscribe & unsubscribe MUST require auth (401)
+      pubPollAnon   <- app.run(mcp("events/poll", Some("public.feed")))
+      pubStreamAnon <- app.run(mcp("events/stream", Some("public.feed")))
+      pubSubAnon    <- app.run(mcp("events/subscribe", Some("public.feed")))
+      pubUnsubAnon  <- app.run(mcp("events/unsubscribe", Some("public.feed")))
+      pubSubAuth    <- app.run(mcp("events/subscribe", Some("public.feed"), plainTok))
+      pubUnsubAuth  <- app.run(mcp("events/unsubscribe", Some("public.feed"), plainTok))
+      // Scoped event: anonymous -> 401 with scope; plain token -> 403 insufficient_scope; scoped token -> 200
+      ordPollAnon   <- app.run(mcp("events/poll", Some("order.created")))
+      ordPollPlain  <- app.run(mcp("events/poll", Some("order.created"), plainTok))
+      ordPollOk     <- app.run(mcp("events/poll", Some("order.created"), ordersTok))
+      ordSubPlain   <- app.run(mcp("events/subscribe", Some("order.created"), plainTok))
+      ordSubOk      <- app.run(mcp("events/subscribe", Some("order.created"), ordersTok))
+      ordUnsubPlain <- app.run(mcp("events/unsubscribe", Some("order.created"), plainTok))
+      ordUnsubOk    <- app.run(mcp("events/unsubscribe", Some("order.created"), ordersTok))
+      // Unlisted event: 403 even with valid token
+      unlistedAuth  <- app.run(mcp("events/poll", Some("secret.event"), ordersTok))
+    yield
+      assertEquals(pubPollAnon.status, Status.Ok)
+      assertEquals(pubStreamAnon.status, Status.Ok)
+      assertEquals(pubSubAnon.status, Status.Unauthorized)
+      assertEquals(pubUnsubAnon.status, Status.Unauthorized)
+      assertEquals(pubSubAuth.status, Status.Ok)
+      assertEquals(pubUnsubAuth.status, Status.Ok)
+
+      assertEquals(ordPollAnon.status, Status.Unauthorized)
+      assertEquals(AuthChallenge.parse(List(challenge(ordPollAnon))).head.scopes, Set("events:orders"))
+      assertEquals(ordPollPlain.status, Status.Forbidden)
+      assertEquals(AuthChallenge.parse(List(challenge(ordPollPlain))).head.error, Some("insufficient_scope"))
+      assertEquals(ordPollOk.status, Status.Ok)
+      assertEquals(ordSubPlain.status, Status.Forbidden)
+      assertEquals(AuthChallenge.parse(List(challenge(ordSubPlain))).head.scopes, Set("events:orders"))
+      assertEquals(ordSubOk.status, Status.Ok)
+      assertEquals(ordUnsubPlain.status, Status.Forbidden)
+      assertEquals(ordUnsubOk.status, Status.Ok)
+
+      assertEquals(unlistedAuth.status, Status.Forbidden)
+
+  test("TokenClaims.principal scopes subject or clientId to issuer without collisions"):
+    val aliceA = TokenClaims("https://idp-a.example", Some("alice"), List(audience), exp = now + 3600)
+    val aliceB = TokenClaims("https://idp-b.example", Some("alice"), List(audience), exp = now + 3600)
+    val withBoth = TokenClaims(
+      "https://idp-a.example",
+      Some("alice"),
+      List(audience),
+      exp = now + 3600,
+      rawJson = Json.obj("client_id" -> "web-app".asJson)
+    )
+    val clientCreds = TokenClaims(
+      "https://idp-a.example",
+      None,
+      List(audience),
+      exp = now + 3600,
+      rawJson = Json.obj("client_id" -> "svc-worker".asJson)
+    )
+    val azpOnly = TokenClaims(
+      "https://idp-a.example",
+      Some(""),
+      List(audience),
+      exp = now + 3600,
+      rawJson = Json.obj("azp" -> "azp-client".asJson)
+    )
+    val anonymousClaims = TokenClaims("https://idp-a.example", None, List(audience), exp = now + 3600)
+    val emptyIss        = TokenClaims("", Some("alice"), List(audience), exp = now + 3600)
+
+    assertEquals(aliceA.principal, Some("https://idp-a.example alice"))
+    assertEquals(aliceB.principal, Some("https://idp-b.example alice"))
+    assertNotEquals(aliceA.principal, aliceB.principal)
+    assertEquals(withBoth.principal, Some("https://idp-a.example alice"))
+    assertEquals(clientCreds.principal, Some("https://idp-a.example svc-worker"))
+    assertEquals(azpOnly.principal, Some("https://idp-a.example azp-client"))
+    assertEquals(anonymousClaims.principal, None)
+    assertEquals(emptyIss.principal, None)

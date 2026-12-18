@@ -69,6 +69,14 @@ final case class TokenClaims(
   /** The client it was issued to: `client_id` (RFC 9068), else `azp`. */
   def clientId: Option[String] = claim[String]("client_id").orElse(claim[String]("azp"))
 
+  /** Canonical caller identity scoped to `iss`, so identical subjects from
+    * different issuers never collide. Uses `sub`, falling back to `clientId`
+    * for client-credentials tokens that omit `sub`.
+    */
+  def principal: Option[String] =
+    if iss.isEmpty then None
+    else sub.filter(_.nonEmpty).orElse(clientId.filter(_.nonEmpty)).map(s => s"$iss $s")
+
   /** The SHA-256 thumbprint of the key the token is bound to (DPoP,
     * RFC 9449 `cnf.jkt`).
     */

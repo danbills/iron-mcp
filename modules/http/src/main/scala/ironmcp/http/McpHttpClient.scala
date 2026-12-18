@@ -16,6 +16,8 @@ import org.typelevel.ci.CIString
 import org.typelevel.log4cats.Logger
 import org.typelevel.log4cats.noop.NoOpLogger
 
+import scala.concurrent.duration.Duration
+
 /** The client side of Streamable HTTP: one POST per message to the MCP
   * endpoint, with the headers the binding mirrors from the body.
   *
@@ -133,16 +135,49 @@ object McpHttpClient:
     transport(client, endpoint, Concurrent[F].pure(Headers.empty), _ => Concurrent[F].unit)
 
   /** An ember client for `endpoint`, for callers that do not have an http4s
-    * client already. `logger` gets Ember's own log; `None` discards it.
+    * client already.
+    *
+    * @param endpoint           the MCP HTTP endpoint
+    * @param headers            evaluated per request (e.g., refreshed credentials)
+    * @param logger             Ember's own log; `None` discards it
+    * @param paramHeaders       mapping from `(method, params)` to
+    *                           `Map[argumentProperty, headerSuffix]` for
+    *                           `Mcp-Param-*` headers
+    * @param onNotification     handler for notifications arriving on SSE
+    *                           response streams (such as `notifications/progress`
+    *                           or `events/stream` push notifications); `None`
+    *                           discards them
+    * @param timeout            Ember's request header receive timeout; `None`
+    *                           keeps Ember's default (`45.seconds`). Pass
+    *                           `Some(Duration.Inf)` for requests that may wait
+    *                           arbitrarily long before the first response byte.
+    * @param idleConnectionTime Ember's per-socket read/write idle timeout; `None`
+    *                           keeps Ember's default (`60.seconds`). For
+    *                           long-lived SSE streams such as `events/stream`,
+    *                           set this above `3 * heartbeatMs` or to
+    *                           `Some(Duration.Inf)` so quiet streams are not
+    *                           closed before the stream watchdog fires.
     */
   def ember[F[_]: {Async, Network}](
       endpoint: Uri,
       headers: Option[F[Headers]] = None,
       logger: Option[Logger[F]] = None,
-      paramHeaders: (String, Option[Json]) => Map[String, String] = (_, _) => Map.empty
+      paramHeaders: (String, Option[Json]) => Map[String, String] = (_, _) => Map.empty,
+      onNotification: Option[JsonRpcMessage.Notification => F[Unit]] = None,
+      timeout: Option[Duration] = None,
+      idleConnectionTime: Option[Duration] = None
   ): Resource[F, ClientTransport[F]] =
-    EmberClientBuilder.default[F].withLogger(logger.getOrElse(NoOpLogger[F])).build.map(client =>
-      transport(client, endpoint, headers.getOrElse(Async[F].pure(Headers.empty)), _ => Async[F].unit, paramHeaders)
+    val base        = EmberClientBuilder.default[F].withLogger(logger.getOrElse(NoOpLogger[F]))
+    val withTimeout = timeout.fold(base)(base.withTimeout)
+    val builder     = idleConnectionTime.fold(withTimeout)(withTimeout.withIdleConnectionTime)
+    builder.build.map(client =>
+      transport(
+        client,
+        endpoint,
+        headers.getOrElse(Async[F].pure(Headers.empty)),
+        onNotification.getOrElse(_ => Async[F].unit),
+        paramHeaders
+      )
     )
 
   /** The challenges of a rejected request (RFC 6750 for Bearer: `error`,

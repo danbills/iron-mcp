@@ -31,7 +31,7 @@ import java.nio.charset.StandardCharsets.US_ASCII
   * | token lacks the target's scopes         | `403 insufficient_scope` with the full set |
   * | otherwise                               | the server built for these claims        |
   *
-  * The target (tool, resource, prompt) is read from the `Mcp-Method` and
+  * The target (tool, resource, prompt, event) is read from the `Mcp-Method` and
   * `Mcp-Name` headers, which [[McpHttp]] has already checked against the body
   * before this runs, so a client cannot name one thing in the header and call
   * another.

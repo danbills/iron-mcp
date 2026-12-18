@@ -2,12 +2,22 @@ package ironmcp
 package tasks
 
 import io.circe.*
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
 import io.github.iltotore.iron.circe.given
 import io.github.iltotore.iron.constraint.all.*
-import ironmcp.protocol.{CacheTtlMs, CallToolResult, Iso8601Timestamp, JsonRpcError, MetaKey, NonEmptyString, PositiveLong}
+import ironmcp.protocol.{
+  CacheTtlMs,
+  CallToolResult,
+  Iso8601Timestamp,
+  JsonRpcError,
+  MetaKey,
+  NonEmptyString,
+  PositiveLong,
+  ResultMeta,
+  ResultType,
+  WireCodec
+}
 import scala.deriving.Mirror
 
 /** The Tasks Extension (SEP-2663, Handbook §7.3).
@@ -18,13 +28,27 @@ import scala.deriving.Mirror
   */
 object TaskModels:
 
-  private[tasks] val codecConfig: Configuration = Configuration.default.withDefaults
+  private def requireComplete[A](dec: Decoder[A])(resultTypeOf: A => ResultType): Decoder[A] =
+    dec.emap { a =>
+      resultTypeOf(a) match
+        case ResultType.Complete => Right(a)
+        case other               => Left(s"expected resultType 'complete', got '$other'")
+    }
 
-  private[tasks] inline def wireCodec[A](using Mirror.ProductOf[A]): Codec.AsObject[A] =
-    Codec.AsObject.from(
-      ConfiguredDecoder.derived[A](using codecConfig),
-      ConfiguredEncoder.derived[A](using codecConfig).mapJsonObject(_.filter(!_._2.isNull))
-    )
+  /** Wire codec for `Task`-shaped results (`CreateTaskResult`, `GetTaskResult`):
+    * omits `None` optional fields via [[WireCodec]] while always emitting explicit
+    * `"ttlMs": null` when unlimited (`ttlMs = None`) per ext-tasks `2026-07-28`.
+    */
+  private inline def taskWireCodec[A <: Product](using Mirror.ProductOf[A]): WireCodec[A] =
+    val enc = WireCodec.encoder[A].mapJsonObject { obj =>
+      if obj.contains("ttlMs") then obj else obj.add("ttlMs", Json.Null)
+    }
+    WireCodec.from(WireCodec.decoder[A], enc)
+
+  private inline def completeWireCodec[A <: Product](resultTypeOf: A => ResultType)(using
+      Mirror.ProductOf[A]
+  ): WireCodec[A] =
+    WireCodec.from(requireComplete(WireCodec.decoder[A])(resultTypeOf), WireCodec.encoder[A])
 
   /** The Tasks capability extension identifier. */
   val CapabilityName: MetaKey = "io.modelcontextprotocol/tasks"
@@ -63,19 +87,18 @@ object TaskModels:
       resultType: TaskResultType = "task",
       taskId: NonEmptyString,
       status: TaskStatus = TaskStatus.Working,
-      pollIntervalMs: Option[PositiveLong] = None,
+      createdAt: Iso8601Timestamp,
+      lastUpdatedAt: Iso8601Timestamp,
       ttlMs: Option[CacheTtlMs] = None,
-      createdAt: Option[Iso8601Timestamp] = None,
-      lastUpdatedAt: Option[Iso8601Timestamp] = None
+      pollIntervalMs: Option[PositiveLong] = None,
+      statusMessage: Option[NonEmptyString] = None,
+      _meta: Option[ResultMeta] = None
   )
 
   object CreateTaskResult:
-    given Codec.AsObject[CreateTaskResult] = wireCodec[CreateTaskResult]
+    given Codec.AsObject[CreateTaskResult] = taskWireCodec[CreateTaskResult]
 
-  final case class GetTaskParams(taskId: NonEmptyString)
-
-  object GetTaskParams:
-    given Codec.AsObject[GetTaskParams] = wireCodec[GetTaskParams]
+  final case class GetTaskParams(taskId: NonEmptyString) derives WireCodec
 
   /** Snapshot returned by `tasks/get`.
     *
@@ -90,47 +113,47 @@ object TaskModels:
   final case class GetTaskResult(
       taskId: NonEmptyString,
       status: TaskStatus,
-      pollIntervalMs: Option[PositiveLong] = None,
+      createdAt: Iso8601Timestamp,
+      lastUpdatedAt: Iso8601Timestamp,
       ttlMs: Option[CacheTtlMs] = None,
-      createdAt: Option[Iso8601Timestamp] = None,
-      lastUpdatedAt: Option[Iso8601Timestamp] = None,
+      pollIntervalMs: Option[PositiveLong] = None,
       result: Option[CallToolResult] = None,
       error: Option[JsonRpcError] = None,
       inputRequests: Option[Map[String, Json]] = None,
-      statusMessage: Option[NonEmptyString] = None
+      statusMessage: Option[NonEmptyString] = None,
+      resultType: ResultType = ResultType.Complete,
+      _meta: Option[ResultMeta] = None
   )
 
   object GetTaskResult:
-    given Codec.AsObject[GetTaskResult] = wireCodec[GetTaskResult]
+    private val baseCodec: WireCodec[GetTaskResult] = taskWireCodec[GetTaskResult]
+    given Codec.AsObject[GetTaskResult] =
+      WireCodec.from(requireComplete(baseCodec)(_.resultType), baseCodec)
 
-  final case class CancelTaskParams(taskId: NonEmptyString)
+  final case class CancelTaskParams(taskId: NonEmptyString) derives WireCodec
 
-  object CancelTaskParams:
-    given Codec.AsObject[CancelTaskParams] = wireCodec[CancelTaskParams]
-
+  /** Empty acknowledgement returned by `tasks/cancel`. */
   final case class CancelTaskResult(
-      taskId: NonEmptyString,
-      status: TaskStatus = TaskStatus.Cancelled
+      resultType: ResultType = ResultType.Complete,
+      _meta: Option[ResultMeta] = None
   )
 
   object CancelTaskResult:
-    given Codec.AsObject[CancelTaskResult] = wireCodec[CancelTaskResult]
+    given Codec.AsObject[CancelTaskResult] = completeWireCodec[CancelTaskResult](_.resultType)
 
   final case class UpdateTaskParams(
       taskId: NonEmptyString,
       inputResponses: Map[String, Json] = Map.empty
-  )
+  ) derives WireCodec
 
-  object UpdateTaskParams:
-    given Codec.AsObject[UpdateTaskParams] = wireCodec[UpdateTaskParams]
-
+  /** Empty acknowledgement returned by `tasks/update`. */
   final case class UpdateTaskResult(
-      taskId: NonEmptyString,
-      status: TaskStatus
+      resultType: ResultType = ResultType.Complete,
+      _meta: Option[ResultMeta] = None
   )
 
   object UpdateTaskResult:
-    given Codec.AsObject[UpdateTaskResult] = wireCodec[UpdateTaskResult]
+    given Codec.AsObject[UpdateTaskResult] = completeWireCodec[UpdateTaskResult](_.resultType)
 
   /** Result returned by polymorphic tool invocations under the Tasks extension. */
   type ToolCallOrTask = CallToolResult | CreateTaskResult

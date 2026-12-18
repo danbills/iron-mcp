@@ -128,7 +128,7 @@ println(fastResult.content.headOption)
 When building custom UI or monitoring dashboards, clients can dispatch tasks explicitly and poll or cancel them:
 
 ```scala mdoc
-val cancelRun: IO[(CancelTaskResult, GetTaskResult)] = for {
+val cancelRun: IO[(NonEmptyString, CancelTaskResult, GetTaskResult)] = for {
   client <- TasksClient[IO](ClientTransport.inProcess[IO](taskServer))
   dispatch <- client.callToolAsTask(
     "run_simulation",
@@ -141,10 +141,10 @@ val cancelRun: IO[(CancelTaskResult, GetTaskResult)] = for {
   // Request cooperative cancellation
   cancelRes <- client.cancelTask(created.taskId)
   snap <- client.getTask(created.taskId)
-} yield (cancelRes, snap)
+} yield (created.taskId, cancelRes, snap)
 
-val (cancelRes, finalSnapshot) = cancelRun.unsafeRunSync()
-println(s"Cancelled task: ${cancelRes.taskId}, status: ${finalSnapshot.status}")
+val (cancelledId, cancelRes, finalSnapshot) = cancelRun.unsafeRunSync()
+println(s"Cancelled task: $cancelledId, ack: ${cancelRes.resultType}, status: ${finalSnapshot.status}")
 ```
 
 ---
@@ -287,6 +287,7 @@ The store is built on `iron-mcp-eventlog`, which has nothing MCP in it: `EventLo
   "jsonrpc": "2.0",
   "id": 2,
   "result": {
+    "resultType": "complete",
     "taskId": "task-18e38d0a",
     "status": "completed",
     "createdAt": "2026-10-22T14:03:07Z",
@@ -305,14 +306,18 @@ The store is built on `iron-mcp-eventlog`, which has nothing MCP in it: `EventLo
 }
 ```
 
-### `tasks/get` Response (Input Required)
+### `tasks/get` Response (Input Required, Unlimited TTL)
 ```json
 {
   "jsonrpc": "2.0",
   "id": 3,
   "result": {
+    "resultType": "complete",
     "taskId": "task-5b0c2f9e",
     "status": "input_required",
+    "createdAt": "2026-10-22T14:03:07Z",
+    "lastUpdatedAt": "2026-10-22T14:03:08Z",
+    "ttlMs": null,
     "statusMessage": "reserved lamp",
     "inputRequests": {
       "confirm": {
@@ -341,10 +346,9 @@ The store is built on `iron-mcp-eventlog`, which has nothing MCP in it: `EventLo
 ```json
 {
   "jsonrpc": "2.0",
-  "id": 3,
+  "id": 5,
   "result": {
-    "taskId": "task-18e38d0a",
-    "status": "cancelled"
+    "resultType": "complete"
   }
 }
 ```

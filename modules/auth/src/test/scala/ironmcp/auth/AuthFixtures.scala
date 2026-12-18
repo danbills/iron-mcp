@@ -85,9 +85,9 @@ object AuthFixtures:
       path: Uri = uri"/mcp"
   ): Request[IO] =
     val params = method match
-      case "tools/call"     => s"""{"name":${Json.fromString(name.getOrElse("")).noSpaces},"arguments":{},"_meta":$meta}"""
+      case "tools/call" | "prompts/get" | "events/poll" | "events/stream" | "events/subscribe" | "events/unsubscribe" =>
+        s"""{"name":${Json.fromString(name.getOrElse("")).noSpaces},"arguments":{},"_meta":$meta}"""
       case "resources/read" => s"""{"uri":${Json.fromString(name.getOrElse("")).noSpaces},"_meta":$meta}"""
-      case "prompts/get"    => s"""{"name":${Json.fromString(name.getOrElse("")).noSpaces},"_meta":$meta}"""
       case _                => s"""{"_meta":$meta}"""
     Request[IO](Method.POST, path)
       .withEntity(s"""{"jsonrpc":"2.0","id":1,"method":"$method","params":$params}""")

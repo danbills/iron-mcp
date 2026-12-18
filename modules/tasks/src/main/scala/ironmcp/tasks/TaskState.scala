@@ -1,19 +1,16 @@
 package ironmcp
 package tasks
 
-import io.circe.{Codec, Json}
-import io.circe.derivation.{ConfiguredDecoder, ConfiguredEncoder}
+import io.circe.{Codec, Encoder, Json, JsonObject}
+import io.circe.derivation.{Configuration, ConfiguredEncoder}
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.constraint.all.*
 import ironmcp.eventlog.{EventJournal, Evolve, JournalFailed}
-import ironmcp.protocol.{CacheTtlMsC, CallToolParams, CallToolResult, Iso8601Timestamp, JsonRpcError, PositiveLongC}
+import ironmcp.protocol.{CacheTtlMsC, CallToolParams, CallToolResult, Iso8601Timestamp, JsonRpcError, PositiveLongC, WireCodec}
 import ironmcp.tasks.TaskModels.*
 
 /** Answers a `tasks/update` brought for the requests keyed `asked`, which the task has not taken yet. */
-final case class Answers(asked: Set[String], responses: Map[String, Json])
-
-object Answers:
-  given Codec.AsObject[Answers] = TaskModels.wireCodec[Answers]
+final case class Answers(asked: Set[String], responses: Map[String, Json]) derives WireCodec
 
 /** A task as the store keeps it. Times are epoch milliseconds.
   *
@@ -51,10 +48,10 @@ final case class TaskRecord(
     GetTaskResult(
       taskId = taskId.refineEither[Not[Empty]].fold(e => throw IllegalArgumentException(s"Invalid taskId in TaskRecord: $e"), identity),
       status = status,
-      pollIntervalMs = pollIntervalMs.refineOption[PositiveLongC],
+      createdAt = Iso8601Timestamp.fromEpochMillis(createdAt),
+      lastUpdatedAt = Iso8601Timestamp.fromEpochMillis(lastUpdatedAt),
       ttlMs = ttlMs.refineOption[CacheTtlMsC],
-      createdAt = Some(Iso8601Timestamp.fromEpochMillis(createdAt)),
-      lastUpdatedAt = Some(Iso8601Timestamp.fromEpochMillis(lastUpdatedAt)),
+      pollIntervalMs = pollIntervalMs.refineOption[PositiveLongC],
       result = result,
       error = error,
       inputRequests = inputRequests,
@@ -62,7 +59,7 @@ final case class TaskRecord(
     )
 
 object TaskRecord:
-  given Codec.AsObject[TaskRecord] = TaskModels.wireCodec[TaskRecord]
+  given Codec.AsObject[TaskRecord] = WireCodec.derived[TaskRecord]
 
 /** What happened to a task: the store's only writes, and what its journal keeps. Each carries its own time, so
   * replaying them reads no clock.
@@ -88,14 +85,18 @@ enum TaskEvent:
   case Purged(taskIds: List[String])
 
 object TaskEvent:
-  // Only `Created` carries Option fields directly (`call`, `owner`); `Checkpointed.value` is a required Json
-  // that may legitimately be `Json.Null`, so we only strip nulls from `Created`'s object.
-  given Codec.AsObject[TaskEvent] = Codec.AsObject.from(
-    ConfiguredDecoder.derived[TaskEvent](using TaskModels.codecConfig),
-    ConfiguredEncoder.derived[TaskEvent](using TaskModels.codecConfig).mapJsonObject { obj =>
-      obj("Created").flatMap(_.asObject) match
-        case Some(created) => obj.add("Created", Json.fromJsonObject(created.filter(!_._2.isNull)))
-        case None          => obj
+  private given Configuration = WireCodec.defaultConfiguration
+  private val createdEncoder: Encoder.AsObject[TaskEvent.Created] = WireCodec.encoder[TaskEvent.Created]
+  private val baseEncoder: Encoder.AsObject[TaskEvent]            = ConfiguredEncoder.derived[TaskEvent]
+
+  // Only `Created` carries Option fields directly (`call`, `owner`); `WireCodec.encoder`
+  // omits only `None` fields while preserving intentional `Json.Null` inside payloads
+  // (and `Checkpointed.value` may legitimately be `Json.Null`).
+  given Codec.AsObject[TaskEvent] = WireCodec.from(
+    WireCodec.decoder[TaskEvent],
+    Encoder.AsObject.instance {
+      case c: TaskEvent.Created => JsonObject("Created" -> createdEncoder(c))
+      case other                => baseEncoder.encodeObject(other)
     }
   )
 
@@ -147,7 +148,7 @@ final case class TaskState(tasks: Map[String, TaskRecord]):
 object TaskState:
   val empty: TaskState = TaskState(Map.empty)
 
-  given Codec.AsObject[TaskState] = TaskModels.wireCodec[TaskState]
+  given Codec.AsObject[TaskState] = WireCodec.derived[TaskState]
 
   given Evolve[TaskState, TaskEvent] with
     def initial: TaskState                                  = empty

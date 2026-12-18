@@ -232,3 +232,130 @@ class OtelServerSuite extends CatsEffectSuite:
         case Some(JsonRpcMessage.Failure(_, error)) => assertEquals(error.code, ErrorCode.ResourceNotFound)
         case other                                 => fail(s"expected a -32002 reply, got $other")
       assertEquals(hooked, Nil)
+
+  private def setupHandler(
+      handler: ServerHandler[IO],
+      onUnhandled: Option[OnUnhandled[IO]] = None
+  ): IO[(OtelServer[IO], InMemorySpanExporter, InMemoryMetricReader)] =
+    for
+      spanExporter <- IO(InMemorySpanExporter.create())
+      metricReader <- IO(InMemoryMetricReader.create())
+      tracerProvider <- IO(
+        SdkTracerProvider
+          .builder()
+          .addSpanProcessor(SimpleSpanProcessor.create(spanExporter))
+          .build()
+      )
+      meterProvider <- IO(
+        SdkMeterProvider
+          .builder()
+          .registerMetricReader(metricReader)
+          .build()
+      )
+      jOtel <- IO(
+        OpenTelemetrySdk
+          .builder()
+          .setTracerProvider(tracerProvider)
+          .setMeterProvider(meterProvider)
+          .build()
+      )
+      otelJava   <- OtelJava.fromJOpenTelemetry[IO](jOtel)
+      telemetry  <- McpTelemetry.fromOtelJava[IO](otelJava)
+      otelServer <- OtelServer.instrument(handler, telemetry, onUnhandled = onUnhandled)
+    yield (otelServer, spanExporter, metricReader)
+
+  test("OtelServer wraps a non-McpServer ServerHandler, discovers tools, emits notifications, and honors onUnhandled"):
+    val extensionWrapper = new ServerHandler[IO]:
+      def handle(message: JsonRpcMessage): IO[Option[JsonRpcMessage]] =
+        handleEmitting(message, NotificationSink.discard[IO])
+
+      def handleRecovering(message: JsonRpcMessage)(using cats.ApplicativeThrow[IO]): IO[Option[JsonRpcMessage]] =
+        handleEmittingRecovering(message, NotificationSink.discard[IO])
+
+      override def handleEmitting(message: JsonRpcMessage, emit: NotificationSink[IO]): IO[Option[JsonRpcMessage]] =
+        message match
+          case JsonRpcMessage.Request(id, method, _) if (method: String) == "events/stream" =>
+            emit(JsonRpcMessage.Notification("notifications/events/event", Some(Json.obj("seq" -> Json.fromInt(1))))) *>
+              IO.pure(Some(JsonRpcMessage.Success(id, Json.obj("status" -> Json.fromString("closed")))))
+          case JsonRpcMessage.Request(_, method, _) if (method: String) == "custom/boom" =>
+            IO.raiseError(new RuntimeException("wrapper boom"))
+          case other =>
+            defaultServer.handleEmitting(other, emit)
+
+      override def handleEmittingRecovering(message: JsonRpcMessage, emit: NotificationSink[IO])(using
+          cats.ApplicativeThrow[IO]
+      ): IO[Option[JsonRpcMessage]] =
+        OnUnhandled.recover(message, OnUnhandled.noop[IO])(handleEmitting(message, emit))
+
+    for
+      unhandled <- IO.ref(List.empty[Throwable])
+      emitted   <- IO.ref(List.empty[JsonRpcMessage.Notification])
+      (otel, spanExporter, metricReader) <- setupHandler(
+        extensionWrapper,
+        onUnhandled = Some((_, err) => unhandled.update(err :: _))
+      )
+      handler = otel.handlerFor("pipe")
+      streamReply <- handler.handleEmittingRecovering(
+        request("events/stream", Json.obj("name" -> Json.fromString("alerts"))),
+        n => emitted.update(_ :+ n)
+      )
+      unknownToolReply <- handler.handleRecovering(callToolMsg("unregistered_tool", JsonObject.empty))
+      boomReply        <- handler.handleRecovering(request("custom/boom", Json.obj()))
+      notifs           <- emitted.get
+      hooked           <- unhandled.get
+      spans             = spanExporter.getFinishedSpanItems.asScala.toList
+      metrics           = metricReader.collectAllMetrics().asScala.toList
+    yield
+      assert(streamReply.exists {
+        case JsonRpcMessage.Success(_, _) => true
+        case _                            => false
+      })
+      assertEquals(notifs.map(n => n.method: String), List("notifications/events/event"))
+      assertEquals(otel.telemetry.knownTools, Set("get_forecast", "search_incidents", "check_dependency"))
+      assert(unknownToolReply.exists {
+        case JsonRpcMessage.Failure(_, err) => err.code == ErrorCode.InvalidParams
+        case _                              => false
+      })
+      assert(boomReply.exists {
+        case JsonRpcMessage.Failure(_, err) => err.code == ErrorCode.InternalError
+        case _                              => false
+      })
+      assertEquals(hooked.map(_.getMessage), List("wrapper boom"))
+      assertEquals(spans.map(_.getName), List("events/stream alerts", "tools/call unregistered_tool", "custom/boom"))
+      val toolCalls = findMetric(metrics, McpSemantics.Metrics.ToolCalls).getOrElse(fail("no tool-calls metric"))
+      assert(
+        toolCalls.getLongSumData.getPoints.asScala.exists(pt =>
+          pt.getAttributes.get(JAttributeKey.stringKey("mcp.tool.name")) == "unknown"
+        )
+      )
+
+  test("OtelServer extracts target names for events/*, tasks/*, and skills/get spans"):
+    val stubHandler = new ServerHandler[IO]:
+      def handle(message: JsonRpcMessage): IO[Option[JsonRpcMessage]] = message match
+        case JsonRpcMessage.Request(id, _, _) => IO.pure(Some(JsonRpcMessage.Success(id, Json.obj())))
+        case _                                => IO.pure(None)
+      def handleRecovering(message: JsonRpcMessage)(using cats.ApplicativeThrow[IO]): IO[Option[JsonRpcMessage]] =
+        handle(message)
+
+    val cases: List[(String, Json, String)] = List(
+      ("events/poll", Json.obj("name" -> Json.fromString("deploy.events")), "events/poll deploy.events"),
+      ("events/stream", Json.obj("name" -> Json.fromString("alerts")), "events/stream alerts"),
+      ("events/subscribe", Json.obj("name" -> Json.fromString("billing")), "events/subscribe billing"),
+      ("events/unsubscribe", Json.obj("name" -> Json.fromString("billing")), "events/unsubscribe billing"),
+      ("events/list", Json.obj(), "events/list"),
+      ("tasks/get", Json.obj("taskId" -> Json.fromString("task-42")), "tasks/get task-42"),
+      ("tasks/cancel", Json.obj("taskId" -> Json.fromString("task-42")), "tasks/cancel task-42"),
+      ("tasks/update", Json.obj("taskId" -> Json.fromString("task-42")), "tasks/update task-42"),
+      ("skills/get", Json.obj("uri" -> Json.fromString("skill://triage")), "skills/get skill://triage")
+    )
+
+    for
+      (otel, spanExporter, _) <- setupHandler(stubHandler)
+      _ <- cases.foldLeft(IO.unit) { case (acc, (method, params, _)) =>
+             acc *> otel.handleRecovering(request(method, params)).void
+           }
+      spans = spanExporter.getFinishedSpanItems.asScala.toList
+    yield
+      assertEquals(spans.map(_.getName), cases.map(_._3))
+      assertEquals(McpSemantics.extractTarget("events/poll", Some(Json.obj("name" -> Json.fromString("")))), None)
+      assertEquals(McpSemantics.extractTarget("tasks/get", None), None)

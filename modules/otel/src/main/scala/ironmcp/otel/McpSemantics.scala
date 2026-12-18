@@ -1,6 +1,8 @@
 package ironmcp
 package otel
 
+import io.circe.Json
+import ironmcp.http.McpHeaders
 import org.typelevel.otel4s.AttributeKey
 import org.typelevel.otel4s.metrics.BucketBoundaries
 
@@ -38,3 +40,20 @@ object McpSemantics:
   /** Explicit bucket boundaries specified in MCP semantic conventions for duration metrics (in seconds). */
   val ExplicitBucketBoundaries: BucketBoundaries =
     BucketBoundaries(Vector(0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0))
+
+  /** Extracts the target identifier from a JSON-RPC request's params for span
+    * naming and semantic attributes:
+    *   - `McpHeaders.nameParam` methods (`tools/call`, `prompts/get`,
+    *     `resources/read`, `events/poll`, `events/stream`, `events/subscribe`,
+    *     `events/unsubscribe`)
+    *   - `tasks/get`, `tasks/cancel`, `tasks/update` -> `taskId`
+    *   - `skills/get` -> `uri`
+    */
+  def extractTarget(method: String, params: Option[Json]): Option[String] =
+    val field = McpHeaders.nameParam(method).orElse {
+      method match
+        case "tasks/get" | "tasks/cancel" | "tasks/update" => Some("taskId")
+        case "skills/get"                                  => Some("uri")
+        case _                                             => None
+    }
+    field.flatMap(f => params.flatMap(_.hcursor.get[String](f).toOption).filter(_.nonEmpty))

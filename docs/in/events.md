@@ -111,7 +111,14 @@ For multi-tenant or authenticated transports (and mandatory for webhook subscrip
 val acmeServer: EventsServer[IO] = eventsServer.forPrincipal(Some("acme"))
 ```
 
-If an authenticated transport also builds a per-request scoped `McpServer`, combine `eventsServer.withUnderlying(scopedMcp).forPrincipal(Some(claims.subject))`.
+If an authenticated transport (`iron-mcp-auth`) builds a per-request scoped server, declare event scopes on `AuthPolicy` with `policy.withEvent("orders.placed", "events:orders:read")` (webhook `events/subscribe` and `events/unsubscribe` always require authentication even if an event is `Access.Public`), filter the catalog per caller so hidden event types never leak in `events/list` or cursors, and bind `claims.principal`:
+
+```scala
+val scopedEvents = eventsServer
+  .withUnderlying(scopedMcp)
+  .withProvider(dynamicCatalog.filter(et => policy.allowsEvent(et.name, claims)))
+  .forPrincipal(claims.principal)
+```
 
 ---
 
@@ -370,7 +377,16 @@ val httpPoll = httpDemo.unsafeRunSync()
 println(s"HTTP poll cursor=${httpPoll.cursor}, nextPollMs=${httpPoll.nextPollMs}")
 ```
 
-In production HTTP clients, pass the same `paramHeaders` lookup to `McpHttpClient.ember(endpoint, paramHeaders = paramLookup)`.
+In production HTTP clients, pass `paramHeaders`, an `onNotification` router (for SSE `events/stream` push notifications and progress), and an `idleConnectionTime` above `3 * heartbeatMs` (or `Duration.Inf`) so Ember does not close quiet SSE streams:
+
+```scala
+val transportRes = McpHttpClient.ember[IO](
+  endpoint = endpoint,
+  paramHeaders = paramLookup,
+  onNotification = Some(router),
+  idleConnectionTime = Some(Duration.Inf)
+)
+```
 
 ---
 

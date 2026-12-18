@@ -104,3 +104,49 @@ class OtelClientSuite extends CatsEffectSuite:
         _ = assert(rpcErr.isLeft)
       yield ()
     }
+
+  test("OtelClient extracts target names for events/*, tasks/*, and skills/get spans"):
+    val cases: List[(NonEmptyString, io.circe.Json, String)] = List(
+      ("events/poll", io.circe.Json.obj("name" -> io.circe.Json.fromString("deploy.events")), "events/poll deploy.events"),
+      ("events/stream", io.circe.Json.obj("name" -> io.circe.Json.fromString("alerts")), "events/stream alerts"),
+      ("events/subscribe", io.circe.Json.obj("name" -> io.circe.Json.fromString("billing")), "events/subscribe billing"),
+      ("events/unsubscribe", io.circe.Json.obj("name" -> io.circe.Json.fromString("billing")), "events/unsubscribe billing"),
+      ("tasks/get", io.circe.Json.obj("taskId" -> io.circe.Json.fromString("task-99")), "tasks/get task-99"),
+      ("tasks/cancel", io.circe.Json.obj("taskId" -> io.circe.Json.fromString("task-99")), "tasks/cancel task-99"),
+      ("tasks/update", io.circe.Json.obj("taskId" -> io.circe.Json.fromString("task-99")), "tasks/update task-99"),
+      ("skills/get", io.circe.Json.obj("uri" -> io.circe.Json.fromString("skill://deploy")), "skills/get skill://deploy")
+    )
+    for
+      spanExporter <- IO(InMemorySpanExporter.create())
+      metricReader <- IO(InMemoryMetricReader.create())
+      tracerProvider <- IO(
+        SdkTracerProvider
+          .builder()
+          .addSpanProcessor(SimpleSpanProcessor.create(spanExporter))
+          .build()
+      )
+      meterProvider <- IO(SdkMeterProvider.builder().registerMetricReader(metricReader).build())
+      jOtel <- IO(
+        OpenTelemetrySdk
+          .builder()
+          .setTracerProvider(tracerProvider)
+          .setMeterProvider(meterProvider)
+          .build()
+      )
+      otelJava  <- OtelJava.fromJOpenTelemetry[IO](jOtel)
+      telemetry <- McpTelemetry.fromOtelJava[IO](otelJava)
+      seenTraceParents <- IO.ref(List.empty[Option[String]])
+      baseTransport = new ClientTransport[IO]:
+        def request(message: JsonRpcMessage.Request): IO[JsonRpcMessage] =
+          val tp = message.params.flatMap(_.hcursor.downField("_meta").get[String](TraceContext.TraceParentField).toOption)
+          seenTraceParents.update(_ :+ tp).as(JsonRpcMessage.Success(message.id, io.circe.Json.obj()))
+        def notify(message: JsonRpcMessage.Notification): IO[Unit] = IO.unit
+      tr = OtelClient.instrument(baseTransport, telemetry, "http")
+      _ <- cases.zipWithIndex.foldLeft(IO.unit) { case (acc, ((method, params, _), idx)) =>
+             acc *> tr.request(JsonRpcMessage.Request(RequestId.Num(idx.toLong + 1L), method, Some(params))).void
+           }
+      tps  <- seenTraceParents.get
+      spans = spanExporter.getFinishedSpanItems.asScala.toList
+    yield
+      assertEquals(spans.map(_.getName), cases.map(_._3))
+      assert(tps.forall(_.isDefined))
