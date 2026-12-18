@@ -2,20 +2,29 @@ package ironmcp
 package otel
 
 import cats.ApplicativeThrow
-import cats.effect.{Async, Clock}
+import cats.effect.{Clock, MonadCancelThrow}
 import cats.syntax.all.*
 import io.circe.Json
+import io.circe.syntax.*
+import io.github.iltotore.iron.autoRefine
 import ironmcp.protocol.*
-import ironmcp.server.{McpException, McpServer, NotificationSink, OnUnhandled, ServerHandler}
+import ironmcp.server.{McpException, McpServer, NotificationSink, OnUnhandled, ServerHandler, ToolProvider}
 import org.typelevel.otel4s.Attribute
 import org.typelevel.otel4s.trace.{SpanBuilder, SpanContext, SpanKind, StatusCode}
 
 final class OtelServer[F[_]](
-    val underlying: McpServer[F],
-    val telemetry: McpTelemetry[F]
-)(using F: Async[F]):
+    val underlying: ServerHandler[F],
+    val telemetry: McpTelemetry[F],
+    val onUnhandled: Option[OnUnhandled[F]] = None
+)(using F: MonadCancelThrow[F], clock: Clock[F]):
 
-  private val hook: OnUnhandled[F] = underlying.onUnhandled.getOrElse(OnUnhandled.noop[F])
+  private val hook: OnUnhandled[F] =
+    onUnhandled
+      .orElse(underlying match
+        case mcp: McpServer[F] => mcp.onUnhandled
+        case _                 => None
+      )
+      .getOrElse(OnUnhandled.noop[F])
 
   def handle(
       message: JsonRpcMessage,
@@ -61,7 +70,11 @@ final class OtelServer[F[_]](
       case req @ JsonRpcMessage.Request(id, method, params) =>
         traceRequest(req, id, method, params, transport, httpContext, recovering, emit)
       case other =>
-        if recovering then underlying.handleEmittingRecovering(other, emit) else underlying.handleEmitting(other, emit)
+        if recovering then
+          onUnhandled match
+            case Some(custom) => OnUnhandled.recover(other, custom)(underlying.handleEmitting(other, emit))
+            case None         => underlying.handleEmittingRecovering(other, emit)
+        else underlying.handleEmitting(other, emit)
 
   private def requestIdString(id: RequestId): String = id match
     case RequestId.Num(v)  => v.toString
@@ -78,11 +91,7 @@ final class OtelServer[F[_]](
       emit: NotificationSink[F]
   ): F[Option[JsonRpcMessage]] =
     val methodStr = method: String
-    val targetOpt: Option[String] = methodStr match
-      case "tools/call"     => params.flatMap(_.hcursor.get[String]("name").toOption)
-      case "resources/read" => params.flatMap(_.hcursor.get[String]("uri").toOption)
-      case "prompts/get"    => params.flatMap(_.hcursor.get[String]("name").toOption)
-      case _                => None
+    val targetOpt = McpSemantics.extractTarget(methodStr, params)
 
     val spanName = targetOpt.fold(methodStr)(t => s"$methodStr $t")
     val metaCtx  = TraceContext.fromMeta(params)
@@ -277,21 +286,57 @@ final class OtelServer[F[_]](
 
 object OtelServer:
 
-  /** Instruments an McpServer, automatically querying its registered tools if available. */
-  def instrument[F[_]: Async](
-      server: McpServer[F],
-      telemetry: McpTelemetry[F]
-  ): F[OtelServer[F]] =
-    for
-      known <- server.tools.fold(Async[F].pure(Set.empty[String])) { provider =>
-                 provider
-                   .list(
-                     ListToolsParams(
-                       RequestMeta(LatestProtocolVersion, ClientCapabilities(), None)
-                     )
-                   )
-                   .map(_.tools.map(t => (t.name: String)).toSet)
-                   .handleError(_ => Set.empty)
-               }
-      updatedTel = if telemetry.knownTools.isEmpty && known.nonEmpty then telemetry.withKnownTools(known) else telemetry
-    yield new OtelServer(server, updatedTel)
+  /** Instruments a [[ServerHandler]], automatically discovering its registered
+    * tools for metric cardinality protection when `telemetry.knownTools` is
+    * empty.
+    *
+    * When `server` is an [[McpServer]], its `tools` provider and `onUnhandled`
+    * hook are extracted automatically unless overridden. For other
+    * [[ServerHandler]]s (such as `TaskServer`, `EventsServer`, or custom
+    * handlers), tools are discovered via `tools/list` unless `tools` is
+    * supplied explicitly.
+    */
+  def instrument[F[_]](
+      server: ServerHandler[F],
+      telemetry: McpTelemetry[F],
+      tools: Option[ToolProvider[F]] = None,
+      onUnhandled: Option[OnUnhandled[F]] = None
+  )(using F: MonadCancelThrow[F], clock: Clock[F]): F[OtelServer[F]] =
+    val discoverTools: F[Set[String]] =
+      if telemetry.knownTools.nonEmpty then F.pure(Set.empty)
+      else
+        val providerOpt = tools.orElse(server match
+          case mcp: McpServer[F] => mcp.tools
+          case _                 => None
+        )
+        val listParams = ListToolsParams(
+          RequestMeta(LatestProtocolVersion, ClientCapabilities(), None)
+        )
+        providerOpt match
+          case Some(provider) =>
+            provider
+              .list(listParams)
+              .map(_.tools.map(t => (t.name: String)).toSet)
+              .handleError(_ => Set.empty)
+          case None =>
+            server match
+              case _: McpServer[F] => F.pure(Set.empty)
+              case _ =>
+                val req = JsonRpcMessage.Request(
+                  RequestId.Num(0L),
+                  "tools/list",
+                  Some(listParams.asJson)
+                )
+                server
+                  .handle(req)
+                  .map {
+                    case Some(JsonRpcMessage.Success(_, json)) =>
+                      json.as[ListToolsResult].toOption.fold(Set.empty[String])(_.tools.map(t => (t.name: String)).toSet)
+                    case _ => Set.empty[String]
+                  }
+                  .handleError(_ => Set.empty)
+
+    discoverTools.map { known =>
+      val updatedTel = if telemetry.knownTools.isEmpty && known.nonEmpty then telemetry.withKnownTools(known) else telemetry
+      new OtelServer(server, updatedTel, onUnhandled)
+    }
