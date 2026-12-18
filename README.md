@@ -107,8 +107,11 @@ for another:
 ```scala
 val states = RequestStateCodec.hmac(key)
 McpAuthServer.routesFor(validator, config) { (_, claims) =>
-  given RequestStateCodec = states.boundTo(s"${claims.iss} ${claims.sub.getOrElse("")}")
-  IO.pure(Right(McpServer[IO](info, tools = Some(ToolSet.of(book)))))   // def book(using RequestStateCodec)
+  claims.principal match   // iss + sub, or iss + client_id
+    case Some(caller) =>
+      given RequestStateCodec = states.boundTo(caller)
+      IO.pure(Right(McpServer[IO](info, tools = Some(ToolSet.of(book)))))   // def book(using RequestStateCodec)
+    case None => IO.pure(Left(Response[IO](Status.Forbidden)))   // no identity to bind to
 }
 ```
 

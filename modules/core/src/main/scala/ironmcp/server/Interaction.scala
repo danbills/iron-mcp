@@ -69,8 +69,11 @@ object RequestStateCodec:
     * {{{
     * val states = RequestStateCodec.hmac(key)
     * McpAuthServer.routesFor(validator, config) { (_, claims) =>
-    *   given RequestStateCodec = states.boundTo(s"${claims.iss} ${claims.sub.getOrElse("")}")
-    *   IO.pure(Right(McpServer[IO](info, tools = Some(ToolSet.of(book)))))   // def book(using RequestStateCodec)
+    *   claims.principal match   // iss + sub, or iss + client_id
+    *     case Some(caller) =>
+    *       given RequestStateCodec = states.boundTo(caller)
+    *       IO.pure(Right(McpServer[IO](info, tools = Some(ToolSet.of(book)))))   // def book(using RequestStateCodec)
+    *     case None => IO.pure(Left(Response[IO](Status.Forbidden)))   // no identity to bind to
     * }
     * }}}
     */
@@ -107,6 +110,7 @@ object RequestStateCodec:
           for
             state     <- scala.util.Try(String(decoder.decode(payload), UTF_8)).toOption
             expiresAt <- expires.toLongOption
+            if expiresAt.toString == expires // one spelling per token: no "+", no leading zeros
             received  <- scala.util.Try(decoder.decode(signature)).toOption
             if HmacSha256.constantTimeEquals(received, mac(tool, arguments, expiresAt, state))
             if clock() < expiresAt

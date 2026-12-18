@@ -33,6 +33,8 @@ class InteractionSuite extends munit.FunSuite:
     assertEquals(codec.open("weather", args, s"$v.$forged.$expires.$mac"), None)
     assertEquals(codec.open("weather", args, s"$v.$payload.${expires.toLong + 3600000}.$mac"), None)
     assertEquals(codec.open("weather", args, s"$v.$payload.soon.$mac"), None)
+    assertEquals(codec.open("weather", args, s"$v.$payload.+$expires.$mac"), None)
+    assertEquals(codec.open("weather", args, s"$v.$payload.0$expires.$mac"), None)
     assertEquals(codec.open("weather", args, s"$v.$payload.$expires.${mac.reverse}"), None)
     assertEquals(codec.open("weather", args, s"$v.***.$expires.$mac"), None)
     assertEquals(codec.open("weather", args, s"$v.$payload.$expires.***"), None)
