@@ -631,6 +631,7 @@ object EventsClient:
     case McpClientError.Rpc(rpcErr)       => !NonRetryableErrorCodes.contains(rpcErr.code)
     case McpClientError.Http(code, _, _)  => code >= 500 || code == 408 || code == 429
     case _: McpClientError.Malformed      => false
+    case _: McpClientError.TooLarge       => false
     case _                                => true
 
   private def isTokenChar(c: Char): Boolean =

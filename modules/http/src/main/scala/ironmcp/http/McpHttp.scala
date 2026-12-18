@@ -49,6 +49,11 @@ import java.nio.charset.StandardCharsets.UTF_8
   */
 object McpHttp:
 
+  /** 4 MiB: the server's cap on a request body, and [[McpHttpClient]]'s caps
+    * on a reply body and on one event of a reply stream.
+    */
+  val DefaultMaxBodyBytes: Int = 4 * 1024 * 1024
+
   /** @param path         the MCP endpoint
     * @param allowOrigin  which `Origin` values may call; a browser page from
     *                     anywhere else gets `403` (DNS rebinding guard)
@@ -68,7 +73,7 @@ object McpHttp:
       path: EndpointPath = "/mcp",
       allowOrigin: String => Boolean = Loopback.origin,
       allowHost: String => Boolean = Loopback.host,
-      maxBodyBytes: Int = 4 * 1024 * 1024,
+      maxBodyBytes: Int = DefaultMaxBodyBytes,
       cors: Boolean = false,
       paramHeaders: (String, Option[Json]) => Map[String, String] = (_, _) => Map.empty
   )

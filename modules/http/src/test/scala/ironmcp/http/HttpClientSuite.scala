@@ -262,3 +262,82 @@ class HttpClientSuite extends CatsEffectSuite:
         case Left(e: McpClientError.Http) =>
           assertEquals(e.status, 500)
         case other => fail(s"expected 500 Http error, got $other")
+
+  // Reply size caps: the server caps request bodies at 4 MiB, the client caps replies the same way.
+
+  private val ping = new JsonRpcMessage.Request(ironmcp.protocol.RequestId.Num(1L), "ping", None)
+  private val okReply = """{"jsonrpc":"2.0","id":1,"result":{}}"""
+  private val sseType = headers.`Content-Type`(MediaType.`text/event-stream`)
+
+  private def capped(app: HttpApp[IO], maxBodyBytes: Int = McpHttp.DefaultMaxBodyBytes, maxEventBytes: Int = McpHttp.DefaultMaxBodyBytes) =
+    McpHttpClient.transport(Client.fromHttpApp(app), endpoint, IO.pure(Headers.empty), _ => IO.unit, maxBodyBytes = maxBodyBytes, maxEventBytes = maxEventBytes)
+
+  /** A body sent in small chunks with no Content-Length, as a streaming server would. */
+  private def chunked(status: Status, text: String) =
+    Response[IO](status, body = fs2.Stream.emits(text.getBytes("UTF-8").toSeq).chunkLimit(7).unchunks.covary[IO])
+
+  test("the client's default caps match the server's 4 MiB request cap"):
+    assertEquals(McpHttp.DefaultMaxBodyBytes, 4 * 1024 * 1024)
+    assertEquals(McpHttp.Config().maxBodyBytes, McpHttp.DefaultMaxBodyBytes)
+
+  test("caps must be positive"):
+    val app = HttpApp[IO](_ => IO.pure(Response[IO](Status.Ok)))
+    intercept[IllegalArgumentException](capped(app, maxBodyBytes = 0))
+    intercept[IllegalArgumentException](capped(app, maxEventBytes = 0))
+
+  test("a JSON reply at the cap is read; one byte over, by Content-Length or by streaming, is TooLarge"):
+    val sized    = HttpApp[IO](_ => IO.pure(Response[IO](Status.Ok).withEntity(okReply)))
+    val streamed = HttpApp[IO](_ => IO.pure(chunked(Status.Ok, okReply)))
+    val exact    = okReply.length
+    for
+      atCap      <- capped(sized, maxBodyBytes = exact).request(ping)
+      atCapChunk <- capped(streamed, maxBodyBytes = exact).request(ping)
+      declared   <- capped(sized, maxBodyBytes = exact - 1).request(ping).attempt
+      undeclared <- capped(streamed, maxBodyBytes = exact - 1).request(ping).attempt
+    yield
+      assertEquals(atCap, JsonRpcMessage.Success(ironmcp.protocol.RequestId.Num(1L), io.circe.Json.obj()))
+      assertEquals(atCapChunk, atCap)
+      assertEquals(declared, Left(McpClientError.TooLarge("the response to ping", (exact - 1).toLong)))
+      assertEquals(undeclared, Left(McpClientError.TooLarge("the response to ping", (exact - 1).toLong)))
+
+  test("a rejected request's body is cut at the cap, not refused"):
+    val app = HttpApp[IO](_ => IO.pure(chunked(Status.BadGateway, "x" * 100)))
+    for
+      req <- capped(app, maxBodyBytes = 10).request(ping).attempt
+      not <- capped(app, maxBodyBytes = 10).notify(JsonRpcMessage.Notification("notifications/initialized", None)).attempt
+    yield
+      assertEquals(req, Left(McpClientError.Http(502, Nil, "x" * 10)))
+      assertEquals(not, Left(McpClientError.Http(502, Nil, "x" * 10)))
+
+  test("an SSE event over maxEventBytes is TooLarge, though the stream as a whole may be larger"):
+    val progress = """data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"t","progress":1}}"""
+    val reply    = s"data: $okReply"
+    // Many events, each under the cap, together far over it; CRLF, CR and LF line ends.
+    val many = (List.fill(20)(progress + "\r\n\r\n") ++ List(progress + "\r\r", progress + "\n\n", reply + "\n\n")).mkString
+    val huge = s"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"pad\":\"${"x" * 500}\"}}\n\n$reply\n\n"
+    // A 6 MB line with no end (fromHttpApp drains the rest on release, so it is finite).
+    val endless = HttpApp[IO](_ =>
+      IO.pure(Response[IO](Status.Ok, body = fs2.Stream.emit("data: " * 100).repeat.take(10000).through(fs2.text.utf8.encode)).withContentType(sseType))
+    )
+    val cap = progress.length + 1
+    for
+      seen    <- cats.effect.Ref.of[IO, Int](0)
+      ok      <- McpHttpClient
+                   .transport(Client.fromHttpApp(HttpApp[IO](_ => IO.pure(chunked(Status.Ok, many).withContentType(sseType)))), endpoint,
+                     IO.pure(Headers.empty), _ => seen.update(_ + 1), maxEventBytes = cap)
+                   .request(ping)
+      count   <- seen.get
+      tooBig  <- capped(HttpApp[IO](_ => IO.pure(chunked(Status.Ok, huge).withContentType(sseType))), maxEventBytes = cap).request(ping).attempt
+      forever <- capped(endless, maxEventBytes = 1024).request(ping).attempt
+    yield
+      assert(many.length > cap * 20)
+      assertEquals(ok, JsonRpcMessage.Success(ironmcp.protocol.RequestId.Num(1L), io.circe.Json.obj()))
+      assertEquals(count, 22)
+      assertEquals(tooBig, Left(McpClientError.TooLarge("an event in the response stream to ping", cap.toLong)))
+      assertEquals(forever, Left(McpClientError.TooLarge("an event in the response stream to ping", 1024L)))
+
+  test("events before an oversized one in the same chunk still get through"):
+    val body = s"data: $okReply\n\ndata: ${"y" * 200}"
+    capped(HttpApp[IO](_ => IO.pure(Response[IO](Status.Ok).withEntity(body).withContentType(sseType))), maxEventBytes = okReply.length + 6)
+      .request(ping)
+      .map(r => assertEquals(r, JsonRpcMessage.Success(ironmcp.protocol.RequestId.Num(1L), io.circe.Json.obj())))
