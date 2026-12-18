@@ -70,7 +70,7 @@ val simulationTool = McpTool[SimulationArgs]("run_simulation", "Runs Monte Carlo
 //     icons = None,
 //     _meta = None
 //   ),
-//   invoke = ironmcp.server.McpTool$Builder$$Lambda/0x00000000099fad78@2c7eb181,
+//   invoke = ironmcp.server.McpTool$Builder$$Lambda/0x000000000ede3460@13ce9593,
 //   emitting = None
 // )
 
@@ -95,7 +95,7 @@ val fastEchoTool = McpTool[SimulationArgs]("quick_ping", "Instant response") { a
 //     icons = None,
 //     _meta = None
 //   ),
-//   invoke = ironmcp.server.McpTool$Builder$$Lambda/0x00000000099fad78@27272772,
+//   invoke = ironmcp.server.McpTool$Builder$$Lambda/0x000000000ede3460@737d6e36,
 //   emitting = None
 // )
 ```
@@ -122,15 +122,15 @@ val serverIO: IO[TaskServer[IO]] = for {
 } yield taskServer
 // serverIO: IO[TaskServer[[A >: Nothing <: Any] =>> IO[A]]] = FlatMap(
 //   ioe = Delay(
-//     thunk = cats.effect.std.SecureRandom$$$Lambda/0x0000000009a88c58@482e736f,
+//     thunk = cats.effect.std.SecureRandom$$$Lambda/0x000000000ec05030@2d0f85f1,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000009a8f830@438cfb75,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ee1f830@555a9c6d,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
 val taskServer = serverIO.unsafeRunSync()
-// taskServer: TaskServer[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.tasks.TaskServer@cac709a
+// taskServer: TaskServer[[A >: Nothing <: Any] =>> IO[A]] = ironmcp.tasks.TaskServer@5f507f31
 ```
 
 ---
@@ -156,16 +156,16 @@ val transparentRun: IO[CallToolResult] = for {
 //   ioe = FlatMap(
 //     ioe = Map(
 //       ioe = Delay(
-//         thunk = cats.effect.IO$$$Lambda/0x0000000009b0abd8@252a6ed4,
+//         thunk = cats.effect.IO$$$Lambda/0x000000000e988678@35a9e60b,
 //         event = cats.effect.tracing.TracingEvent$StackTrace
 //       ),
-//       f = ironmcp.client.McpClient$$$Lambda/0x0000000009b1a788@30ec5176,
+//       f = ironmcp.client.McpClient$$$Lambda/0x000000000ea75170@774ee4f2,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.tasks.TasksClient$$$Lambda/0x0000000009b1adc8@be2e90f,
+//     f = ironmcp.tasks.TasksClient$$$Lambda/0x000000000ee22ad0@26bfc7e7,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000009b14600@2f11fc55,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ee26600@27079ea9,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
@@ -201,16 +201,16 @@ val fastRun: IO[CallToolResult] = for {
 //   ioe = FlatMap(
 //     ioe = Map(
 //       ioe = Delay(
-//         thunk = cats.effect.IO$$$Lambda/0x0000000009b0abd8@358f0a47,
+//         thunk = cats.effect.IO$$$Lambda/0x000000000e988678@5de4adfc,
 //         event = cats.effect.tracing.TracingEvent$StackTrace
 //       ),
-//       f = ironmcp.client.McpClient$$$Lambda/0x0000000009b1a788@49cd2ce5,
+//       f = ironmcp.client.McpClient$$$Lambda/0x000000000ea75170@5d8dabc6,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.tasks.TasksClient$$$Lambda/0x0000000009b1adc8@184326f2,
+//     f = ironmcp.tasks.TasksClient$$$Lambda/0x000000000ee22ad0@555cf6f,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000009b15428@740c5fb7,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ee27428@1e3cfbba,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
@@ -235,7 +235,7 @@ println(fastResult.content.headOption)
 When building custom UI or monitoring dashboards, clients can dispatch tasks explicitly and poll or cancel them:
 
 ```scala
-val cancelRun: IO[(CancelTaskResult, GetTaskResult)] = for {
+val cancelRun: IO[(NonEmptyString, CancelTaskResult, GetTaskResult)] = for {
   client <- TasksClient[IO](ClientTransport.inProcess[IO](taskServer))
   dispatch <- client.callToolAsTask(
     "run_simulation",
@@ -248,43 +248,46 @@ val cancelRun: IO[(CancelTaskResult, GetTaskResult)] = for {
   // Request cooperative cancellation
   cancelRes <- client.cancelTask(created.taskId)
   snap <- client.getTask(created.taskId)
-} yield (cancelRes, snap)
-// cancelRun: IO[Tuple2[CancelTaskResult, GetTaskResult]] = FlatMap(
+} yield (created.taskId, cancelRes, snap)
+// cancelRun: IO[Tuple3[NonEmptyString, CancelTaskResult, GetTaskResult]] = FlatMap(
 //   ioe = FlatMap(
 //     ioe = Map(
 //       ioe = Delay(
-//         thunk = cats.effect.IO$$$Lambda/0x0000000009b0abd8@391cae43,
+//         thunk = cats.effect.IO$$$Lambda/0x000000000e988678@664f3ecc,
 //         event = cats.effect.tracing.TracingEvent$StackTrace
 //       ),
-//       f = ironmcp.client.McpClient$$$Lambda/0x0000000009b1a788@19160781,
+//       f = ironmcp.client.McpClient$$$Lambda/0x000000000ea75170@562c6a58,
 //       event = cats.effect.tracing.TracingEvent$StackTrace
 //     ),
-//     f = ironmcp.tasks.TasksClient$$$Lambda/0x0000000009b1adc8@18e3d6e7,
+//     f = ironmcp.tasks.TasksClient$$$Lambda/0x000000000ee22ad0@7d29f945,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000009b82000@e84c3ab,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ee51000@4313c71,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 
-val (cancelRes, finalSnapshot) = cancelRun.unsafeRunSync()
+val (cancelledId, cancelRes, finalSnapshot) = cancelRun.unsafeRunSync()
+// cancelledId: IronType[String, Not[Empty]] = "task-df52486975daafeb223d4a215a210cfa"
 // cancelRes: CancelTaskResult = CancelTaskResult(
-//   taskId = "task-39c69c4ab7e30121600ea08c19e73694",
-//   status = Cancelled
+//   resultType = Complete,
+//   _meta = None
 // )
 // finalSnapshot: GetTaskResult = GetTaskResult(
-//   taskId = "task-39c69c4ab7e30121600ea08c19e73694",
+//   taskId = "task-df52486975daafeb223d4a215a210cfa",
 //   status = Cancelled,
-//   pollIntervalMs = Some(50L),
+//   createdAt = "2026-12-18T17:44:02.500Z",
+//   lastUpdatedAt = "2026-12-18T17:44:02.510Z",
 //   ttlMs = Some(300000L),
-//   createdAt = Some("2026-12-10T21:21:20.168Z"),
-//   lastUpdatedAt = Some("2026-12-10T21:21:20.174Z"),
+//   pollIntervalMs = Some(50L),
 //   result = None,
 //   error = None,
 //   inputRequests = None,
-//   statusMessage = None
+//   statusMessage = None,
+//   resultType = Complete,
+//   _meta = None
 // )
-println(s"Cancelled task: ${cancelRes.taskId}, status: ${finalSnapshot.status}")
-// Cancelled task: task-39c69c4ab7e30121600ea08c19e73694, status: Cancelled
+println(s"Cancelled task: $cancelledId, ack: ${cancelRes.resultType}, status: ${finalSnapshot.status}")
+// Cancelled task: task-df52486975daafeb223d4a215a210cfa, ack: Complete, status: Cancelled
 ```
 
 ---
@@ -320,10 +323,10 @@ val checkout = TaskTool[IO, Order]("checkout", "Reserves an item, asks, then buy
 //       icons = None,
 //       _meta = None
 //     ),
-//     invoke = ironmcp.server.McpTool$Builder$$Lambda/0x00000000099fad78@3199f526,
+//     invoke = ironmcp.server.McpTool$Builder$$Lambda/0x000000000ede3460@42b8aca6,
 //     emitting = None
 //   ),
-//   run = ironmcp.tasks.TaskTool$Builder$$Lambda/0x0000000009b92848@16f1302d,
+//   run = ironmcp.tasks.TaskTool$Builder$$Lambda/0x000000000ee5d1a8@1c87cd1a,
 //   resumable = false
 // )
 
@@ -334,10 +337,10 @@ val shop: IO[TaskServer[IO]] = for {
 } yield TaskServer[IO](base, store, random, inputTools = List(checkout))
 // shop: IO[TaskServer[[A >: Nothing <: Any] =>> IO[A]]] = FlatMap(
 //   ioe = Delay(
-//     thunk = cats.effect.std.SecureRandom$$$Lambda/0x0000000009a88c58@52360a8e,
+//     thunk = cats.effect.std.SecureRandom$$$Lambda/0x000000000ec05030@1b17cb65,
 //     event = cats.effect.tracing.TracingEvent$StackTrace
 //   ),
-//   f = repl.MdocSession$MdocApp$$Lambda/0x0000000009b96400@7b352546,
+//   f = repl.MdocSession$MdocApp$$Lambda/0x000000000ee632f8@2e5c1cf5,
 //   event = cats.effect.tracing.TracingEvent$StackTrace
 // )
 ```
@@ -416,10 +419,10 @@ val reserve = TaskTool[IO, Order]("reserve", "Reserves an item, asks, then buys 
 //       icons = None,
 //       _meta = None
 //     ),
-//     invoke = ironmcp.server.McpTool$Builder$$Lambda/0x00000000099fad78@4a5d6863,
+//     invoke = ironmcp.server.McpTool$Builder$$Lambda/0x000000000ede3460@3e86bccc,
 //     emitting = None
 //   ),
-//   run = ironmcp.tasks.TaskTool$Builder$$Lambda/0x0000000009b92848@2f65b81b,
+//   run = ironmcp.tasks.TaskTool$Builder$$Lambda/0x000000000ee5d1a8@4e4eba79,
 //   resumable = true
 // )
 
@@ -432,7 +435,7 @@ def durableShop(dir: java.nio.file.Path): Resource[IO, TaskServer[IO]] = for {
 } yield server
 
 val journalDir = Files.createTempDirectory("shop-tasks")
-// journalDir: Path = /tmp/shop-tasks16610506192665765646
+// journalDir: Path = /tmp/shop-tasks13106203275877116619
 
 // The first process starts a task, which stops to ask; then the process stops.
 val taskId: String = durableShop(journalDir).use { server =>
@@ -443,7 +446,7 @@ val taskId: String = durableShop(journalDir).use { server =>
     _       <- client.getTask(id).iterateUntil(_.status == TaskStatus.InputRequired)
   } yield id
 }.unsafeRunSync()
-// taskId: String = "task-78600bdaff6623cf34f32467d7ec87b3"
+// taskId: String = "task-035fcbdb5a1c837ea89a82fcd5eb24eb"
 
 // The next process recovers it: still asking, and the answer finishes it.
 val resumed: GetTaskResult = durableShop(journalDir).use { server =>
@@ -455,12 +458,12 @@ val resumed: GetTaskResult = durableShop(journalDir).use { server =>
   } yield done
 }.unsafeRunSync()
 // resumed: GetTaskResult = GetTaskResult(
-//   taskId = "task-78600bdaff6623cf34f32467d7ec87b3",
+//   taskId = "task-035fcbdb5a1c837ea89a82fcd5eb24eb",
 //   status = Completed,
-//   pollIntervalMs = Some(10L),
+//   createdAt = "2026-12-18T17:44:04.547Z",
+//   lastUpdatedAt = "2026-12-18T17:44:04.570Z",
 //   ttlMs = Some(604800000L),
-//   createdAt = Some("2026-12-10T21:21:22.242Z"),
-//   lastUpdatedAt = Some("2026-12-10T21:21:22.281Z"),
+//   pollIntervalMs = Some(10L),
 //   result = Some(
 //     CallToolResult(
 //       content = List(
@@ -478,7 +481,9 @@ val resumed: GetTaskResult = durableShop(journalDir).use { server =>
 //   ),
 //   error = None,
 //   inputRequests = None,
-//   statusMessage = None
+//   statusMessage = None,
+//   resultType = Complete,
+//   _meta = None
 // )
 
 println(resumed.result.flatMap(_.content.headOption))
@@ -516,6 +521,7 @@ The store is built on `iron-mcp-eventlog`, which has nothing MCP in it: `EventLo
   "jsonrpc": "2.0",
   "id": 2,
   "result": {
+    "resultType": "complete",
     "taskId": "task-18e38d0a",
     "status": "completed",
     "createdAt": "2026-10-22T14:03:07Z",
@@ -534,14 +540,18 @@ The store is built on `iron-mcp-eventlog`, which has nothing MCP in it: `EventLo
 }
 ```
 
-### `tasks/get` Response (Input Required)
+### `tasks/get` Response (Input Required, Unlimited TTL)
 ```json
 {
   "jsonrpc": "2.0",
   "id": 3,
   "result": {
+    "resultType": "complete",
     "taskId": "task-5b0c2f9e",
     "status": "input_required",
+    "createdAt": "2026-10-22T14:03:07Z",
+    "lastUpdatedAt": "2026-10-22T14:03:08Z",
+    "ttlMs": null,
     "statusMessage": "reserved lamp",
     "inputRequests": {
       "confirm": {
@@ -570,10 +580,9 @@ The store is built on `iron-mcp-eventlog`, which has nothing MCP in it: `EventLo
 ```json
 {
   "jsonrpc": "2.0",
-  "id": 3,
+  "id": 5,
   "result": {
-    "taskId": "task-18e38d0a",
-    "status": "cancelled"
+    "resultType": "complete"
   }
 }
 ```

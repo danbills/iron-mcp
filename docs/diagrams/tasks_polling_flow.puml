@@ -43,7 +43,7 @@ Client -> Client : sleep(pollIntervalMs = 500ms)
 Client -> Server : tasks/get {taskId: "task-9a7f"}
 Server -> Store : get(taskId)
 Store --> Server : TaskSnapshot(status: working)
-Server --> Client : 200 OK {status: "working", pollIntervalMs: 500}
+Server --> Client : 200 OK {resultType: "complete", status: "working", pollIntervalMs: 500}
 
 Fiber -> Fiber : Execution finishes\nproduces CallToolResult
 Fiber -> Store : complete(taskId, callToolResult)
@@ -52,7 +52,7 @@ Client -> Client : sleep(pollIntervalMs = 500ms)
 Client -> Server : tasks/get {taskId: "task-9a7f"}
 Server -> Store : get(taskId)
 Store --> Server : TaskSnapshot(status: completed, result: CallToolResult)
-Server --> Client : 200 OK (GetTaskResult)\n{status: "completed", result: {content: [...]}}
+Server --> Client : 200 OK (GetTaskResult)\n{resultType: "complete", status: "completed", result: {content: [...]}}
 
 Client --> User : CallToolResult(content: [...])\n(Transparent delivery to LLM)
 
@@ -63,8 +63,8 @@ alt User cancels execution
     Client -> Server : tasks/cancel {taskId: "task-9a7f"}
     Server -> Store : cancel(taskId)
     Store -> Fiber : fiber.cancel (CancelHook)
-    Store --> Server : CancelTaskResult(status: cancelled)
-    Server --> Client : 200 OK {taskId: "task-9a7f", status: "cancelled"}
+    Store --> Server : CancelTaskResult(resultType: complete)
+    Server --> Client : 200 OK {resultType: "complete"}
     Client --> User : TaskCancelledException
 end
 
