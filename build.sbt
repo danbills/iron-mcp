@@ -226,6 +226,31 @@ lazy val tasks = crossProject(JVMPlatform, NativePlatform)
     )
   )
 
+lazy val events = crossProject(JVMPlatform, NativePlatform)
+  .crossType(CrossType.Pure)
+  .in(file("modules/events"))
+  .dependsOn(core, eventlog)
+  .settings(
+    name        := "iron-mcp-events",
+    description := "The Events extension (io.modelcontextprotocol/events, SEP-3415) for iron-mcp, client and server.",
+    libraryDependencies ++= Seq(
+      "org.scalameta" %% "munit"             % munitVersion   % Test,
+      "org.typelevel" %% "munit-cats-effect" % munitCeVersion % Test
+    )
+  )
+
+lazy val eventsHttp = (project in file("modules/events-http"))
+  .dependsOn(events.jvm, http)
+  .settings(
+    name        := "iron-mcp-events-http",
+    description := "Streamable HTTP and webhook delivery/receiver support for iron-mcp-events (SEP-3415).",
+    libraryDependencies ++= Seq(
+      "org.scalameta" %% "munit"             % munitVersion   % Test,
+      "org.typelevel" %% "munit-cats-effect" % munitCeVersion % Test,
+      slf4jNopTest
+    )
+  )
+
 lazy val skills = crossProject(JVMPlatform, NativePlatform)
   .crossType(CrossType.Pure)
   .in(file("modules/skills"))
@@ -302,7 +327,7 @@ lazy val otelAuth = (project in file("modules/otel-auth"))
   )
 
 lazy val docs = (project in file("modules/docs"))
-  .dependsOn(core.jvm, http, auth, tasks.jvm, apps.jvm, skills.jvm)
+  .dependsOn(core.jvm, http, auth, tasks.jvm, events.jvm, eventsHttp, apps.jvm, skills.jvm)
   .settings(
     name := "iron-mcp-docs",
     publish / skip := true,
@@ -385,6 +410,6 @@ lazy val appsProbe = (project in file("modules/apps-probe/server"))
 lazy val root = (project in file("."))
   .aggregate(
     protocol.jvm, protocol.native, protocol.js, core.jvm, core.native, demo.jvm, demo.native, fixture.jvm, fixture.native, http, weather, nasa, otel, auth, otelAuth,
-    eventlog.jvm, eventlog.native, tasks.jvm, tasks.native, apps.jvm, apps.native, skills.jvm, skills.native, appsView, appsProbeView, appsProbe
+    eventlog.jvm, eventlog.native, tasks.jvm, tasks.native, events.jvm, events.native, eventsHttp, apps.jvm, apps.native, skills.jvm, skills.native, appsView, appsProbeView, appsProbe
   )
   .settings(name := "iron-mcp", publish / skip := true)

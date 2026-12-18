@@ -60,6 +60,13 @@ enum ErrorCode(val code: Int):
   // MCP, revision 2025-11-25
   case UrlElicitationRequired extends ErrorCode(-32042)
 
+  // MCP, SEP-3415 general-purpose error codes
+  case NotFound              extends ErrorCode(-32023)
+  case Forbidden             extends ErrorCode(-32024)
+  case ResourceExhausted     extends ErrorCode(-32025)
+  case Unsupported           extends ErrorCode(-32026)
+  case CallbackEndpointError extends ErrorCode(-32027)
+
   /** Anything else a server chooses to define. */
   case Other(rawCode: Int) extends ErrorCode(rawCode)
 
@@ -77,7 +84,12 @@ object ErrorCode:
     HeaderMismatch,
     MissingRequiredClientCapability,
     UnsupportedProtocolVersion,
-    UrlElicitationRequired
+    UrlElicitationRequired,
+    NotFound,
+    Forbidden,
+    ResourceExhausted,
+    Unsupported,
+    CallbackEndpointError
   )
 
   def fromInt(value: Int): ErrorCode =

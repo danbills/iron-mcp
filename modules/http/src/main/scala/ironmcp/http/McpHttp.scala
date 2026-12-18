@@ -9,7 +9,7 @@ import cats.syntax.all.*
 import fs2.Stream
 import com.comcast.ip4s.{Host, Port as IpPort, ipv4}
 import fs2.io.net.Network
-import io.circe.Json
+import io.circe.{Json, JsonObject}
 import io.github.iltotore.iron.autoRefine
 import ironmcp.protocol.*
 import ironmcp.server.ServerHandler
@@ -59,13 +59,18 @@ object McpHttp:
     *                     can call: a preflight `OPTIONS` gets `204`, and replies
     *                     carry `Access-Control-Allow-Origin` and expose
     *                     `WWW-Authenticate` and `MCP-Protocol-Version`
+    * @param paramHeaders optional mapping from `(method, params)` to
+    *                     `Map[argumentProperty, headerSuffix]` declaring
+    *                     `Mcp-Param-{Suffix}` headers to validate against
+    *                     `params.arguments`
     */
   final case class Config(
       path: EndpointPath = "/mcp",
       allowOrigin: String => Boolean = Loopback.origin,
       allowHost: String => Boolean = Loopback.host,
       maxBodyBytes: Int = 4 * 1024 * 1024,
-      cors: Boolean = false
+      cors: Boolean = false,
+      paramHeaders: (String, Option[Json]) => Map[String, String] = (_, _) => Map.empty
   )
 
   object Loopback:
@@ -231,7 +236,7 @@ object McpHttp:
                     case Right(JsonRpcMessage.Success(_, _) | JsonRpcMessage.Failure(_, _)) =>
                       F.pure(failure(Status.BadRequest, None, ErrorCode.InvalidRequest, "a client does not send responses"))
                     case Right(notification @ JsonRpcMessage.Notification(method, params)) =>
-                      headerProblem(request, method, params) match
+                      headerProblem(request, method, params, config) match
                         case Some(error) => F.pure(failure(Status.BadRequest, None, error))
                         case None =>
                           serverFor(request).flatMap {
@@ -239,7 +244,7 @@ object McpHttp:
                             case Right(server)  => server.handleRecovering(notification).as(accepted)
                           }
                     case Right(message @ JsonRpcMessage.Request(id, method, params)) =>
-                      headerProblem(request, method, params) match
+                      headerProblem(request, method, params, config) match
                         case Some(error) => F.pure(failure(Status.BadRequest, Some(id), error))
                         case None =>
                           serverFor(request).flatMap {
@@ -279,28 +284,59 @@ object McpHttp:
       .maxOption
       .exists(best => matches.exists(m => mediaRangeSpecificity(m.mediaRange) == best && m.qValue > QValue.Zero))
 
+  private enum StreamItem:
+    case Notify(notification: JsonRpcMessage.Notification)
+    case Reply(reply: Option[JsonRpcMessage])
+    case Failed(error: Throwable)
+    case Canceled
+
   /** Runs the request with a sink, and answers with SSE only once a
     * notification arrives ahead of the reply. One queue carries both, in order,
     * so the first item decides: a reply means nothing was emitted before it.
     */
   private def streamed[F[_]](server: ServerHandler[F], message: JsonRpcMessage)(using F: Concurrent[F]): F[Response[F]] =
-    for
-      queue <- Queue.unbounded[F, Either[JsonRpcMessage.Notification, Option[JsonRpcMessage]]]
-      fiber <- server.handleEmittingRecovering(message, n => queue.offer(Left(n))).flatMap(reply => queue.offer(Right(reply))).start
-      first <- queue.take
-    yield first match
-      case Right(reply) => replied(reply)
-      case Left(notification) =>
-        val rest = Stream.fromQueueUnterminated(queue).takeThrough(_.isLeft)
-        val events = (Stream.emit(Left(notification)) ++ rest).collect {
-          case Left(n)            => ServerSentEvent(data = Some(Wire.encode(n)))
-          case Right(Some(reply)) => ServerSentEvent(data = Some(Wire.encode(reply)))
-        }
-        // A client that hangs up stops the request with it.
-        Response[F](Status.Ok).putHeaders(protocolVersionHeader).withEntity(events.onFinalize(fiber.cancel))
+    Queue.unbounded[F, StreamItem].flatMap { queue =>
+      F.uncancelable { poll =>
+        server
+          .handleEmittingRecovering(message, n => queue.offer(StreamItem.Notify(n)))
+          .attempt
+          .flatMap {
+            case Right(reply) => queue.offer(StreamItem.Reply(reply))
+            case Left(err)    => queue.offer(StreamItem.Failed(err))
+          }
+          .onCancel(queue.offer(StreamItem.Canceled))
+          .start
+          .flatMap { fiber =>
+            poll(queue.take).onCancel(fiber.cancel).flatMap {
+              case StreamItem.Reply(reply) => F.pure(replied(reply))
+              case StreamItem.Failed(err)  => F.raiseError(err)
+              case StreamItem.Canceled     => F.pure(accepted)
+              case StreamItem.Notify(notification) =>
+                val rest = Stream.fromQueueUnterminated(queue).takeThrough {
+                  case StreamItem.Notify(_) => true
+                  case _                    => false
+                }
+                val events = (Stream.emit(StreamItem.Notify(notification)) ++ rest).flatMap {
+                  case StreamItem.Notify(n)          => Stream.emit(ServerSentEvent(data = Some(Wire.encode(n))))
+                  case StreamItem.Reply(Some(reply)) => Stream.emit(ServerSentEvent(data = Some(Wire.encode(reply))))
+                  case StreamItem.Reply(None)        => Stream.empty
+                  case StreamItem.Canceled           => Stream.empty
+                  case StreamItem.Failed(err)        => Stream.raiseError[F](err)
+                }
+                // A client that hangs up stops the request with it.
+                F.pure(Response[F](Status.Ok).putHeaders(protocolVersionHeader).withEntity(events.onFinalize(fiber.cancel)))
+            }
+          }
+      }
+    }
 
   /** The header checks of "Server Validation", in the order the spec lists them. */
-  private def headerProblem[F[_]](request: Request[F], method: String, params: Option[Json]): Option[JsonRpcError] =
+  private def headerProblem[F[_]](
+      request: Request[F],
+      method: String,
+      params: Option[Json],
+      config: Config
+  ): Option[JsonRpcError] =
     val bodyVersion  = params.flatMap(_.hcursor.downField("_meta").get[String](ReservedMeta.ProtocolVersion).toOption)
     val expectedName = McpHeaders.nameParam(method).flatMap(field => params.flatMap(_.hcursor.get[String](field).toOption))
 
@@ -324,7 +360,7 @@ object McpHttp:
           case SingleHeader.Single(value) if value != method =>
             Some(mismatch(s"Mcp-Method header '$value' does not match body method '$method'"))
           case SingleHeader.Single(_) =>
-            (expectedName, singleHeader(request, NameHeader)) match
+            val nameProblem = (expectedName, singleHeader(request, NameHeader)) match
               case (_, SingleHeader.Duplicate)  => Some(mismatch("duplicate Mcp-Name header"))
               case (None, SingleHeader.Missing) => None
               case (None, SingleHeader.Single(_)) =>
@@ -337,6 +373,41 @@ object McpHttp:
                   case Some(value) if value != expected =>
                     Some(mismatch(s"Mcp-Name header value '$value' does not match body value '$expected'"))
                   case Some(_) => None
+            nameProblem.orElse(paramHeaderProblem(request, method, params, config))
+
+  private def paramHeaderProblem[F[_]](
+      request: Request[F],
+      method: String,
+      params: Option[Json],
+      config: Config
+  ): Option[JsonRpcError] =
+    val declared = config.paramHeaders(method, params)
+    if declared.isEmpty then None
+    else
+      val args = params.flatMap(_.hcursor.downField("arguments").as[JsonObject].toOption)
+      declared.iterator
+        .map { (prop, suffix) =>
+          val headerName = McpHeaders.paramHeader(suffix)
+          val expected   = args.flatMap(_(prop)).flatMap(McpHeaders.formatParamValue)
+          (expected, singleHeader(request, headerName)) match
+            case (_, SingleHeader.Duplicate) =>
+              Some(mismatch(s"duplicate $headerName header"))
+            case (None, SingleHeader.Missing) =>
+              None
+            case (None, SingleHeader.Single(_)) =>
+              Some(mismatch(s"unexpected $headerName header for absent argument '$prop'"))
+            case (Some(_), SingleHeader.Missing) =>
+              Some(mismatch(s"the $headerName header is required"))
+            case (Some(exp), SingleHeader.Single(raw)) =>
+              McpHeaders.decode(raw) match
+                case None =>
+                  Some(mismatch(s"the $headerName header is not valid base64"))
+                case Some(value) if value != exp =>
+                  Some(mismatch(s"$headerName header value '$value' does not match body value '$exp'"))
+                case Some(_) =>
+                  None
+        }
+        .collectFirst { case Some(error) => error }
 
   private def mismatch(message: String): JsonRpcError =
     JsonRpcError(ErrorCode.HeaderMismatch, message.asInstanceOf[NonEmptyString])
