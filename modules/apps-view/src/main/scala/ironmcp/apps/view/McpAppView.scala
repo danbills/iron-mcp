@@ -62,6 +62,16 @@ trait McpAppView[F[_]]:
   /** Replaces what the model is told about the View's state, for its next turn. */
   def updateModelContext(content: List[ContentBlock] = Nil, structuredContent: Option[JsonObject] = None): F[Unit]
 
+  /** Replaces the View's saved state with the host (`ui/set-view-state`), or
+    * clears it when `state` is `None` (sending `"state": null`).
+    *
+    * Fails without sending a request if the host did not advertise
+    * `hostCapabilities.viewState` or advertised it as `readOnly`. On success,
+    * updates `hostContext`'s `viewState` to the saved state (keeping the newer
+    * save when concurrent responses arrive out of order).
+    */
+  def setViewState(state: Option[JsonObject]): F[Unit]
+
   /** Asks for a display mode; the host answers with the one it chose. */
   def requestDisplayMode(mode: DisplayMode): F[DisplayMode]
 
@@ -111,15 +121,16 @@ object McpAppView:
     val declared =
       if tools.isDefined && capabilities.tools.isEmpty then capabilities.copy(tools = Some(ListChanged(Some(true)))) else capabilities
     for
-      nextId     <- Resource.eval(Ref.of[F, Long](1L))
-      pending    <- Resource.eval(Ref.of[F, Map[RequestId, Deferred[F, Either[JsonRpcError, Json]]]](Map.empty))
-      running    <- Resource.eval(Ref.of[F, Map[RequestId, Fiber[F, Throwable, Unit]]](Map.empty))
-      events     <- Resource.eval(Queue.unbounded[F, HostEvent])
-      context    <- Resource.eval(SignallingRef.of[F, HostContext](HostContext.empty))
-      supervisor <- Supervisor[F]
-      wire        = Wire(port, nextId, pending)
-      inbound     = Inbound(wire, events, context, supervisor, running, onTeardown, tools)
-      _          <- port.incoming.evalMap(inbound.handle).compile.drain.background
+      nextId       <- Resource.eval(Ref.of[F, Long](1L))
+      pending      <- Resource.eval(Ref.of[F, Map[RequestId, Deferred[F, Either[JsonRpcError, Json]]]](Map.empty))
+      running      <- Resource.eval(Ref.of[F, Map[RequestId, Fiber[F, Throwable, Unit]]](Map.empty))
+      events       <- Resource.eval(Queue.unbounded[F, HostEvent])
+      contextState <- Resource.eval(SignallingRef.of[F, (Long, HostContext)]((0L, HostContext.empty)))
+      viewStateSeq <- Resource.eval(Ref.of[F, Long](0L))
+      supervisor   <- Supervisor[F]
+      wire          = Wire(port, nextId, pending)
+      inbound       = Inbound(wire, events, contextState, supervisor, running, onTeardown, tools)
+      _            <- port.incoming.evalMap(inbound.handle).compile.drain.background
       init <- Resource.eval(
                 wire
                   .request(
@@ -132,12 +143,12 @@ object McpAppView:
                   )
                   .flatMap(json => F.fromEither(json.as[InitializeResult]))
               )
-      _ <- Resource.eval(context.set(init.hostContext))
+      _ <- Resource.eval(contextState.set((0L, init.hostContext)))
       _ <- Resource.eval(wire.notify("ui/notifications/initialized", Json.obj()))
       _ <- tools.fold(Resource.unit[F])(
              _.changes.evalMap(_ => wire.notify("notifications/tools/list_changed", Json.obj())).compile.drain.background.void
            )
-    yield View(wire, init, context, events)
+    yield View(wire, init, contextState, viewStateSeq, events)
 
   /** Requests out, responses matched back by id. */
   private final case class Wire[F[_]](
@@ -180,7 +191,7 @@ object McpAppView:
   private final case class Inbound[F[_]](
       wire: Wire[F],
       events: Queue[F, HostEvent],
-      context: SignallingRef[F, HostContext],
+      contextState: SignallingRef[F, (Long, HostContext)],
       supervisor: Supervisor[F],
       running: Ref[F, Map[RequestId, Fiber[F, Throwable, Unit]]],
       onTeardown: F[Unit],
@@ -282,7 +293,7 @@ object McpAppView:
       case "ui/notifications/tool-cancelled" =>
         events.offer(HostEvent.ToolCancelled(params.flatMap(_.hcursor.get[String]("reason").toOption)))
       case "ui/notifications/host-context-changed" =>
-        params.flatMap(_.asObject).fold(F.unit)(update => context.update(_.merge(update)))
+        params.flatMap(_.asObject).fold(F.unit)(update => contextState.update { case (last, ctx) => (last, ctx.merge(update)) })
       case "notifications/cancelled" =>
         params.flatMap(_.hcursor.get[RequestId]("requestId").toOption).fold(F.unit) { id =>
           running.modify(all => (all - id, all.get(id))).flatMap(_.traverse_(_.cancel))
@@ -292,7 +303,8 @@ object McpAppView:
   private final case class View[F[_]](
       wire: Wire[F],
       init: InitializeResult,
-      hostContext: Signal[F, HostContext],
+      contextState: SignallingRef[F, (Long, HostContext)],
+      viewStateSeq: Ref[F, Long],
       queue: Queue[F, HostEvent]
   )(using F: Concurrent[F])
       extends McpAppView[F]:
@@ -300,6 +312,7 @@ object McpAppView:
     def protocolVersion: ironmcp.protocol.ProtocolVersion = init.protocolVersion
     def hostInfo: Implementation                        = init.hostInfo
     def hostCapabilities: HostCapabilities              = init.hostCapabilities
+    val hostContext: Signal[F, HostContext]             = contextState.map(_._2)
     def events: Stream[F, HostEvent]                    = Stream.fromQueueUnterminated(queue)
 
     def callServerTool[A: Encoder.AsObject](name: ToolName, arguments: A): F[CallToolResult] =
@@ -333,6 +346,22 @@ object McpAppView:
           fields("content" -> Option.when(content.nonEmpty)(content.asJson).asJson, "structuredContent" -> structuredContent.asJson)
         )
         .void
+
+    def setViewState(state: Option[JsonObject]): F[Unit] =
+      init.hostCapabilities.viewState match
+        case None =>
+          F.raiseError(IllegalStateException("Host does not support saving view state (required for ui/set-view-state)"))
+        case Some(cap) if cap.readOnly.contains(true) =>
+          F.raiseError(IllegalStateException("View state is read-only"))
+        case Some(_) =>
+          for
+            save <- viewStateSeq.updateAndGet(_ + 1L)
+            _    <- wire.request("ui/set-view-state", SetViewStateParams(state).asJson)
+            _ <- contextState.update { case (last, ctx) =>
+                   if save < last then (last, ctx)
+                   else (save, ctx.withViewState(state))
+                 }
+          yield ()
 
     def requestDisplayMode(mode: DisplayMode): F[DisplayMode] =
       wire

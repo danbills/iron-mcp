@@ -111,7 +111,10 @@ object Main extends IOApp:
     resources = Some(UiResources.of[IO](
       UiResource(View, "MCP Apps probe", Page.html,
         description = Some("A checklist of what the host supports of MCP Apps."),
-        meta = UiResourceMeta(prefersBorder = Some(true))),
+        meta = UiResourceMeta(
+          prefersBorder = Some(true),
+          availableDisplayModes = Some(List(DisplayMode.`inline`, DisplayMode.fullscreen))
+        )),
       UiResource(HelloView, "Hello", helloHtml, description = Some("A hello-world View."))
     )),
     extensions = Some(Map(McpApps.serverExtension))

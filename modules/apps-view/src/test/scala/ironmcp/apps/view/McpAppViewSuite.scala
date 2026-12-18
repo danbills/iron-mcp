@@ -37,14 +37,18 @@ class McpAppViewSuite extends CatsEffectSuite:
   private final case class Session(host: HostPort.InMemory[IO], view: McpAppView[IO], initialize: Json)
 
   /** Connects a View, answering its `ui/initialize` as the host. */
-  private def session(onTeardown: IO[Unit] = IO.unit, tools: Option[ViewToolProvider[IO]] = None): Resource[IO, Session] =
+  private def session(
+      onTeardown: IO[Unit] = IO.unit,
+      tools: Option[ViewToolProvider[IO]] = None,
+      initializeResult: Json = initResult
+  ): Resource[IO, Session] =
     for
       host <- Resource.eval(HostPort.inMemory[IO])
       init <- Resource.eval(IO.deferred[Json])
       _ <- (for
              request <- host.fromView
              _       <- init.complete(request)
-             _       <- host.toView(Json.obj("jsonrpc" -> "2.0".asJson, "id" -> request.hcursor.downField("id").focus.getOrElse(fail("the request has no id")), "result" -> initResult))
+             _       <- host.toView(Json.obj("jsonrpc" -> "2.0".asJson, "id" -> request.hcursor.downField("id").focus.getOrElse(fail("the request has no id")), "result" -> initializeResult))
            yield ()).background
       view    <- McpAppView.connect[IO](appInfo, host.port, onTeardown = onTeardown, tools = tools)
       request <- Resource.eval(init.get)
@@ -703,3 +707,195 @@ class McpAppViewSuite extends CatsEffectSuite:
         assert(olOk)
         assertEquals(listReq.hcursor.downField("params").get[String]("cursor"), Right("cursor-1"))
     }
+
+  test("ViewStateCapability, SetViewStateParams, and HostContext.viewState preserve explicit nulls and 3-state semantics"):
+    assertEquals(ViewStateCapability(65536).asJson, Json.obj("maxBytes" -> 65536.asJson))
+    assertEquals(Json.obj("maxBytes" -> 65536.asJson).as[ViewStateCapability], Right(ViewStateCapability(65536)))
+    val roCap = ViewStateCapability(65536, readOnly = Some(true))
+    assertEquals(roCap.asJson, Json.obj("maxBytes" -> 65536.asJson, "readOnly" -> true.asJson))
+    assertEquals(roCap.asJson.as[ViewStateCapability], Right(roCap))
+    assertEquals(
+      HostCapabilities(viewState = Some(roCap)).asJson,
+      Json.obj("viewState" -> Json.obj("maxBytes" -> 65536.asJson, "readOnly" -> true.asJson))
+    )
+    assertEquals(
+      Json.obj("viewState" -> Json.obj("maxBytes" -> 65536.asJson)).as[HostCapabilities],
+      Right(HostCapabilities(viewState = Some(ViewStateCapability(65536))))
+    )
+
+    // SetViewStateParams: explicit null on clear, nested nulls preserved, missing/invalid rejected
+    val clearParams = SetViewStateParams(None)
+    assertEquals(clearParams.asJson, Json.obj("state" -> Json.Null))
+    assertEquals(clearParams.asJson.as[SetViewStateParams], Right(clearParams))
+    val saveParams = SetViewStateParams(Some(JsonObject("tab" -> "details".asJson, "draft" -> Json.Null)))
+    assertEquals(saveParams.asJson, Json.obj("state" -> Json.obj("tab" -> "details".asJson, "draft" -> Json.Null)))
+    assertEquals(saveParams.asJson.as[SetViewStateParams], Right(saveParams))
+    assert(Json.obj().as[SetViewStateParams].isLeft)
+    assert(Json.obj("state" -> "nope".asJson).as[SetViewStateParams].isLeft)
+    assert(Json.obj("state" -> 42.asJson).as[SetViewStateParams].isLeft)
+
+    // HostContext.viewState: absent (None) vs null (Some(None)) vs object (Some(Some(obj)))
+    val absent = HostContext.fromJson(JsonObject("theme" -> "dark".asJson))
+    assertEquals(absent.viewState, None)
+    assert(absent.asJson.hcursor.downField("viewState").failed)
+
+    val nothingSaved = HostContext.fromJson(JsonObject("theme" -> "dark".asJson, "viewState" -> Json.Null))
+    assertEquals(nothingSaved.viewState, Some(None))
+    assertEquals(nothingSaved.asJson.hcursor.downField("viewState").focus, Some(Json.Null))
+    assertEquals(HostContext(viewState = Some(None)).asJson, Json.obj("viewState" -> Json.Null))
+
+    val savedObj = JsonObject("tab" -> "overview".asJson, "cleared" -> Json.Null)
+    val withSaved = HostContext(viewState = Some(Some(savedObj)))
+    assertEquals(withSaved.asJson, Json.obj("viewState" -> Json.obj("tab" -> "overview".asJson, "cleared" -> Json.Null)))
+    assertEquals(withSaved.asJson.as[HostContext].map(_.viewState), Right(Some(Some(savedObj))))
+
+    // Advisory decode: malformed viewState does not fail HostContext decode
+    assertEquals(HostContext.fromJson(JsonObject("viewState" -> 123.asJson)).viewState, None)
+
+    // merge preserves explicit viewState (including null) and applies incoming viewState if sent
+    val mergedNull = HostContext(viewState = Some(None)).merge(JsonObject("theme" -> "light".asJson))
+    assertEquals(mergedNull.theme, Some(Theme.light))
+    assertEquals(mergedNull.viewState, Some(None))
+    assertEquals(mergedNull.raw("viewState"), Some(Json.Null))
+
+    val mergedSaved = withSaved.merge(JsonObject("locale" -> "en-US".asJson))
+    assertEquals(mergedSaved.locale, Some("en-US"))
+    assertEquals(mergedSaved.viewState, Some(Some(savedObj)))
+
+    val clearedByMerge = mergedSaved.merge(JsonObject("viewState" -> Json.Null))
+    assertEquals(clearedByMerge.viewState, Some(None))
+
+  private def initWithViewState(maxBytes: Int, readOnly: Option[Boolean], initial: Option[JsonObject]): Json =
+    val cap = ViewStateCapability(maxBytes, readOnly)
+    val ctx = HostContext(theme = Some(Theme.dark), viewState = Some(initial))
+    InitializeResult("2026-01-26", Implementation("state-host", "2.2.0"), HostCapabilities(viewState = Some(cap)), ctx).asJson
+
+  test("setViewState sends ui/set-view-state, preserves explicit null on clear, updates hostContext, and handles failures"):
+    session(initializeResult = initWithViewState(65536, None, None)).use { s =>
+      for
+        _      <- s.host.fromView // ui/notifications/initialized
+        initCtx <- s.view.hostContext.get
+        _       = assertEquals(s.view.hostCapabilities.viewState, Some(ViewStateCapability(65536)))
+        _       = assertEquals(initCtx.viewState, Some(None))
+
+        // Save state with intentional nested null; host returns extensible result object
+        savedState = JsonObject("version" -> 1.asJson, "tab" -> "details".asJson, "draft" -> Json.Null)
+        save1     <- s.view.setViewState(Some(savedState)).start
+        req1      <- s.host.fromView
+        _         <- s.host.toView(respond(req1, Json.obj("someLaterField" -> 1.asJson)))
+        _         <- save1.joinWithNever
+        afterSave <- s.view.hostContext.get
+
+        // Unrelated host-context-changed preserves the locally updated viewState
+        _         <- s.host.toView(notification("ui/notifications/host-context-changed", Json.obj("theme" -> "light".asJson)))
+        afterTheme <- s.view.hostContext.discrete.find(_.theme.contains(Theme.light)).compile.lastOrError.timeout(2.seconds)
+
+        // Failed save raises McpAppViewError and leaves hostContext.viewState untouched
+        failSave <- s.view.setViewState(Some(JsonObject("tab" -> "broken".asJson))).attempt.start
+        reqFail  <- s.host.fromView
+        _ <- s.host.toView(
+               Json.obj(
+                 "jsonrpc" -> "2.0".asJson,
+                 "id"      -> reqFail.hcursor.downField("id").focus.getOrElse(fail("missing id")),
+                 "error"   -> Json.obj("code" -> (-32603).asJson, "message" -> "Storage unavailable".asJson)
+               )
+             )
+        failedRes <- failSave.joinWithNever
+        afterFail <- s.view.hostContext.get
+
+        // Clear state sends explicit {"state": null} and sets hostContext.viewState to Some(None)
+        clear     <- s.view.setViewState(None).start
+        reqClear  <- s.host.fromView
+        _         <- s.host.toView(respond(reqClear, Json.obj()))
+        _         <- clear.joinWithNever
+        afterClear <- s.view.hostContext.get
+      yield
+        assertEquals(method(req1), Some("ui/set-view-state"))
+        assertEquals(
+          req1.hcursor.downField("params").focus,
+          Some(Json.obj("state" -> Json.obj("version" -> 1.asJson, "tab" -> "details".asJson, "draft" -> Json.Null)))
+        )
+        assertEquals(afterSave.viewState, Some(Some(savedState)))
+        assertEquals(afterTheme.viewState, Some(Some(savedState)))
+        failedRes match
+          case Left(McpAppViewError("ui/set-view-state", err)) =>
+            assertEquals(err.code, ErrorCode.InternalError)
+          case other => fail(s"expected McpAppViewError(-32603), got $other")
+        assertEquals(afterFail.viewState, Some(Some(savedState)))
+        assertEquals(method(reqClear), Some("ui/set-view-state"))
+        assertEquals(reqClear.hcursor.downField("params").focus, Some(Json.obj("state" -> Json.Null)))
+        assertEquals(afterClear.viewState, Some(None))
+    }
+
+  test("setViewState handles out-of-order responses without letting an older save overwrite a newer one"):
+    session(initializeResult = initWithViewState(65536, None, None)).use { s =>
+      for
+        _     <- s.host.fromView
+        f1    <- s.view.setViewState(Some(JsonObject("n" -> 1.asJson))).start
+        req1  <- s.host.fromView
+        f2    <- s.view.setViewState(Some(JsonObject("n" -> 2.asJson))).start
+        req2  <- s.host.fromView
+        // Newer save #2 finishes first, then older save #1 finishes late
+        _     <- s.host.toView(respond(req2, Json.obj()))
+        _     <- f2.joinWithNever
+        _     <- s.host.toView(respond(req1, Json.obj()))
+        _     <- f1.joinWithNever
+        ctx1  <- s.view.hostContext.get
+
+        // Now save #3 held, save #4 fails, then save #3 succeeds -> #3 becomes stored state
+        f3    <- s.view.setViewState(Some(JsonObject("n" -> 3.asJson))).start
+        req3  <- s.host.fromView
+        f4    <- s.view.setViewState(Some(JsonObject("n" -> 4.asJson))).attempt.start
+        req4  <- s.host.fromView
+        _ <- s.host.toView(
+               Json.obj(
+                 "jsonrpc" -> "2.0".asJson,
+                 "id"      -> req4.hcursor.downField("id").focus.getOrElse(fail("missing id4")),
+                 "error"   -> Json.obj("code" -> (-32603).asJson, "message" -> "Storage unavailable".asJson)
+               )
+             )
+        res4  <- f4.joinWithNever
+        _     <- s.host.toView(respond(req3, Json.obj()))
+        _     <- f3.joinWithNever
+        ctx2  <- s.view.hostContext.get
+      yield
+        assertEquals(ctx1.viewState, Some(Some(JsonObject("n" -> 2.asJson))))
+        assert(res4.isLeft)
+        assertEquals(ctx2.viewState, Some(Some(JsonObject("n" -> 3.asJson))))
+    }
+
+  test("setViewState refuses to send when host does not advertise viewState or advertises readOnly"):
+    val noCapCheck = session().use { s =>
+      for
+        _       <- s.host.fromView
+        ctx     <- s.view.hostContext.get
+        outcome <- s.view.setViewState(Some(JsonObject("tab" -> "a".asJson))).attempt
+        nothing <- s.host.fromView.timeoutTo(100.millis, IO.pure(Json.Null))
+      yield
+        assertEquals(s.view.hostCapabilities.viewState, None)
+        assertEquals(ctx.viewState, None)
+        assert(outcome.left.toOption.exists(_.isInstanceOf[IllegalStateException]))
+        assertEquals(nothing, Json.Null, "must not send ui/set-view-state without capability")
+    }
+
+    val saved = JsonObject("n" -> 1.asJson)
+    val readOnlyCheck = session(initializeResult = initWithViewState(65536, Some(true), Some(saved))).use { s =>
+      for
+        _       <- s.host.fromView
+        ctx     <- s.view.hostContext.get
+        outcome <- s.view.setViewState(Some(JsonObject("n" -> 2.asJson))).attempt
+        nothing <- s.host.fromView.timeoutTo(100.millis, IO.pure(Json.Null))
+      yield
+        assertEquals(s.view.hostCapabilities.viewState, Some(ViewStateCapability(65536, readOnly = Some(true))))
+        assertEquals(ctx.viewState, Some(Some(saved)))
+        assert(outcome.left.toOption.exists(_.isInstanceOf[IllegalStateException]))
+        assertEquals(nothing, Json.Null, "must not send ui/set-view-state when readOnly")
+    }
+
+    noCapCheck >> readOnlyCheck
+
+  test("AppCapabilities.availableDisplayModes is deprecated but still round-trips on the wire"):
+    val wire = Json.obj("availableDisplayModes" -> Json.arr("inline".asJson, "fullscreen".asJson))
+    val decoded = wire.as[AppCapabilities].fold(fail("AppCapabilities decode failed", _), identity)
+    assertEquals(decoded.asJson, wire)
+    assertEquals(AppCapabilities(tools = Some(ListChanged(Some(true)))).asJson, Json.obj("tools" -> Json.obj("listChanged" -> true.asJson)))

@@ -93,6 +93,58 @@ object Visibility:
     case other   => Left(s"not a visibility: $other")
   }
 
+/** Display modes a View supports or prefers (`"inline"`, `"fullscreen"`, `"pip"`). */
+enum DisplayMode:
+  case `inline`, fullscreen, pip
+
+object DisplayMode:
+  given Encoder[DisplayMode] = m => Json.fromString(m.toString)
+  given Decoder[DisplayMode] = Decoder[String].emap {
+    case "inline"     => Right(DisplayMode.`inline`)
+    case "fullscreen" => Right(DisplayMode.fullscreen)
+    case "pip"        => Right(DisplayMode.pip)
+    case other        => Left(s"not a display mode: $other")
+  }
+
+/** One way for the user to open a tool's View from the host's own UI
+  * (`_meta.ui.entrypoints`, ext-apps v2.2.0).
+  *
+  * Encodes as a typed object (`{"type": "global"}`, `{"type": "thread"}`, or a
+  * custom type with optional extra fields). Unknown types and extra fields
+  * round-trip via [[Custom]] without dropping intentional `null` values.
+  */
+enum UiEntrypoint:
+  /** Open the View as a starting point (e.g. from an app launcher); host calls the tool with `{}`. */
+  case Global
+
+  /** Open the View inside a conversation, to which it then belongs; host calls the tool with `{}`. */
+  case Thread
+
+  /** An extension or future entrypoint kind, preserving its `type` and any extra fields. */
+  case Custom(`type`: NonEmptyString, extra: JsonObject = JsonObject.empty)
+
+object UiEntrypoint:
+  given Encoder.AsObject[UiEntrypoint] =
+    case Global => JsonObject("type" -> Json.fromString("global"))
+    case Thread => JsonObject("type" -> Json.fromString("thread"))
+    case Custom(t, extra) =>
+      JsonObject.fromIterable(("type" -> Json.fromString(t)) +: extra.remove("type").toList)
+
+  given Decoder[UiEntrypoint] = Decoder.decodeJsonObject.emap { obj =>
+    obj("type").flatMap(_.asString) match
+      case None => Left("entrypoint must be an object with a string 'type' field")
+      case Some(raw) =>
+        raw.refineEither[Not[Empty]].left.map(_ => "entrypoint 'type' must not be empty").map { nonEmpty =>
+          val extra = obj.remove("type")
+          if extra.isEmpty then
+            raw match
+              case "global" => UiEntrypoint.Global
+              case "thread" => UiEntrypoint.Thread
+              case _        => UiEntrypoint.Custom(nonEmpty)
+          else UiEntrypoint.Custom(nonEmpty, extra)
+        }
+  }
+
 private[apps] val appsCodecConfig: Configuration = Configuration.default.withDefaults
 
 private[apps] inline def appsCodec[A](using Mirror.ProductOf[A]): Codec.AsObject[A] =
@@ -102,7 +154,11 @@ private[apps] inline def appsCodec[A](using Mirror.ProductOf[A]): Codec.AsObject
   )
 
 /** `_meta.ui` on a tool. */
-final case class UiToolMeta(resourceUri: Option[UiUri] = None, visibility: Option[List[Visibility]] = None)
+final case class UiToolMeta(
+    resourceUri: Option[UiUri] = None,
+    visibility: Option[List[Visibility]] = None,
+    entrypoints: Option[List[UiEntrypoint]] = None
+)
 
 object UiToolMeta:
   given Codec.AsObject[UiToolMeta] = appsCodec[UiToolMeta]
@@ -146,12 +202,19 @@ object UiPermissions:
 
 /** `_meta.ui` on a View resource. `domain` is host-specific: see the host's
   * documentation before setting it.
+  *
+  * `availableDisplayModes` lists the display modes the View supports (takes
+  * precedence over the deprecated `appCapabilities.availableDisplayModes`);
+  * `preferredDisplayMode` hints the initial display mode (must be listed in
+  * `availableDisplayModes` if both are set).
   */
 final case class UiResourceMeta(
     csp: Option[UiCsp] = None,
     permissions: Option[UiPermissions] = None,
     domain: Option[NonEmptyString] = None,
-    prefersBorder: Option[Boolean] = None
+    prefersBorder: Option[Boolean] = None,
+    availableDisplayModes: Option[List[DisplayMode]] = None,
+    preferredDisplayMode: Option[DisplayMode] = None
 )
 
 object UiResourceMeta:
@@ -176,5 +239,15 @@ extension [F[_]](tool: McpTool[F])
   def withVisibility(visibility: Visibility, more: Visibility*): McpTool[F] =
     val existing = tool.definition._meta.getOrElse(MetaObject.empty)
     val ui       = UiToolMeta(visibility = Some((visibility +: more).toList.distinct))
+    val meta     = existing ++ Map(McpApps.UiKey -> McpApps.mergeUiMeta(existing, ui.asJson))
+    tool.copy(definition = tool.definition.copy(_meta = Some(meta)))
+
+  /** Declares ways for the user to open this tool's View from the host's own
+    * UI (`_meta.ui.entrypoints`). Only has an effect on a tool with a UI
+    * resource.
+    */
+  def withEntrypoints(entrypoint: UiEntrypoint, more: UiEntrypoint*): McpTool[F] =
+    val existing = tool.definition._meta.getOrElse(MetaObject.empty)
+    val ui       = UiToolMeta(entrypoints = Some((entrypoint +: more).toList.distinct))
     val meta     = existing ++ Map(McpApps.UiKey -> McpApps.mergeUiMeta(existing, ui.asJson))
     tool.copy(definition = tool.definition.copy(_meta = Some(meta)))
