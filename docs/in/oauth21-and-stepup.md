@@ -302,7 +302,7 @@ It serves `POST /token`, `GET /jwks` (the key authorization servers trust) and R
 
 ### Client ID Metadata Documents
 
-A client can publish its registration at an `https` URL that is its `client_id`, so authorization servers that support it need no registration step and no shared secret. `ClientMetadataDocument(...).validate` refuses shared-secret methods and non-https IDs, `ClientMetadataDocument.routes` serves it, and `OAuthClient.clientId` uses it only where the server advertises `client_id_metadata_document_supported`.
+A client can publish its registration at an `https` URL that is its `client_id` (`draft-ietf-oauth-client-id-metadata-document-03`), so authorization servers that support it need no registration step and no shared secret. `ClientMetadataDocument` advertises `token_endpoint_auth_methods_supported` (defaulting to `["none"]`) alongside backwards-compatible singular `token_endpoint_auth_method`, `validate` refuses shared-secret methods, `client_secret` fields, private JWKs, and non-https / IP-literal / dot-segment IDs, `ClientMetadataDocument.routes` serves it, `ClientMetadataDocument.fetch` retrieves it with RFC 6890 SSRF blocking, no redirects, and a 5 KiB size cap, and `OAuthClient.clientId` uses it only where the server advertises `client_id_metadata_document_supported`.
 
 ---
 

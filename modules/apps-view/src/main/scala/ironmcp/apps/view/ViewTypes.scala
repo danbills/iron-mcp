@@ -73,6 +73,38 @@ final case class SandboxCapabilities(
 object SandboxCapabilities:
   given Codec.AsObject[SandboxCapabilities] = viewCodec[SandboxCapabilities]
 
+/** Host supports saving View state via `ui/set-view-state`.
+  *
+  * `maxBytes` is the largest state accepted (UTF-8 JSON byte length, RFC 8785
+  * Section 3.2.2); when `readOnly` is `Some(true)`, the View receives saved
+  * state in `hostContext.viewState` but cannot modify it.
+  */
+final case class ViewStateCapability(
+    maxBytes: Int,
+    readOnly: Option[Boolean] = None
+)
+
+object ViewStateCapability:
+  given Codec.AsObject[ViewStateCapability] = viewCodec[ViewStateCapability]
+
+/** Parameters for `ui/set-view-state` (View -> Host).
+  *
+  * `state = None` encodes explicitly as `{"state": null}` to clear the saved
+  * state; intentional `Json.Null` entries inside `state` are preserved.
+  */
+final case class SetViewStateParams(state: Option[JsonObject])
+
+object SetViewStateParams:
+  given Decoder[SetViewStateParams] = Decoder.instance: cursor =>
+    val field = cursor.downField("state")
+    field.focus match
+      case None                => Left(DecodingFailure("missing required field: state", field.history))
+      case Some(j) if j.isNull => Right(SetViewStateParams(None))
+      case Some(_)             => field.as[JsonObject].map(obj => SetViewStateParams(Some(obj)))
+
+  given Encoder.AsObject[SetViewStateParams] = params =>
+    JsonObject("state" -> params.state.fold(Json.Null)(Json.fromJsonObject))
+
 /** What the host offers the View. Each field's presence is the capability. */
 final case class HostCapabilities(
     experimental: Option[JsonObject] = None,
@@ -83,6 +115,7 @@ final case class HostCapabilities(
     logging: Option[JsonObject] = None,
     sandbox: Option[SandboxCapabilities] = None,
     updateModelContext: Option[Modalities] = None,
+    viewState: Option[ViewStateCapability] = None,
     message: Option[Modalities] = None,
     sampling: Option[JsonObject] = None
 )
@@ -94,6 +127,7 @@ object HostCapabilities:
 final case class AppCapabilities(
     experimental: Option[JsonObject] = None,
     tools: Option[ListChanged] = None,
+    @deprecated("Declare UiResourceMeta.availableDisplayModes on the UI resource instead.", "ext-apps 2.2.0")
     availableDisplayModes: Option[List[DisplayMode]] = None
 )
 
@@ -165,15 +199,26 @@ final case class HostContext(
     platform: Option[Platform] = None,
     deviceCapabilities: Option[DeviceCapabilities] = None,
     safeAreaInsets: Option[SafeAreaInsets] = None,
+    viewState: Option[Option[JsonObject]] = None,
     raw: JsonObject = JsonObject.empty
 ):
   /** This context with a `host-context-changed` update applied. */
   def merge(update: JsonObject): HostContext =
-    val merged = HostContext.mergeObjects(raw, update)
-    val withStyles = (raw("styles").orElse(styles.map(_.asJson)), update("styles")) match
-      case (Some(base), Some(over)) => merged.add("styles", HostContext.mergeStyles(base, over))
-      case _                        => merged
+    val base   = Encoder.AsObject[HostContext].encodeObject(this)
+    val merged = HostContext.mergeObjects(base, update)
+    val withStyles = (base("styles"), update("styles")) match
+      case (Some(b), Some(o)) => merged.add("styles", HostContext.mergeStyles(b, o))
+      case _                  => merged
     HostContext.fromJson(withStyles)
+
+  /** Returns this context with `viewState` set to `state` (or `null` when
+    * `None`), keeping `raw` in sync so subsequent `merge` calls preserve it.
+    */
+  def withViewState(state: Option[JsonObject]): HostContext =
+    copy(
+      viewState = Some(state),
+      raw = raw.add("viewState", state.fold(Json.Null)(Json.fromJsonObject))
+    )
 
 object HostContext:
   val empty: HostContext = HostContext()
@@ -197,6 +242,10 @@ object HostContext:
   def fromJson(json: JsonObject): HostContext =
     val cursor = Json.fromJsonObject(json).hcursor
     def field[A: Decoder](key: String): Option[A] = cursor.get[Option[A]](key).toOption.flatten
+    val viewState: Option[Option[JsonObject]] = json("viewState").flatMap {
+      case j if j.isNull => Some(None)
+      case j             => j.asObject.map(Some(_))
+    }
     HostContext(
       toolInfo = field[ToolInfo]("toolInfo"),
       theme = field[Theme]("theme"),
@@ -210,13 +259,15 @@ object HostContext:
       platform = field[Platform]("platform"),
       deviceCapabilities = field[DeviceCapabilities]("deviceCapabilities"),
       safeAreaInsets = field[SafeAreaInsets]("safeAreaInsets"),
+      viewState = viewState,
       raw = json
     )
 
   given Decoder[HostContext] = Decoder.decodeJsonObject.map(fromJson)
 
   /** Writes the typed fields over `raw`, so a context built in code (a test
-    * host, say) encodes what it says.
+    * host, say) encodes what it says. Intentional `"viewState": null` is
+    * preserved when `viewState` is `Some(None)`.
     */
   given Encoder.AsObject[HostContext] = context =>
     val typed = JsonObject(
@@ -233,7 +284,11 @@ object HostContext:
       "deviceCapabilities"    -> context.deviceCapabilities.asJson,
       "safeAreaInsets"        -> context.safeAreaInsets.asJson
     ).filter((_, value) => !value.isNull)
-    JsonObject.fromIterable(context.raw.toIterable ++ typed.toIterable)
+    val withViewState = context.viewState match
+      case None              => typed
+      case Some(None)        => typed.add("viewState", Json.Null)
+      case Some(Some(state)) => typed.add("viewState", Json.fromJsonObject(state))
+    JsonObject.fromIterable(context.raw.toIterable ++ withViewState.toIterable)
 
 /** The host's answer to `ui/initialize`. */
 final case class InitializeResult(

@@ -268,6 +268,7 @@ class ProtocolCodecsSuite extends FunSuite:
       "ListChangedParams"          -> ListChangedParams().asJson,
       "SubscriptionsAcknowledged"  -> SubscriptionsAcknowledgedParams(SubscriptionFilter()).asJson,
       "Root"                       -> Root("file:///tmp").asJson,
+      "ListRootsResult"            -> ListRootsResult(List(Root("file:///tmp"))).asJson,
       "CallToolParams"             -> CallToolParams("echo", meta).asJson,
       "GetPromptParams"            -> GetPromptParams("p", meta).asJson,
       "ReadResourceParams"         -> ReadResourceParams("file:///a", meta).asJson
@@ -421,3 +422,50 @@ class ProtocolCodecsSuite extends FunSuite:
     val omitted = SubscriptionFilter(toolsListChanged = Some(true))
     assertEquals(omitted.asJson.hcursor.downField("eventsListChanged").focus, None)
     assertEquals(decode[SubscriptionFilter]("""{"toolsListChanged":true}"""), Right(omitted))
+
+  test("optional _meta on sampling, elicitation, and roots round-trips and omits None (PR #3469)"):
+    val meta: MetaObject = Map(
+      ("example.com/trace" : MetaKey) -> Json.fromString("abc-123"),
+      ("nullable" : MetaKey)          -> Json.Null
+    )
+
+    val sampleAbsent  = CreateMessageParams(List(SamplingMessage(Role.user, ContentBlock.Text("hi"))), 16)
+    val samplePresent = sampleAbsent.copy(_meta = Some(meta))
+    assertEquals(sampleAbsent.asJson.hcursor.downField("_meta").focus, None)
+    roundTrip(sampleAbsent)
+    roundTrip(samplePresent)
+    assertEquals(samplePresent.asJson.hcursor.downField("_meta").downField("example.com/trace").as[String], Right("abc-123"))
+    assertEquals(samplePresent.asJson.hcursor.downField("_meta").downField("nullable").focus, Some(Json.Null))
+    assert(decode[CreateMessageParams]("""{"messages":[],"maxTokens":1,"_meta":{"-bad":1}}""").isLeft)
+
+    val elicitFormAbsent  = ElicitFormParams("Confirm?", ObjectSchema.empty)
+    val elicitFormPresent = elicitFormAbsent.copy(_meta = Some(meta))
+    assertEquals(elicitFormAbsent.asJson.hcursor.downField("_meta").focus, None)
+    roundTrip(elicitFormAbsent)
+    roundTrip(elicitFormPresent)
+    assertEquals(elicitFormPresent.asJson.hcursor.downField("_meta").downField("example.com/trace").as[String], Right("abc-123"))
+    assert(decode[ElicitFormParams]("""{"message":"hi","requestedSchema":{"type":"object"},"_meta":{"":1}}""").isLeft)
+
+    val elicitUrlAbsent  = ElicitUrlParams("Sign in", "https://example.com/auth", "elicit-1")
+    val elicitUrlPresent = elicitUrlAbsent.copy(_meta = Some(meta))
+    assertEquals(elicitUrlAbsent.asJson.hcursor.downField("_meta").focus, None)
+    roundTrip(elicitUrlAbsent)
+    roundTrip(elicitUrlPresent)
+    assertEquals(elicitUrlPresent.asJson.hcursor.downField("_meta").downField("example.com/trace").as[String], Right("abc-123"))
+    assert(decode[ElicitUrlParams]("""{"message":"hi","url":"https://example.com","elicitationId":"e1","_meta":{"bad/":1}}""").isLeft)
+
+    val elicitResultAbsent  = ElicitResult(ElicitAction.Accept, Some(JsonObject("ok" -> Json.True)))
+    val elicitResultPresent = elicitResultAbsent.copy(_meta = Some(meta))
+    assertEquals(elicitResultAbsent.asJson.hcursor.downField("_meta").focus, None)
+    roundTrip(elicitResultAbsent)
+    roundTrip(elicitResultPresent)
+    assertEquals(elicitResultPresent.asJson.hcursor.downField("_meta").downField("example.com/trace").as[String], Right("abc-123"))
+    assert(decode[ElicitResult]("""{"action":"decline","_meta":{"-invalid":true}}""").isLeft)
+
+    val rootsAbsent  = ListRootsResult(List(Root("file:///workspace", Some("workspace"))))
+    val rootsPresent = rootsAbsent.copy(_meta = Some(meta))
+    assertEquals(rootsAbsent.asJson.hcursor.downField("_meta").focus, None)
+    roundTrip(rootsAbsent)
+    roundTrip(rootsPresent)
+    assertEquals(rootsPresent.asJson.hcursor.downField("_meta").downField("example.com/trace").as[String], Right("abc-123"))
+    assert(decode[ListRootsResult]("""{"roots":[],"_meta":{"/leading":1}}""").isLeft)

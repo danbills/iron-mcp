@@ -37,7 +37,8 @@ final case class CreateMessageParams(
     includeContext: Option[IncludeContext] = None,
     temperature: Option[Double] = None,
     stopSequences: Option[List[String]] = None,
-    metadata: Option[JsonObject] = None
+    metadata: Option[JsonObject] = None,
+    _meta: Option[MetaObject] = None
 ) derives WireCodec
 
 /** What the client's model produced. `content` came from a model the server

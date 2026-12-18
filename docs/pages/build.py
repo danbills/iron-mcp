@@ -20,6 +20,7 @@ GROUPS = (
     ("Extend", (
         ("mcp-skills", "Skills"), ("mcp-apps", "Apps"),
         ("tasks-extension", "Tasks"), ("events", "Events"),
+        ("server-card", "Server Cards"),
         ("oauth21-and-stepup", "OAuth & step-up"), ("keycloak-realm", "Keycloak"),
     )),
     ("Developer", (("free", "Tool programs with Cats Free"),)),

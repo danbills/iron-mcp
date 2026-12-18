@@ -221,3 +221,123 @@ a::after { content: "<\/style>$1"; } /* <\/STYLE> */
     assert(!McpApps.clientSupports(capsWith("text/html")))
     assert(!McpApps.clientSupports(capsWith("text/plain; profile=mcp-app")))
     assert(!McpApps.clientSupports(capsWith("text/html; profile=other")))
+
+  test("UiEntrypoint and UiToolMeta.entrypoints round-trip typed objects, preserve unknown/null fields, and reject malformed entries"):
+    import io.circe.parser.decode
+    assertEquals(UiEntrypoint.Global.asJson, Json.obj("type" -> "global".asJson))
+    assertEquals(UiEntrypoint.Thread.asJson, Json.obj("type" -> "thread".asJson))
+    assertEquals(decode[UiEntrypoint]("""{"type":"global"}"""), Right(UiEntrypoint.Global))
+    assertEquals(decode[UiEntrypoint]("""{"type":"thread"}"""), Right(UiEntrypoint.Thread))
+
+    val custom = UiEntrypoint.Custom(
+      "com.example/custom",
+      JsonObject("someFutureField" -> Json.arr("a".asJson), "keepNull" -> Json.Null)
+    )
+    val customJson = custom.asJson
+    assertEquals(
+      customJson,
+      Json.obj("type" -> "com.example/custom".asJson, "someFutureField" -> Json.arr("a".asJson), "keepNull" -> Json.Null)
+    )
+    assertEquals(decode[UiEntrypoint](customJson.noSpaces), Right(custom))
+
+    val globalWithExtra = """{"type":"global","extra":1}"""
+    assertEquals(
+      decode[UiEntrypoint](globalWithExtra),
+      Right(UiEntrypoint.Custom("global", JsonObject("extra" -> 1.asJson)))
+    )
+
+    assert(decode[UiEntrypoint]("\"global\"").isLeft)
+    assert(decode[UiEntrypoint]("{}").isLeft)
+    assert(decode[UiEntrypoint]("""{"type":7}""").isLeft)
+    assert(decode[UiEntrypoint]("""{"type":""}""").isLeft)
+    assert(decode[UiEntrypoint]("null").isLeft)
+
+    val meta = UiToolMeta(
+      resourceUri = Some("ui://mail/inbox.html"),
+      visibility = Some(List(Visibility.App)),
+      entrypoints = Some(List(UiEntrypoint.Global, UiEntrypoint.Thread, custom))
+    )
+    val metaJson = meta.asJson
+    assertEquals(metaJson.hcursor.get[List[UiEntrypoint]]("entrypoints"), Right(List(UiEntrypoint.Global, UiEntrypoint.Thread, custom)))
+    assertEquals(decode[UiToolMeta](metaJson.noSpaces), Right(meta))
+    assert(UiToolMeta(resourceUri = Some("ui://mail/inbox.html")).asJson.hcursor.downField("entrypoints").failed)
+
+  test("withEntrypoints chains in any order with withUi and withVisibility and appears in tools/list"):
+    val base = McpTool[NoArgs]("inbox", "Opens the inbox.")(_ => IO.pure("ok"))
+    val uiFirst = base
+      .withUi("ui://mail/inbox.html", Visibility.App)
+      .withEntrypoints(UiEntrypoint.Global, UiEntrypoint.Thread, UiEntrypoint.Global)
+    val epFirst = base
+      .withEntrypoints(UiEntrypoint.Global, UiEntrypoint.Thread)
+      .withUi("ui://mail/inbox.html")
+      .withVisibility(Visibility.App)
+
+    for t <- List(uiFirst, epFirst) do
+      val meta = t.definition._meta.getOrElse(fail("missing _meta"))
+      val ui   = meta.get(McpApps.UiKey).getOrElse(fail("missing _meta.ui"))
+      assertEquals(ui.hcursor.get[String]("resourceUri"), Right("ui://mail/inbox.html"))
+      assertEquals(ui.hcursor.get[List[String]]("visibility"), Right(List("app")))
+      assertEquals(
+        ui.hcursor.downField("entrypoints").focus,
+        Some(Json.arr(Json.obj("type" -> "global".asJson), Json.obj("type" -> "thread".asJson)))
+      )
+      assertEquals(meta.get(McpApps.LegacyResourceUriKey), Some(Json.fromString("ui://mail/inbox.html")))
+
+    val epServer = McpServer[IO](Implementation("apps", "0"), tools = Some(ToolSet.of(uiFirst)))
+    McpClient[IO](ClientTransport.inProcess(epServer)).flatMap(_.listTools()).map { result =>
+      val json  = parser.parse(Wire.json(result.asJson)).fold(fail("tools/list is not JSON", _), identity)
+      val tools = json.hcursor.downField("tools").as[List[Json]].fold(fail("no tools", _), identity)
+      val ui    = tools.head.hcursor.downField("_meta").downField("ui")
+      assertEquals(
+        ui.downField("entrypoints").focus,
+        Some(Json.arr(Json.obj("type" -> "global".asJson), Json.obj("type" -> "thread".asJson)))
+      )
+    }
+
+  test("DisplayMode and UiResourceMeta availableDisplayModes/preferredDisplayMode round-trip and appear in resources/list and resources/read"):
+    import io.circe.parser.decode
+    assertEquals(DisplayMode.`inline`.asJson, Json.fromString("inline"))
+    assertEquals(DisplayMode.fullscreen.asJson, Json.fromString("fullscreen"))
+    assertEquals(DisplayMode.pip.asJson, Json.fromString("pip"))
+    assertEquals(decode[DisplayMode]("\"inline\""), Right(DisplayMode.`inline`))
+    assertEquals(decode[DisplayMode]("\"fullscreen\""), Right(DisplayMode.fullscreen))
+    assertEquals(decode[DisplayMode]("\"pip\""), Right(DisplayMode.pip))
+    assert(decode[DisplayMode]("\"split\"").isLeft)
+
+    val rm = UiResourceMeta(
+      prefersBorder = Some(false),
+      availableDisplayModes = Some(List(DisplayMode.`inline`, DisplayMode.fullscreen, DisplayMode.pip)),
+      preferredDisplayMode = Some(DisplayMode.fullscreen)
+    )
+    val rmJson = rm.asJson
+    assertEquals(
+      rmJson,
+      Json.obj(
+        "prefersBorder"         -> false.asJson,
+        "availableDisplayModes" -> Json.arr("inline".asJson, "fullscreen".asJson, "pip".asJson),
+        "preferredDisplayMode"  -> "fullscreen".asJson
+      )
+    )
+    assertEquals(decode[UiResourceMeta](rmJson.noSpaces), Right(rm))
+    assert(UiResourceMeta().asJson.hcursor.downField("availableDisplayModes").failed)
+    assert(UiResourceMeta().asJson.hcursor.downField("preferredDisplayMode").failed)
+
+    val modalView = UiResource("ui://demo/map.html", "Map View", "<html>map</html>", meta = rm)
+    val srv       = McpServer[IO](Implementation("apps", "0"), resources = Some(UiResources.of[IO](modalView)))
+    for
+      c      <- McpClient[IO](ClientTransport.inProcess(srv))
+      listed <- c.listResources()
+      read   <- c.readResource("ui://demo/map.html")
+    yield
+      val listUi = listed.resources.head._meta.flatMap(_.get(McpApps.UiKey)).getOrElse(fail("missing list _meta.ui"))
+      assertEquals(listUi.hcursor.get[List[String]]("availableDisplayModes"), Right(List("inline", "fullscreen", "pip")))
+      assertEquals(listUi.hcursor.get[String]("preferredDisplayMode"), Right("fullscreen"))
+      read match
+        case r: ReadResourceResult =>
+          r.contents match
+            case List(ResourceContents.Text(_, _, _, meta)) =>
+              val readUi = meta.flatMap(_.get(McpApps.UiKey)).getOrElse(fail("missing read _meta.ui"))
+              assertEquals(readUi.hcursor.get[List[String]]("availableDisplayModes"), Right(List("inline", "fullscreen", "pip")))
+              assertEquals(readUi.hcursor.get[String]("preferredDisplayMode"), Right("fullscreen"))
+            case other => fail(s"unexpected $other")
+        case other => fail(s"unexpected $other")

@@ -71,8 +71,7 @@ object ProbeView extends IOApp.Simple:
       dispatcher <- Dispatcher.parallel[IO]
       _          <- outsideHost.background
       view       <- McpAppView.inWindow[IO](
-        Implementation(name = "iron-mcp-apps-probe", version = "0.1.0"),
-        AppCapabilities(availableDisplayModes = Some(List(DisplayMode.`inline`, DisplayMode.fullscreen)))
+        Implementation(name = "iron-mcp-apps-probe", version = "0.1.0")
       )
       _          <- HostTheming.follow(view)
       _          <- AutoResize(view)

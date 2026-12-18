@@ -92,7 +92,7 @@ class AuthJsonCodecSuite extends FunSuite:
     assertNoNullValues(encoded, "ClientMetadataDocument")
     assertEquals(
       objectOf(encoded).keys.toSet,
-      Set("client_id", "client_name", "redirect_uris", "grant_types", "response_types", "token_endpoint_auth_method", "jwks")
+      Set("client_id", "client_name", "redirect_uris", "grant_types", "response_types", "token_endpoint_auth_methods_supported", "jwks")
     )
     assertEquals(encoded.hcursor.downField("jwks").focus, Some(jwksWithNull))
 
