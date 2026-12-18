@@ -10,7 +10,7 @@ import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
 import io.github.iltotore.iron.circe.given
 import io.github.iltotore.iron.constraint.all.*
-import ironmcp.client.{ClientTransport, McpClientError}
+import ironmcp.client.{ClientTransport, McpClient, McpClientError}
 import ironmcp.protocol.*
 import ironmcp.schema.JsonSchemaOf
 import ironmcp.server.*
@@ -296,3 +296,76 @@ class TasksPollingClientSuite extends CatsEffectSuite:
       assertEquals(result.content.collect { case ContentBlock.Text(t, _, _) => t: String }, List("done"))
       // Two polls each using 25ms defaultPollInterval -> >= 40ms elapsed
       assert(elapsed >= 40.millis, s"expected poll sleeps >= 40ms, got $elapsed")
+
+  test("TasksClient composes cleanly with McpClient.withExtensions without overwriting other extensions"):
+    val eventsExt = "io.modelcontextprotocol/events"
+    val customExt = "example.com/custom"
+    val extraExt  = "example.com/extra"
+    val customCfg = JsonObject("version" -> 1.asJson)
+    val extraCfg  = JsonObject("enabled" -> true.asJson)
+
+    def wireExtensions(req: JsonRpcMessage.Request): Option[Map[String, JsonObject]] =
+      req.params
+        .flatMap(_.hcursor.downField("_meta").as[RequestMeta].toOption)
+        .flatMap(_.clientCapabilities.extensions)
+
+    for
+      sent <- IO.ref(List.empty[JsonRpcMessage.Request])
+      transport = new ClientTransport[IO]:
+        def request(req: JsonRpcMessage.Request): IO[JsonRpcMessage] =
+          sent.update(_ :+ req) *> ((req.method: String) match
+            case "tools/list" =>
+              IO.pure(JsonRpcMessage.Success(req.id, ListToolsResult(Nil, ttlMs = 1000L, cacheScope = CacheScope.`public`).asJson))
+            case "tools/call" =>
+              IO.pure(JsonRpcMessage.Success(req.id, CallToolResult.text("ok").asJson))
+            case "tasks/get" =>
+              IO.pure(JsonRpcMessage.Success(req.id, GetTaskResult("t1", TaskStatus.Working, sampleTs, sampleTs).asJson))
+            case _ =>
+              IO.pure(JsonRpcMessage.Success(req.id, Json.obj()))
+          )
+        def notify(notification: JsonRpcMessage.Notification): IO[Unit] = IO.unit
+
+      // 1. Existing McpClient with events + custom extension wrapped via TasksClient.fromClient
+      baseClient <- McpClient[IO](transport).map(
+        _.withExtensions(Map(eventsExt -> JsonObject.empty, customExt -> customCfg))
+      )
+      fromExisting <- TasksClient.fromClient(baseClient, transport)
+      _            <- baseClient.listTools()
+      _            <- fromExisting.client.listTools()
+      _            <- fromExisting.callToolAsTask("t")
+      _            <- fromExisting.getTask("t1")
+
+      // 2. TasksClient.apply with extra extensions + TasksClient#withExtensions
+      created  <- TasksClient[IO](transport, extensions = Map(eventsExt -> JsonObject.empty))
+      extended  = created.withExtensions(Map(extraExt -> extraCfg))
+      _        <- extended.getTask("t1")
+      _        <- extended.client.listTools()
+      requests <- sent.get
+    yield
+      val expectedFromExisting = Map(
+        eventsExt               -> JsonObject.empty,
+        customExt               -> customCfg,
+        (CapabilityName: String) -> JsonObject.empty
+      )
+      assertEquals(fromExisting.capabilities.extensions, Some(expectedFromExisting))
+      assertEquals(fromExisting.client.extensions, expectedFromExisting)
+
+      val expectedExtended = Map(
+        eventsExt               -> JsonObject.empty,
+        extraExt                -> extraCfg,
+        (CapabilityName: String) -> JsonObject.empty
+      )
+      assertEquals(extended.capabilities.extensions, Some(expectedExtended))
+      assertEquals(extended.client.extensions, expectedExtended)
+
+      // Wire _meta checks across all 6 requests
+      assertEquals(requests.size, 6)
+      assertEquals(wireExtensions(requests(0)), Some(Map(eventsExt -> JsonObject.empty, customExt -> customCfg)))
+      assertEquals(wireExtensions(requests(1)), Some(expectedFromExisting))
+      assertEquals(wireExtensions(requests(2)), Some(expectedFromExisting))
+      assertEquals(wireExtensions(requests(3)), Some(expectedFromExisting))
+      assertEquals(wireExtensions(requests(4)), Some(expectedExtended))
+      assertEquals(wireExtensions(requests(5)), Some(expectedExtended))
+      // baseClient and fromExisting.client share one request-id counter
+      assertEquals(requests(0).id, RequestId.Num(1L))
+      assertEquals(requests(1).id, RequestId.Num(2L))

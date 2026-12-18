@@ -10,9 +10,13 @@ import ironmcp.protocol.{
   CallToolResult,
   ClientCapabilities,
   ContentBlock,
+  ErrorCode,
   Implementation,
   Iso8601Timestamp,
+  JsonRpcError,
   LatestProtocolVersion,
+  NotificationMeta,
+  RequestId,
   RequestMeta,
   ResultMeta,
   ResultType
@@ -313,3 +317,98 @@ class TaskModelsSuite extends FunSuite:
     assert(parse(s"""{"resultType":"task","taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[GetTaskResult]).isLeft)
     assert(parse("""{"resultType":"task"}""").flatMap(_.as[CancelTaskResult]).isLeft)
     assert(parse("""{"resultType":"task"}""").flatMap(_.as[UpdateTaskResult]).isLeft)
+
+  test("CreateTaskResult, GetTaskResult, and TaskStatusNotificationParams preserve unknown top-level extension fields (ext-tasks PR #32)"):
+    val createdWire =
+      s"""{"resultType":"task","taskId":"t-ext","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","ttlMs":null,"vendor/trace":{"hop":1},"vendor/null":null,"extensions":"literal-value"}"""
+    val created = parse(createdWire).flatMap(_.as[CreateTaskResult]).fold(fail("CreateTaskResult decode failed", _), identity)
+    assertEquals(
+      created.extensions,
+      Map(
+        "vendor/trace" -> Json.obj("hop" -> 1.asJson),
+        "vendor/null"  -> Json.Null,
+        "extensions"   -> Json.fromString("literal-value")
+      )
+    )
+    val createdRoundTrip = created.asJson
+    assertEquals(createdRoundTrip.hcursor.downField("vendor/trace").get[Int]("hop"), Right(1))
+    assertEquals(createdRoundTrip.hcursor.downField("vendor/null").focus, Some(Json.Null))
+    assertEquals(createdRoundTrip.hcursor.get[String]("extensions"), Right("literal-value"))
+    assertEquals(createdRoundTrip.as[CreateTaskResult], Right(created))
+
+    val getWire =
+      s"""{"resultType":"complete","taskId":"t-ext","status":"completed","createdAt":"$ts1","lastUpdatedAt":"$ts2","ttlMs":60000,"result":{"content":[{"type":"text","text":"ok"}]},"vendor/trace":{"hop":2},"vendor/flag":true}"""
+    val fetched = parse(getWire).flatMap(_.as[GetTaskResult]).fold(fail("GetTaskResult decode failed", _), identity)
+    assertEquals(
+      fetched.extensions,
+      Map(
+        "vendor/trace" -> Json.obj("hop" -> 2.asJson),
+        "vendor/flag"  -> Json.True
+      )
+    )
+    val getRoundTrip = fetched.asJson
+    assertEquals(getRoundTrip.hcursor.downField("vendor/trace").get[Int]("hop"), Right(2))
+    assertEquals(getRoundTrip.hcursor.get[Boolean]("vendor/flag"), Right(true))
+    assertEquals(getRoundTrip.hcursor.downField("extensions").focus, None)
+    assertEquals(getRoundTrip.as[GetTaskResult], Right(fetched))
+
+    val notifWire =
+      s"""{"taskId":"t-ext","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts2","ttlMs":null,"vendor/trace":{"hop":3},"_meta":{"io.modelcontextprotocol/subscriptionId":42}}"""
+    val notif = parse(notifWire).flatMap(_.as[TaskStatusNotificationParams]).fold(fail("TaskStatusNotificationParams decode failed", _), identity)
+    assertEquals(notif.extensions, Map("vendor/trace" -> Json.obj("hop" -> 3.asJson)))
+    assertEquals(notif._meta.flatMap(_.subscriptionId), Some(RequestId.Num(42L)))
+    val notifRoundTrip = notif.asJson
+    assertEquals(notifRoundTrip.hcursor.downField("resultType").focus, None)
+    assertEquals(notifRoundTrip.hcursor.downField("vendor/trace").get[Int]("hop"), Right(3))
+    assertEquals(notifRoundTrip.as[TaskStatusNotificationParams], Right(notif))
+
+    // Known fields always win over colliding keys in extensions on encode
+    val colliding = CreateTaskResult(
+      taskId = "t-safe",
+      status = TaskStatus.Working,
+      createdAt = ts1,
+      lastUpdatedAt = ts1,
+      extensions = Map("status" -> Json.fromString("completed"), "vendor/ok" -> Json.fromInt(7))
+    )
+    val collidingJson = colliding.asJson
+    assertEquals(collidingJson.hcursor.get[String]("status"), Right("working"))
+    assertEquals(collidingJson.hcursor.get[Int]("vendor/ok"), Right(7))
+
+  test("TaskMethod constants and TaskStatusNotificationParams match ext-tasks 2026-07-28 wire shape"):
+    assertEquals(TaskMethod.Get: String, "tasks/get")
+    assertEquals(TaskMethod.Cancel: String, "tasks/cancel")
+    assertEquals(TaskMethod.Update: String, "tasks/update")
+    assertEquals(TaskMethod.Notification: String, "notifications/tasks")
+
+    val err = JsonRpcError(ErrorCode.InternalError, "boom")
+    val snap = GetTaskResult(
+      taskId = "task-notif-1",
+      status = TaskStatus.Failed,
+      createdAt = ts1,
+      lastUpdatedAt = ts2,
+      pollIntervalMs = Some(500L),
+      error = Some(err),
+      statusMessage = Some("failed hard"),
+      extensions = Map("vendor/code" -> Json.fromString("E1"))
+    )
+    val subMeta = Some(NotificationMeta(subscriptionId = Some(RequestId.Text("sub-1"))))
+    val notif   = TaskStatusNotificationParams.fromGetTaskResult(snap, subMeta)
+    val json    = notif.asJson
+    assertEquals(
+      json.asObject.map(_.keys.toSet),
+      Some(Set("taskId", "status", "createdAt", "lastUpdatedAt", "ttlMs", "pollIntervalMs", "error", "statusMessage", "_meta", "vendor/code"))
+    )
+    assertEquals(json.hcursor.downField("resultType").focus, None)
+    assertEquals(json.hcursor.downField("ttlMs").focus, Some(Json.Null))
+    assertEquals(
+      json.hcursor.downField("_meta").get[RequestId]("io.modelcontextprotocol/subscriptionId"),
+      Right(RequestId.Text("sub-1"))
+    )
+    assertEquals(json.as[TaskStatusNotificationParams], Right(notif))
+
+    // Rejects invalid fields identically to GetTaskResult
+    assert(parse(s"""{"taskId":"","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1"}""").flatMap(_.as[TaskStatusNotificationParams]).isLeft)
+    assert(parse(s"""{"taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","pollIntervalMs":0}""").flatMap(_.as[TaskStatusNotificationParams]).isLeft)
+    assert(parse(s"""{"taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","ttlMs":-1}""").flatMap(_.as[TaskStatusNotificationParams]).isLeft)
+    assert(parse(s"""{"taskId":"t1","status":"working","createdAt":"$ts1","lastUpdatedAt":"$ts1","statusMessage":""}""").flatMap(_.as[TaskStatusNotificationParams]).isLeft)
+    assert(parse("123").flatMap(_.as[TaskStatusNotificationParams]).isLeft)

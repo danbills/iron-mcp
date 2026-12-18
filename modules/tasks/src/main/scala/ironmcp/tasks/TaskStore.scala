@@ -2,7 +2,9 @@ package ironmcp
 package tasks
 
 import cats.effect.{Async, Clock, Concurrent, Deferred, Ref, Resource, Temporal}
+import cats.effect.std.Queue
 import cats.syntax.all.*
+import fs2.Stream
 import io.circe.Json
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.constraint.all.*
@@ -74,6 +76,14 @@ trait TaskStore[F[_]]:
   /** Tasks still `working` or `input_required`: after a restart, ones no fiber runs. */
   def unfinished: F[List[UnfinishedTask]]
 
+  /** Observes live task status transitions as complete [[TaskRecord]] snapshots.
+    *
+    * Subscription registration completes before the resource yields the stream,
+    * so no transition committed after acquiring the resource is missed.
+    */
+  def subscribeTransitions: Resource[F, Stream[F, TaskRecord]] =
+    Resource.pure(Stream.empty)
+
 /** A task left running, with the call that started it when it can be resumed. */
 final case class UnfinishedTask(taskId: String, call: Option[CallToolParams], owner: Option[String])
 
@@ -84,8 +94,11 @@ object TaskStore:
       defaultPollIntervalMs: Long = 1000L,
       defaultTtlMs: Long = 300000L
   ): F[TaskStore[F]] =
-    (EventLog.inMemory[F, TaskEvent, TaskState](TaskState.empty), Ref.of[F, Map[String, Live[F]]](Map.empty))
-      .mapN(Store(_, _, defaultPollIntervalMs, defaultTtlMs))
+    (
+      EventLog.inMemory[F, TaskEvent, TaskState](TaskState.empty),
+      Ref.of[F, Map[String, Live[F]]](Map.empty),
+      Ref.of[F, (Long, Map[Long, Queue[F, TaskRecord]])]((0L, Map.empty))
+    ).mapN(Store(_, _, _, defaultPollIntervalMs, defaultTtlMs))
 
   /** A store whose tasks outlive the process, in the manner of LMAX ([[ironmcp.eventlog.EventLog.journaled]]): one fiber takes
     * changes in order, decides each against the state in memory, writes the batch's events to `journal` (one write
@@ -105,16 +118,31 @@ object TaskStore:
       maxBatch: Int = 1024
   ): Resource[F, TaskStore[F]] =
     for
-      _    <- Resource.eval(Async[F].raiseError[Unit](IllegalArgumentException(s"defaultTtlMs must be positive, was $defaultTtlMs")).whenA(defaultTtlMs <= 0))
-      log  <- EventLog.journaled[F, TaskEvent, TaskState](journal, maxBatch)
-      live <- Resource.eval(Ref.of[F, Map[String, Live[F]]](Map.empty))
-    yield Store(log, live, defaultPollIntervalMs, defaultTtlMs)
+      _           <- Resource.eval(Async[F].raiseError[Unit](IllegalArgumentException(s"defaultTtlMs must be positive, was $defaultTtlMs")).whenA(defaultTtlMs <= 0))
+      log         <- EventLog.journaled[F, TaskEvent, TaskState](journal, maxBatch)
+      live        <- Resource.eval(Ref.of[F, Map[String, Live[F]]](Map.empty))
+      subscribers <- Resource.eval(Ref.of[F, (Long, Map[Long, Queue[F, TaskRecord]])]((0L, Map.empty)))
+    yield Store(log, live, subscribers, defaultPollIntervalMs, defaultTtlMs)
 
   /** A change: its events and its answer, decided against the state and the time. */
   private type Decide[A] = (TaskState, Long) => (List[TaskEvent], A)
 
   /** What lives only in this process: the fiber's cancel hook, and the wait of a task asking for input. */
   private final case class Live[F[_]](cancelHook: F[Unit], waiter: Option[Deferred[F, Unit]])
+
+  private val SubscriberQueueCapacity = 256
+
+  private def transitionRecord(after: TaskState, event: TaskEvent): Option[TaskRecord] =
+    event match
+      case e: TaskEvent.Created          => after.tasks.get(e.taskId)
+      case e: TaskEvent.StatusMessageSet => after.tasks.get(e.taskId)
+      case e: TaskEvent.InputRequested   => after.tasks.get(e.taskId)
+      case e: TaskEvent.Answered         => after.tasks.get(e.taskId)
+      case e: TaskEvent.Completed        => after.tasks.get(e.taskId)
+      case e: TaskEvent.Failed           => after.tasks.get(e.taskId)
+      case e: TaskEvent.Cancelled        => after.tasks.get(e.taskId)
+      case _: TaskEvent.AnswersTaken | _: TaskEvent.Checkpointed | _: TaskEvent.RetentionSet | _: TaskEvent.Purged =>
+        None
 
   private enum Asked:
     case Given(responses: Map[String, Json])
@@ -124,14 +152,51 @@ object TaskStore:
   private final class Store[F[_]](
       log: EventLog[F, TaskEvent, TaskState],
       live: Ref[F, Map[String, Live[F]]],
+      subscribers: Ref[F, (Long, Map[Long, Queue[F, TaskRecord]])],
       defaultPollIntervalMs: Long,
       defaultTtlMs: Long
   )(using F: Concurrent[F], clock: Clock[F])
       extends TaskStore[F]:
 
-    /** Decides a change, then does what its events ask of this process. */
+    override def subscribeTransitions: Resource[F, Stream[F, TaskRecord]] =
+      Resource
+        .make(
+          for
+            q  <- Queue.bounded[F, TaskRecord](SubscriberQueueCapacity)
+            id <- subscribers.modify { case (nextId, map) =>
+                    ((nextId + 1L, map.updated(nextId, q)), nextId)
+                  }
+          yield (id, q)
+        ) { case (id, _) =>
+          subscribers.update { case (nextId, map) => (nextId, map - id) }
+        }
+        .map { case (_, q) => Stream.fromQueueUnterminated(q) }
+
+    /** Decides a change, then does what its events ask of this process and notifies transition subscribers. */
     private def change[A](decide: Decide[A]): F[A] =
-      log.submit(decide).flatMap((events, a) => events.traverse_(react).as(a))
+      log
+        .submit { (s, now) =>
+          val (events, a) = decide(s, now)
+          val (_, transitions) = events.foldLeft((s, List.empty[TaskRecord])) { case ((cur, acc), ev) =>
+            val next = cur(ev)
+            val rec  = transitionRecord(next, ev)
+            (next, rec.fold(acc)(acc :+ _))
+          }
+          (events, (a, transitions))
+        }
+        .flatMap { case (events, (a, transitions)) =>
+          events.traverse_(react) *> transitions.traverse_(publishTransition).as(a)
+        }
+
+    private def publishTransition(record: TaskRecord): F[Unit] =
+      subscribers.get.flatMap { case (_, map) =>
+        map.values.toList.traverse_ { q =>
+          q.tryOffer(record).flatMap {
+            case true  => F.unit
+            case false => q.tryTake *> q.tryOffer(record).void
+          }
+        }
+      }
 
     private def react(event: TaskEvent): F[Unit] = event match
       case TaskEvent.Answered(id, _, _) =>

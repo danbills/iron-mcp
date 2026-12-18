@@ -13,18 +13,28 @@ import ironmcp.protocol.{
   JsonRpcError,
   MetaKey,
   NonEmptyString,
+  NotificationMeta,
   PositiveLong,
   ResultMeta,
   ResultType,
   WireCodec
 }
+import scala.compiletime.constValueTuple
 import scala.deriving.Mirror
+
+/** JSON-RPC method names reserved by `io.modelcontextprotocol/tasks` (`ext-tasks` `2026-07-28`). */
+object TaskMethod:
+  val Get: NonEmptyString          = "tasks/get"
+  val Cancel: NonEmptyString       = "tasks/cancel"
+  val Update: NonEmptyString       = "tasks/update"
+  val Notification: NonEmptyString = "notifications/tasks"
 
 /** The Tasks Extension (SEP-2663, Handbook §7.3).
   *
   * Enables long-running asynchronous operations with server-directed task handles,
-  * polling via `tasks/get`, cooperative cancellation via `tasks/cancel`, and
-  * mid-flight input via `tasks/update`.
+  * polling via `tasks/get`, cooperative cancellation via `tasks/cancel`,
+  * mid-flight input via `tasks/update`, and live status notifications via
+  * `notifications/tasks` over `subscriptions/listen`.
   */
 object TaskModels:
 
@@ -35,15 +45,42 @@ object TaskModels:
         case other               => Left(s"expected resultType 'complete', got '$other'")
     }
 
-  /** Wire codec for `Task`-shaped results (`CreateTaskResult`, `GetTaskResult`):
-    * omits `None` optional fields via [[WireCodec]] while always emitting explicit
-    * `"ttlMs": null` when unlimited (`ttlMs = None`) per ext-tasks `2026-07-28`.
+  /** Wire codec for open `Task`-shaped models (`CreateTaskResult`, `GetTaskResult`,
+    * `TaskStatusNotificationParams`):
+    *   - omits `None` optional fields via [[WireCodec]]
+    *   - always emits explicit `"ttlMs": null` when unlimited (`ttlMs = None`) per ext-tasks `2026-07-28`
+    *   - preserves unknown top-level extension fields across decode/encode round-trips (ext-tasks PR #32)
     */
-  private inline def taskWireCodec[A <: Product](using Mirror.ProductOf[A]): WireCodec[A] =
-    val enc = WireCodec.encoder[A].mapJsonObject { obj =>
-      if obj.contains("ttlMs") then obj else obj.add("ttlMs", Json.Null)
+  private inline def openTaskWireCodec[A <: Product](
+      extensionsOf: A => Map[String, Json],
+      withExtensions: (A, Map[String, Json]) => A
+  )(using mirror: Mirror.ProductOf[A]): WireCodec[A] =
+    val baseDec   = WireCodec.decoder[A]
+    val baseEnc   = WireCodec.encoder[A]
+    val knownKeys = constValueTuple[mirror.MirroredElemLabels].productIterator.map(_.toString).toSet - "extensions"
+
+    val dec: Decoder[A] = Decoder.instance { c =>
+      c.value.asObject match
+        case None => Left(DecodingFailure("Expected JSON object", c.history))
+        case Some(obj) =>
+          val extras = obj.toMap -- knownKeys
+          val parsed =
+            if obj.contains("extensions") then baseDec.decodeJson(Json.fromJsonObject(obj.remove("extensions")))
+            else baseDec(c)
+          parsed.map(withExtensions(_, extras))
     }
-    WireCodec.from(WireCodec.decoder[A], enc)
+
+    val enc: Encoder.AsObject[A] = Encoder.AsObject.instance { a =>
+      val known0 = baseEnc.encodeObject(a).remove("extensions")
+      val known  = if known0.contains("ttlMs") then known0 else known0.add("ttlMs", Json.Null)
+      val ext    = extensionsOf(a)
+      if ext.isEmpty then known
+      else
+        val base = JsonObject.fromMap(ext)
+        known.toIterable.foldLeft(base) { case (acc, (k, v)) => acc.add(k, v) }
+    }
+
+    WireCodec.from(dec, enc)
 
   private inline def completeWireCodec[A <: Product](resultTypeOf: A => ResultType)(using
       Mirror.ProductOf[A]
@@ -92,11 +129,13 @@ object TaskModels:
       ttlMs: Option[CacheTtlMs] = None,
       pollIntervalMs: Option[PositiveLong] = None,
       statusMessage: Option[NonEmptyString] = None,
-      _meta: Option[ResultMeta] = None
+      _meta: Option[ResultMeta] = None,
+      extensions: Map[String, Json] = Map.empty
   )
 
   object CreateTaskResult:
-    given Codec.AsObject[CreateTaskResult] = taskWireCodec[CreateTaskResult]
+    given Codec.AsObject[CreateTaskResult] =
+      openTaskWireCodec[CreateTaskResult](_.extensions, (a, ext) => a.copy(extensions = ext))
 
   final case class GetTaskParams(taskId: NonEmptyString) derives WireCodec
 
@@ -122,13 +161,60 @@ object TaskModels:
       inputRequests: Option[Map[String, Json]] = None,
       statusMessage: Option[NonEmptyString] = None,
       resultType: ResultType = ResultType.Complete,
-      _meta: Option[ResultMeta] = None
+      _meta: Option[ResultMeta] = None,
+      extensions: Map[String, Json] = Map.empty
   )
 
   object GetTaskResult:
-    private val baseCodec: WireCodec[GetTaskResult] = taskWireCodec[GetTaskResult]
+    private val baseCodec: WireCodec[GetTaskResult] =
+      openTaskWireCodec[GetTaskResult](_.extensions, (a, ext) => a.copy(extensions = ext))
     given Codec.AsObject[GetTaskResult] =
       WireCodec.from(requireComplete(baseCodec)(_.resultType), baseCodec)
+
+  /** Parameters for a `notifications/tasks` notification (`ext-tasks` `2026-07-28`).
+    *
+    * Carries a complete `DetailedTask` snapshot (matching `GetTaskResult`, without
+    * `resultType`), optional `_meta` (carrying `io.modelcontextprotocol/subscriptionId`
+    * when emitted on a `subscriptions/listen` stream), and any unknown top-level
+    * extension fields preserved in `extensions`.
+    */
+  final case class TaskStatusNotificationParams(
+      taskId: NonEmptyString,
+      status: TaskStatus,
+      createdAt: Iso8601Timestamp,
+      lastUpdatedAt: Iso8601Timestamp,
+      ttlMs: Option[CacheTtlMs] = None,
+      pollIntervalMs: Option[PositiveLong] = None,
+      result: Option[CallToolResult] = None,
+      error: Option[JsonRpcError] = None,
+      inputRequests: Option[Map[String, Json]] = None,
+      statusMessage: Option[NonEmptyString] = None,
+      _meta: Option[NotificationMeta] = None,
+      extensions: Map[String, Json] = Map.empty
+  )
+
+  object TaskStatusNotificationParams:
+    def fromGetTaskResult(
+        snapshot: GetTaskResult,
+        meta: Option[NotificationMeta] = None
+    ): TaskStatusNotificationParams =
+      TaskStatusNotificationParams(
+        taskId = snapshot.taskId,
+        status = snapshot.status,
+        createdAt = snapshot.createdAt,
+        lastUpdatedAt = snapshot.lastUpdatedAt,
+        ttlMs = snapshot.ttlMs,
+        pollIntervalMs = snapshot.pollIntervalMs,
+        result = snapshot.result,
+        error = snapshot.error,
+        inputRequests = snapshot.inputRequests,
+        statusMessage = snapshot.statusMessage,
+        _meta = meta,
+        extensions = snapshot.extensions
+      )
+
+    given Codec.AsObject[TaskStatusNotificationParams] =
+      openTaskWireCodec[TaskStatusNotificationParams](_.extensions, (a, ext) => a.copy(extensions = ext))
 
   final case class CancelTaskParams(taskId: NonEmptyString) derives WireCodec
 

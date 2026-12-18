@@ -248,3 +248,29 @@ class JournaledTaskSuite extends CatsEffectSuite:
       assertEquals(done.map(_.status), Some(TaskStatus.Failed))
       assertEquals(done.flatMap(_.error).map(_.message: String), Some("the server restarted while this task ran"))
   }
+
+  test("journaled TaskStore emits live transitions on subscribeTransitions after events commit") {
+    for
+      dir <- tempDir
+      seen <- store(dir).use { s =>
+        s.subscribeTransitions.use { stream =>
+          for
+            acc   <- Ref.of[IO, List[(String, TaskStatus)]](Nil)
+            fiber <- stream.evalTap(r => acc.update(_ :+ (r.taskId, r.status))).take(3).compile.drain.start
+            _     <- s.create("t-j1", 10L, 60000L, IO.unit, Some("alice"))
+            _     <- s.requireInput("t-j1", Map("a" -> Json.obj()))
+            _     <- s.complete("t-j1", CallToolResult.text("ok"))
+            _     <- fiber.joinWithNever.timeout(2.seconds)
+            out   <- acc.get
+          yield out
+        }
+      }
+    yield assertEquals(
+      seen,
+      List(
+        ("t-j1", TaskStatus.Working),
+        ("t-j1", TaskStatus.InputRequired),
+        ("t-j1", TaskStatus.Completed)
+      )
+    )
+  }

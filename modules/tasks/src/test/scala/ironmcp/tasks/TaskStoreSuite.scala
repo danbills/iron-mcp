@@ -158,3 +158,61 @@ class TaskStoreSuite extends CatsEffectSuite:
       assertEquals(badUpdate, None)
       assertEquals(withMsg.flatMap(_.statusMessage).map(identity[String]), Some("working hard"))
       assertEquals(clearedMsg.flatMap(_.statusMessage), None)
+
+  test("subscribeTransitions emits every observable lifecycle transition and skips internal bookkeeping"):
+    import io.circe.Json
+    import io.circe.syntax.*
+    import ironmcp.protocol.ErrorCode
+    import scala.concurrent.duration.*
+
+    for
+      store <- TaskStore.inMemory[IO]()
+      observed <- store.subscribeTransitions.use { stream =>
+        for
+          collected <- Ref.of[IO, List[TaskRecord]](Nil)
+          fiber     <- stream.evalTap(r => collected.update(_ :+ r)).take(7).compile.drain.start
+          _         <- store.create("t-1", 100L, 60000L, IO.unit, Some("alice"))
+          _         <- store.setStatusMessage("t-1", "step 1")
+          _         <- store.recordCheckpoint("t-1", "k1", Json.fromInt(1)) // internal: not emitted
+          _         <- store.setRetention("t-1", 120000L)                   // retention: not emitted
+          _         <- store.requireInput("t-1", Map("q" -> Json.obj("prompt" -> "ok?".asJson)))
+          _         <- store.update("t-1", Map("q" -> Json.True), Some("alice"))
+          _         <- store.complete("t-1", CallToolResult.text("done"))
+          _         <- store.fail("t-1", JsonRpcError(ErrorCode.InternalError, "ignored")) // terminal no-op
+          _         <- store.create("t-2", 100L, 60000L, IO.unit, Some("bob"))
+          _         <- store.cancel("t-2", Some("bob"))
+          _         <- fiber.joinWithNever.timeout(2.seconds)
+          items     <- collected.get
+        yield items
+      }
+    yield
+      assertEquals(
+        observed.map(r => (r.taskId, r.status, r.statusMessage)),
+        List(
+          ("t-1", TaskStatus.Working, None),
+          ("t-1", TaskStatus.Working, Some("step 1")),
+          ("t-1", TaskStatus.InputRequired, Some("step 1")),
+          ("t-1", TaskStatus.Working, Some("step 1")),
+          ("t-1", TaskStatus.Completed, Some("step 1")),
+          ("t-2", TaskStatus.Working, None),
+          ("t-2", TaskStatus.Cancelled, None)
+        )
+      )
+      assertEquals(observed(4).owner, Some("alice"))
+      assertEquals(observed(4).result.isDefined, true)
+
+  test("subscribeTransitions does not block writers when a subscriber stops draining"):
+    import cats.syntax.all.*
+    import scala.concurrent.duration.*
+
+    for
+      store <- TaskStore.inMemory[IO]()
+      _ <- store.subscribeTransitions.use { _ =>
+        // Never pull from stream while pushing more than SubscriberQueueCapacity (256) transitions
+        (1 to 300).toList.traverse_ { i =>
+          val id = s"t-$i"
+          store.create(id, 100L, 60000L, IO.unit, None) *> store.complete(id, CallToolResult.text(id))
+        }
+      }.timeout(5.seconds)
+      last <- store.get("t-300", None)
+    yield assertEquals(last.map(_.status), Some(TaskStatus.Completed))
