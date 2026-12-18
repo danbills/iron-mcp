@@ -250,7 +250,8 @@ class OAuthClientSuite extends CatsEffectSuite:
       assertEquals(client.clientId(cimd, Some("registered"), Some("https://app.example/client.json")), Some("https://app.example/client.json"))
       assert(ClientMetadataDocument("https://app.example/client.json", "App", List("http://127.0.0.1/cb")).validate.isRight)
       assert(ClientMetadataDocument("http://app.example/client.json", "App", List("http://127.0.0.1/cb")).validate.isLeft)
-      assert(ClientMetadataDocument("https://app.example/c.json", "App", List("x"), token_endpoint_auth_method = "client_secret_post").validate.isLeft)
+      assert(ClientMetadataDocument("https://app.example/c.json", "App", List("x"), token_endpoint_auth_methods_supported = Some(List("client_secret_post"))).validate.isLeft)
+      assert(ClientMetadataDocument("https://app.example/c.json", "App", List("x"), token_endpoint_auth_methods_supported = None, token_endpoint_auth_method = Some("client_secret_post")).validate.isLeft)
 
   test("StepUpClient refuses a challenge for scopes outside allowedScopes"):
     val greedy = McpClientError.Http(403, List("""Bearer error="insufficient_scope", scope="reports:read admin:everything""""), "")

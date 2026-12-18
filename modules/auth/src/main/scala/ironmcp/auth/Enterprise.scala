@@ -3,13 +3,7 @@ package auth
 
 import cats.effect.Async
 import cats.syntax.all.*
-import io.circe.*
-import io.circe.derivation.{Configuration, ConfiguredDecoder, ConfiguredEncoder}
-import io.circe.syntax.*
-import org.http4s.*
-import org.http4s.circe.*
 import org.http4s.client.Client
-import org.http4s.headers.{`Cache-Control`, `Content-Type`}
 
 import scala.concurrent.duration.*
 
@@ -270,82 +264,3 @@ object EnterpriseAuth:
                       replay.firstUse(s"id-jag:${claims.iss}:$jti", claims.exp + clockSkew.toSeconds).map(first => Either.cond(first, claims, AuthError.Revoked("the ID-JAG was already used")))
                 }
             }
-
-/** A Client ID Metadata Document: a client's registration, published at an
-  * `https` URL that is itself the `client_id`. An authorization server that
-  * supports them (`client_id_metadata_document_supported`) fetches it, so
-  * the client needs no registration step and no shared secret.
-  */
-final case class ClientMetadataDocument(
-    client_id: String,
-    client_name: String,
-    redirect_uris: List[String],
-    grant_types: List[String] = List("authorization_code", "refresh_token"),
-    response_types: List[String] = List("code"),
-    token_endpoint_auth_method: String = "none",
-    jwks_uri: Option[String] = None,
-    jwks: Option[Json] = None,
-    client_uri: Option[String] = None,
-    logo_uri: Option[String] = None,
-    scope: Option[String] = None,
-    dpop_bound_access_tokens: Option[Boolean] = None
-):
-  /** The rules a server will check, checked here first. */
-  def validate: Either[String, ClientMetadataDocument] =
-    for
-      _       <- ResourceIdentity.requireSecure(client_id).filterOrElse(_ => client_id.startsWith("https://"), "client_id must be an https URL")
-      uri     <- scala.util.Try(new java.net.URI(client_id)).toEither.left.map(_ => "client_id is not a valid URI")
-      _       <- Either.cond(uri.getRawQuery == null, (), "client_id must not have a query")
-      _       <- Either.cond(uri.getRawFragment == null, (), "client_id must not have a fragment")
-      _       <- Either.cond(uri.getRawUserInfo == null, (), "client_id must not have userinfo")
-      _       <- Either.cond(!ClientMetadataDocument.isIpLiteral(uri.getHost), (), "client_id must not use an IP literal")
-      rawPath  = Option(uri.getRawPath).getOrElse("")
-      _       <- Either.cond(rawPath.length > 1, (), "client_id must have a path")
-      _       <- Either.cond(!ClientMetadataDocument.hasDotSegment(rawPath), (), "client_id must not contain dot segments")
-      _       <- Either.cond(redirect_uris.nonEmpty, (), "at least one redirect URI")
-      _       <- Either.cond(!List("client_secret_post", "client_secret_basic", "client_secret_jwt").contains(token_endpoint_auth_method), (), "a published document cannot use a shared secret")
-      _       <- Either.cond(token_endpoint_auth_method != "private_key_jwt" || jwks.isDefined || jwks_uri.isDefined, (), "private_key_jwt needs jwks or jwks_uri")
-    yield this
-
-object ClientMetadataDocument:
-  private[auth] def hasDotSegment(rawPath: String): Boolean =
-    rawPath.split("/", -1).exists { segment =>
-      val decoded = segment.replace("%2e", ".").replace("%2E", ".")
-      decoded == "." || decoded == ".."
-    }
-
-  private[auth] def isIpLiteral(host: String): Boolean =
-    val h = host.stripSuffix(".")
-    if h.startsWith("[") || h.contains(":") then true
-    else
-      val labels = h.split("\\.", -1)
-      labels.nonEmpty && labels.forall { label =>
-        label.nonEmpty && (
-          label.forall(_.isDigit) ||
-            (label.length > 2 && label.regionMatches(true, 0, "0x", 0, 2) &&
-              label.drop(2).forall(c => c.isDigit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
-        )
-      }
-
-  private given Configuration = Configuration.default.withDefaults
-
-  given Codec.AsObject[ClientMetadataDocument] =
-    Codec.AsObject.from(
-      ConfiguredDecoder.derived[ClientMetadataDocument],
-      ConfiguredEncoder.derived[ClientMetadataDocument].mapJsonObject(_.filter(!_._2.isNull))
-    )
-
-  /** Serves `doc` at the path of its own `client_id`. */
-  def routes[F[_]: Async](doc: ClientMetadataDocument): Either[String, HttpRoutes[F]] =
-    doc.validate.map { valid =>
-      val path = new java.net.URI(valid.client_id).getRawPath
-      HttpRoutes.of[F] {
-        case req if req.method == Method.GET && req.uri.path.renderString == path =>
-          Async[F].pure(
-            Response[F](Status.Ok)
-              .withEntity(valid.asJson)
-              .withContentType(`Content-Type`(MediaType.application.json))
-              .putHeaders(`Cache-Control`(CacheDirective.`max-age`(1.hour)))
-          )
-      }
-    }

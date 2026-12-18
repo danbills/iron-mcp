@@ -249,7 +249,8 @@ class EnterpriseSuite extends CatsEffectSuite:
           redirect_uris = List("http://127.0.0.1/cb"),
           grant_types = List("authorization_code", "refresh_token"),
           response_types = List("code"),
-          token_endpoint_auth_method = "none"
+          token_endpoint_auth_methods_supported = Some(List("none")),
+          token_endpoint_auth_method = None
         )
       )
     )
