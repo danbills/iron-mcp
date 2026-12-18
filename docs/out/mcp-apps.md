@@ -57,7 +57,7 @@ val thermo = McpServer[IO](
 
 The default sandbox gives a View no network access. Inline its scripts and styles, or list the origins it needs in `UiCsp`. A View that needs a browser feature asks for it with `UiPermissions` (`UiPermissions.microphone ++ UiPermissions.clipboardWrite`); the host decides.
 
-A tool that only Views call, with no View of its own (a View polling for fresh data), takes `withVisibility(Visibility.App)`. `ResourceProvider.all(UiResources.of(...), others)` serves Views next to a server's other resources.
+A tool that only Views call, with no View of its own (a View polling for fresh data), takes `withVisibility(Visibility.App)`. Declare where a host may surface an entry-point tool (`ext-apps` v2.2.0) with `.withEntrypoints(UiEntrypoint.Global)` or `UiEntrypoint.Thread`, and declare supported display modes on the UI resource itself with `UiResourceMeta(availableDisplayModes = ..., preferredDisplayMode = ...)`. `ResourceProvider.all(UiResources.of(...), others)` serves Views next to a server's other resources.
 
 A host page in a browser, such as ext-apps' basic-host, calls the server from another origin: serve it with `McpHttp.Config(cors = true)`, which answers CORS for the origins `allowOrigin` accepts.
 
@@ -95,7 +95,7 @@ object ThermoView extends IOApp.Simple:
 
 - `McpAppView.inWindow` does the handshake (`ui/initialize`, then `ui/notifications/initialized`) before it yields. `hostInfo`, `hostCapabilities` and `hostContext` (a `Signal`, kept current by `host-context-changed`) come from it.
 - `events` is the tool call's input (and partial input while it streams), result and cancellation, buffered from before the handshake so the View cannot miss the result.
-- The View can also call `readServerResource`, `listServerResources`, `openLink`, `downloadFile`, `sendMessage` (into the conversation, as the user), `updateModelContext`, `requestDisplayMode`, `createSamplingMessage` (when `hostCapabilities.sampling` says so), `requestTeardown` and `log`. A host's JSON-RPC error raises `McpAppViewError`, and a request the View gives up on (`.timeout`, a cancelled fiber) is cancelled at the host with `notifications/cancelled`.
+- The View can also call `readServerResource`, `listServerResources`, `openLink`, `downloadFile`, `sendMessage` (into the conversation, as the user), `updateModelContext`, `requestDisplayMode`, `setViewState` (when `hostCapabilities.viewState` is declared and not `readOnly`; persisted state arrives in `hostContext.viewState`), `createSamplingMessage` (when `hostCapabilities.sampling` says so), `requestTeardown` and `log`. A host's JSON-RPC error raises `McpAppViewError`, and a request the View gives up on (`.timeout`, a cancelled fiber) is cancelled at the host with `notifications/cancelled`.
 - `AutoResize` measures as ext-apps' `App` does, so a host sizes a Scala.js View as it sizes a TypeScript one. `SafeArea.follow` pads the page by the host's `safeAreaInsets`.
 - Pass `onTeardown` to save state before the host's `ui/resource-teardown` is answered.
 - `structuredContent` is untrusted input. `structuredAs[A]` decodes it, and decoding is the validation: render only what decodes, and write values with `textContent`, never `innerHTML`.

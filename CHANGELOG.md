@@ -12,6 +12,15 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
 
 ### Added
 
+- **`iron-mcp-server-card`** (JVM-only): MCP Server Cards (`io.modelcontextprotocol/server-card`, SEP-2127 / `ext-server-card` v1 + PR #55).
+  - Reflection-free wire models and Iron refinements matching upstream `schema.json` (`ServerCard` with required `$schema`, `ServerName`, `ServerVersion`, `ServerDescription`, `ServerTitle`, `Repository`, `Remote`, `RemoteType`, `RemoteUrl`, `Input`, `KeyValueInput`, `ExtensionKey`, `Remote.extensionsInfo`, `Remote.resolveUrl`), typed `JwkSet` / `EventsWebhookInfo` / `EventsExtensionInfo` (for `Ed25519WebhookSigner.toJwk` and `egressIpRanges`), plus `AirUrn` and `AiCatalog` / `AiCatalogEntry` (`url` xor `data`).
+  - `ServerCardBuilder` (`fromImplementation`, `fromServer`, `fromServerRemotes`, `fromDiscover`, `fromHandler`, and `checkConsistency` against runtime `DiscoverResult`).
+  - `ServerCardRoutes` (`GET`/`HEAD` `<mcpPath>/server-card` via `Config.forMcpPath`, `application/mcp-server-card+json` negotiation, deterministic SHA-256 `ETag` + `If-None-Match` `304`, `Cache-Control`, CORS, `dynamicRoutes` for key rotation, and `aiCatalogRoutes` at `/.well-known/ai-catalog.json`).
+  - `ServerCardClient` (`fetch`, `fetchFromEndpoint`, `fetchCatalog` with HTTPS-by-default, no redirects, bounded body reads, `If-None-Match` revalidation, plus `isSameOriginHttps` and `trustedExtensionsInfo`).
+- **`iron-mcp-apps` and `iron-mcp-apps-view`**: Adopted `ext-apps` v2.2.0 (PRs #844, #845, #847):
+  - View state persistence: `ViewStateCapability`, `HostCapabilities.viewState`, 3-state `HostContext.viewState: Option[Option[JsonObject]]` (distinguishing omitted vs explicit `null` vs object), `SetViewStateParams`, and `McpAppView.setViewState` with sequence-ordered updates.
+  - Tool entrypoints: `UiEntrypoint` (`Global`, `Thread`, `Custom`), `UiToolMeta.entrypoints`, and `McpTool.withEntrypoints`.
+  - Resource-level display modes: `DisplayMode` (`inline`, `fullscreen`, `pip`) and `UiResourceMeta.availableDisplayModes` / `preferredDisplayMode` (deprecating `AppCapabilities.availableDisplayModes` with wire compatibility preserved).
 - **`iron-mcp-events`** (cross-built JVM + Scala Native): MCP Events extension (`io.modelcontextprotocol/events`, Beta / SEP-3415).
   - Typed `McpEvent` definitions with compile-time derived Iron/JSON Schemas for `inputSchema` and `payloadSchema`, `x-mcp-header` annotations, `EventSet`, `DynamicEventSet` with `notifications/events/list_changed`, and `EventProvider.filter` (re-paginated catalog filtering that hides unauthorized event names from cursors while preserving `listChanged`).
   - `ReplayBuffer` (`inMemory` bounded cursor replay + live fan-out with slow-consumer gap detection; `nonReplayable` live-only), `EventsServer` (capability advertisement, `events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`, `forPrincipal` / `withProvider` / `withUnderlying` per-request views sharing the stream limiter, concurrent stream quotas, and heartbeats), and `EventsClient` (`listEvents`/`listAllEvents` with `x-mcp-header` validation, `poll`/`pollStream`, `stream`/`streamResilient` with a `3 * heartbeatMs` stall watchdog and jittered exponential backoff, `subscribe`/`unsubscribe`, and typed helpers).
@@ -22,11 +31,13 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
   - `WebhookReceiverRoutes` and `SecretLookup` (256 KiB body limit, raw-byte signature verification, synchronous challenge echo, `503`/`425` subscribe/delivery race handling, and `/.well-known/mcp-webhook-receiver.json`).
   - `EventsHttp` bridging `EventType` / `EventProvider` `x-mcp-header` annotations to `McpHttp.Config.paramHeaders` and `McpHttpClient`.
 - **`iron-mcp-auth`**:
+  - Updated `ClientMetadataDocument` to CIMD `draft-ietf-oauth-client-id-metadata-document-03` (MCP PR #3521): added `token_endpoint_auth_methods_supported` (defaulting to `["none"]`) alongside backwards-compatible singular `token_endpoint_auth_method`, `effectiveAuthMethods` / `selectAuthMethod`, rejection of `client_secret` / `client_secret_expires_at` / shared-secret methods / private JWKs / `jwks`+`jwks_uri` co-presence, stricter `draft-03` §3 `client_id` validation, `WireCodec` migration preserving nested nulls, and SSRF-/redirect-hardened `ClientMetadataDocument.fetch` (RFC 6890 filtering, no redirects, 5 KiB default cap, exact `client_id` match).
   - `Target.Event(name, webhookMutation)` and `AuthPolicy.event` / `withEvent` / `allowsEvent` / `method` helpers for per-event authorization, enforcing SEP-3415 mandatory authentication on `events/subscribe` and `events/unsubscribe` (never resolving to `Access.Public`).
   - `TokenClaims.principal: Option[String]` (`"$iss $sub"`, falling back to `clientId`) for collision-free cross-issuer principal binding in `EventsServer.forPrincipal`.
 - **`iron-mcp-otel`**:
   - Generalized `OtelServer`, `OtelStdio`, and `OtelHttp` from `McpServer[F]` to any `ServerHandler[F]` (enabling composition with `TaskServer`, `EventsServer`, and `SkillsServer`) and added `McpSemantics.extractTarget` across `events/*`, `tasks/*`, and `skills/get`.
 - **`iron-mcp-protocol`, `iron-mcp-core`, and `iron-mcp-http`**:
+  - Restored optional `_meta: Option[MetaObject] = None` on `CreateMessageParams`, `ElicitFormParams`, `ElicitUrlParams`, `ElicitResult`, and `ListRootsResult` (MCP `draft` PR #3469).
   - SEP-3415 error codes (`NotFound -32023`, `Forbidden -32024`, `ResourceExhausted -32025`, `Unsupported -32026`, `CallbackEndpointError -32027`) and `eventsListChanged` on `SubscriptionFilter`.
   - Concurrent per-request fiber execution and `notifications/cancelled` cancellation in `Stdio.pipe`.
   - `Mcp-Name` mirroring for named event methods (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`), `Mcp-Param-*` header extraction/validation (`McpHeaders`, `McpHttp.Config.paramHeaders`, `McpHttpClient`), `onNotification` / `timeout` / `idleConnectionTime` on `McpHttpClient.ember`, and hardened SSE streaming lifecycle in `McpHttp`.
@@ -37,6 +48,7 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
 - **`iron-mcp-otel`**: Delegated `OtelHttp.routes` / `routesFor` directly to `McpHttp.routesFor` instead of duplicating HTTP parsing/framing, keeping CORS, `415` `Content-Type` enforcement, duplicate `Origin`/`Host` rejection, `MCP-Protocol-Version` response headers, `Mcp-Name`/`Mcp-Param-*` validation, SSE streaming, and notification delivery in lockstep with `McpHttp`.
 - **`iron-mcp-tasks`**: Validated `CallToolParams._meta` and protocol version (`McpServer.checkVersion`) synchronously before spawning background tasks for both `taskTools` and `inputTools`; enforced TTL expiration in `TaskStore.cancel` and `TaskStore.update` (matching `get`) and switched `TaskState`/`TaskEvent` codecs to `WireCodec` to preserve nested `Json.Null`.
 - **`iron-mcp-http`**: Exposed and forwarded `onNotification` on `McpHttpClient.ember` (previously discarded SSE notifications such as `notifications/progress` and `events/stream` pushes).
+- **`iron-mcp-skills`**: Added missing Maven Central POM `description` in `build.sbt`.
 
 ## [0.14.0] — 2026-12-10
 
