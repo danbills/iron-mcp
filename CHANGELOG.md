@@ -2,6 +2,24 @@
 
 All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://semver.org); before 1.0, a minor version may break the API, and such changes are listed under **Breaking**. Artifacts are on Maven Central as `io.github.danbills:iron-mcp-*`.
 
+## [Unreleased]
+
+### Added
+
+- **`iron-mcp-events`** (cross-built JVM + Scala Native): MCP Events extension (`io.modelcontextprotocol/events`, Beta / SEP-3415).
+  - Typed `McpEvent` definitions with compile-time derived Iron/JSON Schemas for `inputSchema` and `payloadSchema`, `x-mcp-header` annotations, `EventSet`, and `DynamicEventSet` with `notifications/events/list_changed`.
+  - `ReplayBuffer` (`inMemory` bounded cursor replay + live fan-out with slow-consumer gap detection; `nonReplayable` live-only), `EventsServer` (capability advertisement, `events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`, `forPrincipal` per-request binding, concurrent stream quotas, and heartbeats), and `EventsClient` (`listEvents`/`listAllEvents` with `x-mcp-header` validation, `poll`/`pollStream`, `stream`/`streamResilient` with a `3 * heartbeatMs` stall watchdog and jittered exponential backoff, `subscribe`/`unsubscribe`, and typed helpers).
+  - Outbound webhook engine: `WebhookSigning` (cross-platform Standard Webhooks HMAC-SHA256 `v1` signing/verification with dual-secret rotation), event-sourced `WebhookStore` built on `iron-mcp-eventlog` (`FileWebhookStore` on the JVM), and `WebhookDispatcher` (5-step endpoint verification, canonical `SubscriptionKey`, 3-state `TtlSpec`, per-principal quotas, bounded retries, safe out-of-order watermark tracking, rolling failure-window suspension, control envelopes, expiry sweeping, and `recover`).
+- **`iron-mcp-events-http`** (JVM-only): Streamable HTTP and webhook transport support for `iron-mcp-events`.
+  - `SsrfGuard` and `HttpWebhookTransport` (delivery-time DNS resolution, IANA non-globally-routable IPv4/IPv6 filtering, IP pinning with original `Host` and TLS SNI/hostname verification, redirect refusal, categorized error sanitization, plus offline `fromClient`/`fromHttpApp` adapters).
+  - `Ed25519WebhookSigner` (JDK Ed25519 `v1a` signatures and RFC 8037 OKP JWK export/import for Server Cards).
+  - `WebhookReceiverRoutes` and `SecretLookup` (256 KiB body limit, raw-byte signature verification, synchronous challenge echo, `503`/`425` subscribe/delivery race handling, and `/.well-known/mcp-webhook-receiver.json`).
+  - `EventsHttp` bridging `EventType` / `EventProvider` `x-mcp-header` annotations to `McpHttp.Config.paramHeaders` and `McpHttpClient`.
+- **`iron-mcp-protocol`, `iron-mcp-core`, and `iron-mcp-http`**:
+  - SEP-3415 error codes (`NotFound -32023`, `Forbidden -32024`, `ResourceExhausted -32025`, `Unsupported -32026`, `CallbackEndpointError -32027`) and `eventsListChanged` on `SubscriptionFilter`.
+  - Concurrent per-request fiber execution and `notifications/cancelled` cancellation in `Stdio.pipe`.
+  - `Mcp-Name` mirroring for named event methods (`events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`), `Mcp-Param-*` header extraction/validation (`McpHeaders`, `McpHttp.Config.paramHeaders`, `McpHttpClient`), and hardened SSE streaming lifecycle in `McpHttp`.
+
 ## [0.14.0] — 2026-12-10
 
 ### Breaking
