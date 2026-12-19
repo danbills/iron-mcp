@@ -3,7 +3,7 @@
 ```scala
 //> using scala "3.10.1"
 //> using nativeVersion "0.5.12"
-//> using dep "io.github.danbills:iron-mcp-core_native0.5_3:0.15.0"
+//> using dep "io.github.danbills:iron-mcp-core_native0.5_3:0.15.1"
 
 import cats.effect.{IO, IOApp}
 import io.circe.{Decoder, Encoder}

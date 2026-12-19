@@ -4,6 +4,20 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
+## [0.15.1] — 2026-12-19
+
+### Fixed
+
+- **`iron-mcp-core`**: Reading a resource that does not exist answers `-32602` (Invalid Params) with the URI in `data`, as revision 2026-07-28 requires (SEP-2164), instead of the `-32002` of earlier revisions. This covers every server that wraps `McpServer` (tasks, events, skills, OpenTelemetry) and Views served by `UiResources`. Providers need no change: they still raise `McpException.resourceNotFound`, and `ResourceProvider.all` still tries the next provider. **If your client compares the code with `ErrorCode.ResourceNotFound`, use `error.isResourceNotFound` instead.**
+
+### Added
+
+- **`iron-mcp-protocol`**: `JsonRpcError#isResourceNotFound` recognises both codes, so a client also understands servers that still send `-32002`.
+
+### Changed
+
+- **Project**: The end-to-end suite runs MCP Inspector 2.20.0 (from 2.13.0) and checks the JSON-RPC code of each server error. Dependabot's update pull requests are switched off.
+
 ## [0.15.0] — 2026-12-19
 
 Two new extensions, Events (`iron-mcp-events`, `iron-mcp-events-http`) and Server Cards (`iron-mcp-server-card`); push updates for tasks; dynamic skills and directory reads; DPoP nonces and workload identity; and limits against peers that exhaust memory or never finish.
