@@ -74,13 +74,11 @@ compromised host, JVM or build machine.
 
 ## How the project checks itself
 
-- Every push and pull request builds and tests the JVM, Scala Native and Scala.js targets, enforces 100% statement
-  and branch coverage of `iron-mcp-core`, and runs the end-to-end suite against MCP Inspector
-  ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
+- Before each release, the maintainer builds and tests the JVM, Scala Native and Scala.js targets, enforces 100%
+  statement and branch coverage of `iron-mcp-core`, and runs the end-to-end suite against MCP Inspector. The same
+  commands are in [`.github/workflows/ci.yml`](.github/workflows/ci.yml), which is switched off for now.
 - Property tests fuzz the JSON-RPC decoder and the transport's first parse with hostile and nearly-valid input, and
   check that derived JSON Schema agrees with the Iron constraints it comes from.
-- The sbt build's full dependency tree is submitted to GitHub's dependency graph, so Dependabot alerts cover the
-  Scala dependencies; pull requests that add a dependency with a known high or critical vulnerability fail
-  dependency review ([`.github/workflows/dependency-graph.yml`](.github/workflows/dependency-graph.yml),
-  [`.github/workflows/security.yml`](.github/workflows/security.yml)).
-- Workflows run with read-only tokens by default and pin every action to a commit SHA; CodeQL checks them.
+- Workflows for dependency-graph submission, dependency review, OSV scanning and CodeQL are in
+  [`.github/workflows`](.github/workflows), also switched off for now. They use read-only tokens by default and pin
+  every action to a commit SHA.
