@@ -98,8 +98,26 @@ constrain nothing.
 
 `requestState` travels through the client, which could edit it to skip a step.
 The `RequestStateCodec` in scope seals it with HMAC-SHA256 over the tool name, the
-arguments and the state, and a retry carrying an altered or replayed state never
-reaches the handler. Not sealing has to be spelled out:
+arguments, the state and an expiry time (`ttl`, 15 minutes unless you pass one), and
+a retry carrying a state that was altered, moved to another tool or other arguments,
+or has expired never reaches the handler. On an authenticated server, bind the codec
+to the caller where the server is built for them, so one user's state does not open
+for another:
+
+```scala
+val states = RequestStateCodec.hmac(key)
+McpAuthServer.routesFor(validator, config) { (_, claims) =>
+  claims.principal match   // iss + sub, or iss + client_id
+    case Some(caller) =>
+      given RequestStateCodec = states.boundTo(caller)
+      IO.pure(Right(McpServer[IO](info, tools = Some(ToolSet.of(book)))))   // def book(using RequestStateCodec)
+    case None => IO.pure(Left(Response[IO](Status.Forbidden)))   // no identity to bind to
+}
+```
+
+The codec is stateless, so within the `ttl` the same caller can send the same sealed
+state with the same arguments again. For a step that must run only once (a payment,
+a send), put a nonce in the state and record it as used. Not sealing has to be spelled out:
 `RequestStateCodec.unprotected`. A client that did not declare `elicitation` gets
 an `isError` result instead of a question it cannot answer.
 

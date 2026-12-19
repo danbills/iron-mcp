@@ -8,6 +8,7 @@ import ironmcp.schema.JsonSchemaOf
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.Base64
+import scala.concurrent.duration.*
 
 /** What an interactive tool's handler returns: either it needs input from the
   * client first (`Left`, built with [[ToolContext.ask]]), or it is done.
@@ -23,8 +24,9 @@ object Interaction:
   * the client hands it back on the retry. The client can change it on the way,
   * so a server that trusts it as-is can be talked into skipping a confirmation
   * or acting on details the user never approved. The codec seals the state
-  * when it leaves and refuses it on the way back if it was altered or moved to
-  * another call.
+  * when it leaves and refuses it on the way back if it was altered, moved to
+  * another call, or (for [[RequestStateCodec.hmac]]) has expired or comes back
+  * from another principal.
   */
 trait RequestStateCodec:
   def seal(tool: String, arguments: JsonObject, state: String): String
@@ -32,39 +34,88 @@ trait RequestStateCodec:
 
 object RequestStateCodec:
 
-  /** HMAC-SHA256 over the state, the tool name and the call's arguments, so a
-    * sealed state cannot be edited, nor replayed on another tool or with other
-    * arguments. Replicas behind a load balancer must share the key.
+  /** HMAC-SHA256 over the state, the tool name, the call's arguments, an expiry
+    * time and, once [[Hmac.boundTo]] names one, the caller. A sealed state
+    * cannot be edited, replayed on another tool or with other arguments, used
+    * after `ttl`, or (when bound) used by another principal. Replicas behind a
+    * load balancer must share the key, and their clocks must roughly agree.
+    *
+    * Within `ttl` the same principal can still send the same sealed state with
+    * the same arguments more than once: the codec is stateless, so it cannot
+    * tell a retry from a replay. A step that must run only once (a payment, a
+    * send) needs a nonce in the state that the server records as used.
     *
     * The state itself is only encoded, not encrypted: do not put secrets in it.
-    * It does not expire either; put a timestamp in the state and check it if
-    * that matters for the tool.
+    *
+    * @param ttl how long a sealed state stays valid; long enough for a person to
+    *   answer the question it carries
+    * @param clock the current time in epoch milliseconds (for tests)
     */
-  def hmac(key: Array[Byte]): RequestStateCodec =
+  def hmac(
+      key: Array[Byte],
+      ttl: FiniteDuration = DefaultTtl,
+      clock: () => Long = () => System.currentTimeMillis()
+  ): Hmac =
     require(key.length >= 32, "a requestState key needs at least 32 bytes")
-    val secret = key.clone()
-    new RequestStateCodec:
-      private val encoder = Base64.getUrlEncoder.withoutPadding
-      private val decoder = Base64.getUrlDecoder
+    require(ttl > Duration.Zero, "a requestState ttl must be positive")
+    Hmac(key.clone(), ttl.toMillis, clock, None)
 
-      private def mac(tool: String, arguments: JsonObject, state: String): Array[Byte] =
-        // Arguments are compared by content, not by the client's key order.
-        val canonical = Json.fromJsonObject(arguments).printWith(Printer.noSpaces.copy(sortKeys = true))
-        HmacSha256.hmac(secret, s"$tool\u0000$canonical\u0000$state".getBytes(UTF_8))
+  /** How long an [[hmac]]-sealed state stays valid unless told otherwise. */
+  val DefaultTtl: FiniteDuration = 15.minutes
 
-      def seal(tool: String, arguments: JsonObject, state: String): String =
-        val payload = encoder.encodeToString(state.getBytes(UTF_8))
-        s"v1.$payload.${encoder.encodeToString(mac(tool, arguments, state))}"
+  /** The [[hmac]] codec. Bind it to the authenticated caller per request with
+    * [[boundTo]], where the server is built for that caller:
+    *
+    * {{{
+    * val states = RequestStateCodec.hmac(key)
+    * McpAuthServer.routesFor(validator, config) { (_, claims) =>
+    *   claims.principal match   // iss + sub, or iss + client_id
+    *     case Some(caller) =>
+    *       given RequestStateCodec = states.boundTo(caller)
+    *       IO.pure(Right(McpServer[IO](info, tools = Some(ToolSet.of(book)))))   // def book(using RequestStateCodec)
+    *     case None => IO.pure(Left(Response[IO](Status.Forbidden)))   // no identity to bind to
+    * }
+    * }}}
+    */
+  final class Hmac private[RequestStateCodec] (
+      secret: Array[Byte],
+      ttlMillis: Long,
+      clock: () => Long,
+      principal: Option[String]
+  ) extends RequestStateCodec:
+    private val encoder = Base64.getUrlEncoder.withoutPadding
+    private val decoder = Base64.getUrlDecoder
 
-      def open(tool: String, arguments: JsonObject, token: String): Option[String] =
-        token.split('.') match
-          case Array("v1", payload, signature) =>
-            for
-              state <- scala.util.Try(String(decoder.decode(payload), UTF_8)).toOption
-              received <- scala.util.Try(decoder.decode(signature)).toOption
-              if HmacSha256.constantTimeEquals(received, mac(tool, arguments, state))
-            yield state
-          case _ => None
+    /** The same key and ttl, sealing and opening only for `principal`: a state
+      * sealed for one principal does not open for another, nor for an unbound
+      * codec, nor the other way round.
+      */
+    def boundTo(principal: String): Hmac = Hmac(secret, ttlMillis, clock, Some(principal))
+
+    private def mac(tool: String, arguments: JsonObject, expiresAt: Long, state: String): Array[Byte] =
+      // Arguments are compared by content, not by the client's key order. The
+      // principal is length-prefixed so no principal can run into the fields after it.
+      val canonical = Json.fromJsonObject(arguments).printWith(Printer.noSpaces.copy(sortKeys = true))
+      val bound     = principal.fold("-")(p => s"${p.length}:$p")
+      HmacSha256.hmac(secret, s"v2\u0000$tool\u0000$canonical\u0000$bound\u0000$expiresAt\u0000$state".getBytes(UTF_8))
+
+    def seal(tool: String, arguments: JsonObject, state: String): String =
+      val expiresAt = clock() + ttlMillis
+      val payload   = encoder.encodeToString(state.getBytes(UTF_8))
+      s"v2.$payload.$expiresAt.${encoder.encodeToString(mac(tool, arguments, expiresAt, state))}"
+
+    def open(tool: String, arguments: JsonObject, token: String): Option[String] =
+      token.split('.') match
+        case Array("v2", payload, expires, signature) =>
+          for
+            state     <- scala.util.Try(String(decoder.decode(payload), UTF_8)).toOption
+            expiresAt <- expires.toLongOption
+            if expiresAt.toString == expires // one spelling per token: no "+", no leading zeros
+            received  <- scala.util.Try(decoder.decode(signature)).toOption
+            if HmacSha256.constantTimeEquals(received, mac(tool, arguments, expiresAt, state))
+            if clock() < expiresAt
+          yield state
+        case _ => None
 
   /** Passes the state through untouched. Only for tests, or for a tool whose
     * state carries nothing a client could gain by changing.

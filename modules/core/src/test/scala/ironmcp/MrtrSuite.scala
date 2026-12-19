@@ -93,7 +93,7 @@ class MrtrSuite extends CatsEffectSuite:
       assertEquals(schema.downField("properties").downField("title").get[Int]("maxLength"), Right(80))
       assertEquals(schema.downField("properties").downField("notifyAttendees").get[Boolean]("default"), Right(true))
       assertEquals(schema.get[List[String]]("required"), Right(List("title")))
-      assert(state(result).startsWith("v1."), "the state is sealed")
+      assert(state(result).startsWith("v2."), "the state is sealed")
     }
 
   test("three rounds: details, confirmation, booked"):
@@ -119,7 +119,7 @@ class MrtrSuite extends CatsEffectSuite:
   test("a forged requestState is refused before the handler runs"):
     // Skipping straight to the confirmation round with a title the user never gave.
     val payload = java.util.Base64.getUrlEncoder.withoutPadding.encodeToString("confirm:Forged".getBytes)
-    call(Some(s"v1.$payload.AAAA"), Map("confirm" -> accept(Json.obj("confirm" -> Json.True)))).map { result =>
+    call(Some(s"v2.$payload.${Long.MaxValue}.AAAA"), Map("confirm" -> accept(Json.obj("confirm" -> Json.True)))).map { result =>
       assertEquals(result.hcursor.get[Boolean]("isError"), Right(true))
       assert(text(result).contains("integrity check"))
     }
