@@ -2,8 +2,8 @@
 # gate and the end-to-end suite (it/). The commands are the ones AGENTS.md lists; `Test/testFull`, never `test`,
 # because sbt 2's `test` is incremental.
 #
-# Hardening: read-only token, no credentials left in .git, every action pinned to a full commit SHA (Dependabot
-# keeps the pins current; see .github/dependabot.yml), and a timeout on every job.
+# Hardening: read-only token, no credentials left in .git, every action pinned to a full commit SHA (update
+# the pins by hand), and a timeout on every job.
 name: CI
 
 on:
