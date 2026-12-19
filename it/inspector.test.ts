@@ -4,7 +4,8 @@
 //
 // FIXTURE is the server command (an executable path). Each test spawns `bunx mcp-inspector --cli`, which spawns
 // the fixture, sends one request, prints the result as JSON on stdout and any error envelope on stderr, and exits:
-// 0 for success, 1 for an error, 5 for a tool that returned isError (its result on stdout, the envelope on stderr).
+// 0 for success, 5 for a JSON-RPC error from the server (its code in the envelope's jsonRpcCode) or a tool that
+// returned isError (its result on stdout, the envelope on stderr), 1 for any other error.
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 
 setDefaultTimeout(60_000);
@@ -48,7 +49,8 @@ describe("the connection", () => {
 
   test("a client speaking the legacy era is refused: iron-mcp is 2026-07-28 only", async () => {
     const { exitCode, err } = await inspectIn("legacy", "--method", "tools/list");
-    expect(exitCode).toBe(1);
+    expect(exitCode).toBe(5);
+    expect(err.error.jsonRpcCode).toBe(-32601);
     expect(err.error.message).toContain("unsupported method: initialize");
   });
 });
@@ -170,9 +172,10 @@ describe("resources", () => {
     expect(read.out.result.contents[0].text).toBe("item 7");
   });
 
-  test("an unknown URI is the server's -32002, resource not found", async () => {
+  test("an unknown URI is the server's -32602, resource not found", async () => {
     const { exitCode, err } = await inspect("--method", "resources/read", "--uri", "fixture://nope");
-    expect(exitCode).toBe(1);
+    expect(exitCode).toBe(5);
+    expect(err.error.jsonRpcCode).toBe(-32602);
     expect(err.error.message).toBe("resource not found");
   });
 });
@@ -202,7 +205,8 @@ describe("prompts", () => {
 
   test("a missing required argument is the server's -32602, passed on", async () => {
     const { exitCode, err } = await inspect("--method", "prompts/get", "--prompt-name", "greeting");
-    expect(exitCode).toBe(1);
+    expect(exitCode).toBe(5);
+    expect(err.error.jsonRpcCode).toBe(-32602);
     expect(err.error.message).toBe("greeting needs a name");
   });
 });
