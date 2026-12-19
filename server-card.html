@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP Server Cards (`io.modelcontextprotocol/server-card`) | iron-mcp</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="server-card">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <a class="wordmark" href="index.html">iron<span>-</span>mcp</a>
+    <a href="https://github.com/danbills/iron-mcp">GitHub</a>
+  </header>
+  <div class="layout">
+    <nav aria-label="Documentation"><h2>Learn</h2><ul><li><a href="index.html">Overview</a></li><li><a href="quickstart.html">Quickstart</a></li><li><a href="schema.html">Schema derivation</a></li><li><a href="examples.html">NASA &amp; weather</a></li></ul><h2>Extend</h2><ul><li><a href="mcp-skills.html">Skills</a></li><li><a href="mcp-apps.html">Apps</a></li><li><a href="tasks-extension.html">Tasks</a></li><li><a href="events.html">Events</a></li><li><a href="server-card.html" aria-current="page">Server Cards</a></li><li><a href="oauth21-and-stepup.html">OAuth &amp; step-up</a></li><li><a href="keycloak-realm.html">Keycloak</a></li></ul><h2>Developer</h2><ul><li><a href="free.html">Tool programs with Cats Free</a></li></ul><h2>Project</h2><ul><li><a href="ai-policy.html">AI Policy</a></li></ul></nav>
+    <main id="main"><h1 id="mcp-server-cards-iomodelcontextprotocolserver-card">MCP Server Cards (<code>io.modelcontextprotocol/server-card</code>)</h1>
+<p><strong>MCP Server Cards</strong> (SEP-2127, <code>ext-server-card</code> v1) publish static, pre-connection metadata about a remote MCP server at <code>&lt;streamable-http-url&gt;/server-card</code> (and domain-level discovery via <code>/.well-known/ai-catalog.json</code>). Clients, registries, and webhook receivers can discover a server's identity, transport endpoints, supported protocol versions, and extension metadata (such as webhook signing keys and egress IP ranges) before opening an MCP session.</p>
+<p>Server Cards intentionally omit capabilities and primitive listings (tools, resources, prompts): those stay authoritative at runtime via <code>server/discover</code> and list operations.</p>
+<p><code>iron-mcp-server-card</code> is a JVM-only, reflection-free module built on <code>iron-mcp-core</code> and <code>iron-mcp-http</code>:</p>
+<div class="codehilite"><pre><span></span><code><span class="n">libraryDependencies</span><span class="w"> </span><span class="o">+=</span><span class="w"> </span><span class="s">"io.github.danbills"</span><span class="w"> </span><span class="o">%%</span><span class="w"> </span><span class="s">"iron-mcp-server-card"</span><span class="w"> </span><span class="o">%</span><span class="w"> </span><span class="s">"&lt;version&gt;"</span>
+</code></pre></div>
+
+<hr />
+<h2 id="1-building-a-servercard-servercardbuilder">1. Building a <code>ServerCard</code> (<code>ServerCardBuilder</code>)</h2>
+<p><code>ServerCardBuilder</code> derives a card from your live <code>McpServer</code>, <code>Implementation</code>, <code>DiscoverResult</code>, or any <code>ServerHandler</code> (<code>fromHandler</code> queries <code>server/discover</code>), so identity and supported protocol versions stay in one place.</p>
+<p>To publish webhook verification keys and egress IP ranges under <code>remotes[].extensionsInfo["io.modelcontextprotocol/events"]</code>, pass <code>Ed25519WebhookSigner.toJwk</code> (from <code>iron-mcp-events-http</code>) into <code>EventsExtensionInfo.webhooks</code>:</p>
+<div class="codehilite"><pre><span></span><code><span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nc">IO</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">effect</span><span class="p">.</span><span class="nn">unsafe</span><span class="p">.</span><span class="nn">implicits</span><span class="p">.</span><span class="n">global</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">cats</span><span class="p">.</span><span class="nn">syntax</span><span class="p">.</span><span class="nn">all</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">io</span><span class="p">.</span><span class="nn">github</span><span class="p">.</span><span class="nn">iltotore</span><span class="p">.</span><span class="nn">iron</span><span class="p">.</span><span class="n">autoRefine</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">events</span><span class="p">.</span><span class="nn">http</span><span class="p">.</span><span class="nc">Ed25519WebhookSigner</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">http</span><span class="p">.</span><span class="nc">McpHttp</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">protocol</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">server</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">ironmcp</span><span class="p">.</span><span class="nn">servercard</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">org</span><span class="p">.</span><span class="nn">http4s</span><span class="p">.</span><span class="n">*</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">org</span><span class="p">.</span><span class="nn">http4s</span><span class="p">.</span><span class="nn">client</span><span class="p">.</span><span class="nc">Client</span>
+<span class="k">import</span><span class="w"> </span><span class="nn">org</span><span class="p">.</span><span class="nn">http4s</span><span class="p">.</span><span class="nn">implicits</span><span class="p">.</span><span class="n">*</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">webhookSigner</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Ed25519WebhookSigner</span><span class="p">.</span><span class="n">generate</span><span class="p">(</span><span class="n">kid</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"orders-2026-01"</span><span class="p">)</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">webhookJwk</span><span class="w">    </span><span class="o">=</span><span class="w"> </span><span class="nc">Ed25519WebhookSigner</span><span class="p">.</span><span class="n">toJwk</span><span class="p">(</span><span class="n">webhookSigner</span><span class="p">.</span><span class="n">kid</span><span class="p">,</span><span class="w"> </span><span class="n">webhookSigner</span><span class="p">.</span><span class="n">publicKey</span><span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">eventsInfo</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">EventsExtensionInfo</span><span class="p">.</span><span class="n">webhooks</span><span class="p">(</span>
+<span class="w">  </span><span class="n">signingKeys</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="n">webhookJwk</span><span class="p">),</span>
+<span class="w">  </span><span class="n">egressIpRanges</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span><span class="s">"203.0.113.0/24"</span><span class="p">)</span>
+<span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">mcpServer</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">McpServer</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span>
+<span class="w">  </span><span class="n">info</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Implementation</span><span class="p">(</span>
+<span class="w">    </span><span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"com.example/orders"</span><span class="p">,</span>
+<span class="w">    </span><span class="n">version</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"1.2.0"</span><span class="p">,</span>
+<span class="w">    </span><span class="n">title</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="s">"Orders MCP"</span><span class="p">),</span>
+<span class="w">    </span><span class="n">description</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="s">"Order lookup and real-time order events."</span><span class="p">)</span>
+<span class="w">  </span><span class="p">)</span>
+<span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">card</span><span class="p">:</span><span class="w"> </span><span class="nc">ServerCard</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ServerCardBuilder</span>
+<span class="w">  </span><span class="p">.</span><span class="n">fromServer</span><span class="p">(</span>
+<span class="w">    </span><span class="n">server</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">mcpServer</span><span class="p">,</span>
+<span class="w">    </span><span class="n">endpointUrl</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"https://mcp.example.com/mcp"</span><span class="p">,</span>
+<span class="w">    </span><span class="n">extensionsInfo</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span><span class="nc">Map</span><span class="p">(</span><span class="n">eventsInfo</span><span class="p">.</span><span class="n">toExtensionEntry</span><span class="p">)),</span>
+<span class="w">    </span><span class="n">repository</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Some</span><span class="p">(</span>
+<span class="w">      </span><span class="nc">Repository</span><span class="p">(</span>
+<span class="w">        </span><span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"https://github.com/example/orders-mcp"</span><span class="p">,</span>
+<span class="w">        </span><span class="n">source</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"github"</span>
+<span class="w">      </span><span class="p">)</span>
+<span class="w">    </span><span class="p">)</span>
+<span class="w">  </span><span class="p">)</span>
+<span class="w">  </span><span class="p">.</span><span class="n">fold</span><span class="p">(</span><span class="n">err</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="nc">IllegalStateException</span><span class="p">(</span><span class="n">err</span><span class="p">),</span><span class="w"> </span><span class="n">identity</span><span class="p">)</span>
+</code></pre></div>
+
+<div class="codehilite"><pre><span></span><code><span class="n">println</span><span class="p">(</span><span class="s">s"schema:  </span><span class="si">${</span><span class="n">card</span><span class="p">.</span><span class="n">schema</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// schema:  https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"name:    </span><span class="si">${</span><span class="n">card</span><span class="p">.</span><span class="n">name</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// name:    com.example/orders</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"remotes: </span><span class="si">${</span><span class="n">card</span><span class="p">.</span><span class="n">remotes</span><span class="p">.</span><span class="n">map</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">map</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">url</span><span class="p">)).</span><span class="n">getOrElse</span><span class="p">(</span><span class="nc">Nil</span><span class="p">)</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// remotes: List(https://mcp.example.com/mcp)</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"jwk kid: </span><span class="si">${</span><span class="n">webhookJwk</span><span class="p">(</span><span class="s">"kid"</span><span class="p">).</span><span class="n">flatMap</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">asString</span><span class="p">).</span><span class="n">getOrElse</span><span class="p">(</span><span class="s">""</span><span class="p">)</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// jwk kid: orders-2026-01</span>
+</code></pre></div>
+
+<p>Every field constraint from the upstream v1 JSON Schema (<code>ServerName</code>, <code>ServerVersion</code>, <code>ServerDescription</code>, <code>ServerTitle</code>, <code>RemoteUrl</code>, <code>ExtensionKey</code>, and the required <code>$schema</code> URL) is enforced by Iron refinement types at compile time or decode time.</p>
+<p>To verify at test or startup time that a static card matches runtime <code>server/discover</code>, run <code>ServerCardBuilder.checkConsistency(card, discoverResult)</code> (empty list means consistent).</p>
+<hr />
+<h2 id="2-serving-the-card-and-ai-catalog-servercardroutes">2. Serving the Card and AI Catalog (<code>ServerCardRoutes</code>)</h2>
+<p>Mount <code>ServerCardRoutes.routes</code> alongside <code>McpHttp.routes</code>. By default it serves <code>GET</code>/<code>HEAD</code> at <code>/mcp/server-card</code> (or derive the path from any endpoint with <code>ServerCardRoutes.Config.forMcpPath</code>), negotiates <code>application/mcp-server-card+json</code> and <code>application/json</code>, computes a deterministic SHA-256 <code>ETag</code> with RFC 9110 <code>If-None-Match</code> (<code>304 Not Modified</code>), sets <code>Cache-Control: public, max-age=3600</code>, and enables CORS headers (<code>OPTIONS</code> returns <code>204</code>).</p>
+<p>For runtime key rotation, use <code>ServerCardRoutes.dynamicRoutes(loadCard: F[ServerCard])</code>.</p>
+<p>To advertise one or more Server Cards at the domain level (<code>/.well-known/ai-catalog.json</code>), construct an <code>AiCatalog</code> with <code>AirUrn.fromServerName</code> and mount <code>ServerCardRoutes.aiCatalogRoutes</code>:</p>
+<div class="codehilite"><pre><span></span><code><span class="kd">val</span><span class="w"> </span><span class="n">airUrn</span><span class="p">:</span><span class="w"> </span><span class="nc">AirUrn</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">AirUrn</span>
+<span class="w">  </span><span class="p">.</span><span class="n">fromServerName</span><span class="p">(</span><span class="n">card</span><span class="p">.</span><span class="n">name</span><span class="p">)</span>
+<span class="w">  </span><span class="p">.</span><span class="n">fold</span><span class="p">(</span><span class="n">err</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="nc">IllegalStateException</span><span class="p">(</span><span class="n">err</span><span class="p">),</span><span class="w"> </span><span class="n">identity</span><span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">catalog</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">AiCatalog</span><span class="p">(</span>
+<span class="w">  </span><span class="n">entries</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">List</span><span class="p">(</span>
+<span class="w">    </span><span class="nc">AiCatalogEntry</span><span class="p">.</span><span class="n">serverCardUrl</span><span class="p">(</span>
+<span class="w">      </span><span class="n">identifier</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">airUrn</span><span class="p">,</span>
+<span class="w">      </span><span class="n">url</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"https://mcp.example.com/mcp/server-card"</span>
+<span class="w">    </span><span class="p">)</span>
+<span class="w">  </span><span class="p">)</span>
+<span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">cardConfig</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ServerCardRoutes</span><span class="p">.</span><span class="nc">Config</span><span class="p">.</span><span class="n">forMcpPath</span><span class="p">(</span><span class="s">"/mcp"</span><span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">allRoutes</span><span class="p">:</span><span class="w"> </span><span class="nc">HttpRoutes</span><span class="p">[</span><span class="nc">IO</span><span class="p">]</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="nc">McpHttp</span><span class="p">.</span><span class="n">routes</span><span class="p">(</span><span class="n">mcpServer</span><span class="p">)</span><span class="w"> </span><span class="o">&lt;+&gt;</span>
+<span class="w">    </span><span class="nc">ServerCardRoutes</span><span class="p">.</span><span class="n">routes</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">card</span><span class="p">,</span><span class="w"> </span><span class="n">cardConfig</span><span class="p">)</span><span class="w"> </span><span class="o">&lt;+&gt;</span>
+<span class="w">    </span><span class="nc">ServerCardRoutes</span><span class="p">.</span><span class="n">aiCatalogRoutes</span><span class="p">[</span><span class="nc">IO</span><span class="p">](</span><span class="n">catalog</span><span class="p">)</span>
+</code></pre></div>
+
+<div class="codehilite"><pre><span></span><code><span class="n">println</span><span class="p">(</span><span class="s">s"airUrn:   </span><span class="si">$</span><span class="n">airUrn</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// airUrn:   urn:air:example.com:mcp:orders</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"cardPath: </span><span class="si">${</span><span class="n">cardConfig</span><span class="p">.</span><span class="n">path</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// cardPath: /mcp/server-card</span>
+</code></pre></div>
+
+<hr />
+<h2 id="3-discovering-and-verifying-cards-servercardclient">3. Discovering and Verifying Cards (<code>ServerCardClient</code>)</h2>
+<p><code>ServerCardClient</code> fetches Server Cards and AI Catalogs over any http4s <code>Client[F]</code>. It enforces HTTPS by default (loopback <code>http://</code> is allowed for local development), refuses <code>3xx</code> redirects, bounds response bodies (<code>maxBodyBytes</code>, 256 KiB default), checks <code>Content-Type</code>, and supports conditional <code>If-None-Match</code> revalidation.</p>
+<p>Security-sensitive <code>Remote.extensionsInfo</code> entries (such as webhook signing keys and egress IP ranges) must only be trusted when the card was fetched from the exact same HTTPS origin as the remote endpoint. <code>ServerCardClient.trustedExtensionsInfo</code> (and <code>isSameOriginHttps</code>) enforces that check:</p>
+<div class="codehilite"><pre><span></span><code><span class="kd">val</span><span class="w"> </span><span class="n">httpClient</span><span class="p">:</span><span class="w"> </span><span class="nc">Client</span><span class="p">[</span><span class="nc">IO</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">Client</span><span class="p">.</span><span class="n">fromHttpApp</span><span class="p">(</span><span class="n">allRoutes</span><span class="p">.</span><span class="n">orNotFound</span><span class="p">)</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">endpointUri</span><span class="w">            </span><span class="o">=</span><span class="w"> </span><span class="n">uri</span><span class="s">"https://mcp.example.com/mcp"</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">firstFetch</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ServerCardClient</span>
+<span class="w">  </span><span class="p">.</span><span class="n">fetchFromEndpoint</span><span class="p">(</span><span class="n">httpClient</span><span class="p">,</span><span class="w"> </span><span class="n">endpointUri</span><span class="p">)</span>
+<span class="w">  </span><span class="p">.</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="p">(</span><span class="n">fetchedCard</span><span class="p">,</span><span class="w"> </span><span class="n">etag</span><span class="p">,</span><span class="w"> </span><span class="n">sourceUri</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">firstFetch</span><span class="w"> </span><span class="k">match</span>
+<span class="w">  </span><span class="k">case</span><span class="w"> </span><span class="nc">ServerCardFetchResult</span><span class="p">.</span><span class="nc">Card</span><span class="p">(</span><span class="n">c</span><span class="p">,</span><span class="w"> </span><span class="n">tag</span><span class="p">,</span><span class="w"> </span><span class="n">_</span><span class="p">,</span><span class="w"> </span><span class="n">src</span><span class="p">)</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="p">(</span><span class="n">c</span><span class="p">,</span><span class="w"> </span><span class="n">tag</span><span class="p">,</span><span class="w"> </span><span class="n">src</span><span class="p">)</span>
+<span class="w">  </span><span class="k">case</span><span class="w"> </span><span class="n">other</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="k">throw</span><span class="w"> </span><span class="k">new</span><span class="w"> </span><span class="nc">IllegalStateException</span><span class="p">(</span><span class="s">s"unexpected result: </span><span class="si">$</span><span class="n">other</span><span class="s">"</span><span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">revalidated</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ServerCardClient</span>
+<span class="w">  </span><span class="p">.</span><span class="n">fetchFromEndpoint</span><span class="p">(</span><span class="n">httpClient</span><span class="p">,</span><span class="w"> </span><span class="n">endpointUri</span><span class="p">,</span><span class="w"> </span><span class="n">ifNoneMatch</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">etag</span><span class="p">)</span>
+<span class="w">  </span><span class="p">.</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">fetchedCatalog</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ServerCardClient</span>
+<span class="w">  </span><span class="p">.</span><span class="n">fetchCatalog</span><span class="p">(</span><span class="n">httpClient</span><span class="p">,</span><span class="w"> </span><span class="n">uri</span><span class="s">"https://mcp.example.com/.well-known/ai-catalog.json"</span><span class="p">)</span>
+<span class="w">  </span><span class="p">.</span><span class="n">unsafeRunSync</span><span class="p">()</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">remote</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">fetchedCard</span><span class="p">.</span><span class="n">remotes</span><span class="p">.</span><span class="n">toList</span><span class="p">.</span><span class="n">flatten</span><span class="p">.</span><span class="n">head</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">sameOriginInfo</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nc">ServerCardClient</span><span class="p">.</span><span class="n">trustedExtensionsInfo</span><span class="p">(</span><span class="n">sourceUri</span><span class="p">,</span><span class="w"> </span><span class="n">remote</span><span class="p">)</span>
+<span class="kd">val</span><span class="w"> </span><span class="n">crossOriginInfo</span><span class="w"> </span><span class="o">=</span>
+<span class="w">  </span><span class="nc">ServerCardClient</span><span class="p">.</span><span class="n">trustedExtensionsInfo</span><span class="p">(</span><span class="n">uri</span><span class="s">"https://registry.other.example/card"</span><span class="p">,</span><span class="w"> </span><span class="n">remote</span><span class="p">)</span>
+
+<span class="kd">val</span><span class="w"> </span><span class="n">decodedEventsInfo</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">remote</span><span class="p">.</span><span class="n">eventsInfo</span><span class="p">.</span><span class="n">fold</span><span class="p">(</span><span class="n">e</span><span class="w"> </span><span class="o">=&gt;</span><span class="w"> </span><span class="k">throw</span><span class="w"> </span><span class="n">e</span><span class="p">,</span><span class="w"> </span><span class="n">identity</span><span class="p">)</span>
+</code></pre></div>
+
+<div class="codehilite"><pre><span></span><code><span class="n">println</span><span class="p">(</span><span class="s">s"fetched:         </span><span class="si">${</span><span class="n">fetchedCard</span><span class="p">.</span><span class="n">name</span><span class="si">}</span><span class="s"> v</span><span class="si">${</span><span class="n">fetchedCard</span><span class="p">.</span><span class="n">version</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// fetched:         com.example/orders v1.2.0</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"revalidated:     </span><span class="si">${</span><span class="n">revalidated</span><span class="p">.</span><span class="k">isInstanceOf</span><span class="p">[</span><span class="nc">ServerCardFetchResult</span><span class="p">.</span><span class="nc">NotModified</span><span class="p">]</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// revalidated:     true</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"catalog entries: </span><span class="si">${</span><span class="n">fetchedCatalog</span><span class="p">.</span><span class="n">serverCardEntries</span><span class="p">.</span><span class="n">size</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// catalog entries: 1</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"same-origin ok:  </span><span class="si">${</span><span class="n">sameOriginInfo</span><span class="p">.</span><span class="n">isDefined</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// same-origin ok:  true</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"cross-origin:    </span><span class="si">${</span><span class="n">crossOriginInfo</span><span class="p">.</span><span class="n">isDefined</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// cross-origin:    false</span>
+<span class="n">println</span><span class="p">(</span><span class="s">s"egress ranges:   </span><span class="si">${</span><span class="n">decodedEventsInfo</span><span class="p">.</span><span class="n">flatMap</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">webhooks</span><span class="p">).</span><span class="n">flatMap</span><span class="p">(</span><span class="n">_</span><span class="p">.</span><span class="n">egressIpRanges</span><span class="p">).</span><span class="n">getOrElse</span><span class="p">(</span><span class="nc">Nil</span><span class="p">)</span><span class="si">}</span><span class="s">"</span><span class="p">)</span>
+<span class="c1">// egress ranges:   List(203.0.113.0/24)</span>
+</code></pre></div>
+
+<p>If a remote URL uses <code>{variable}</code> templates (e.g., <code>https://{tenant}.example.com/mcp</code>), resolve the concrete URI first with <code>remote.resolveUrl(Map("tenant" -&gt; "acme"))</code> and pass it as <code>resolvedRemoteUri</code> to <code>ServerCardClient.trustedExtensionsInfo</code>.</p></main>
+  </div>
+</body>
+</html>
