@@ -12,7 +12,7 @@ class ProvidersSuite extends CatsEffectSuite:
 
   private val meta = RequestMeta(LatestProtocolVersion, ClientCapabilities.none)
 
-  /** Serves one URI; any other is -32002, or `otherError` when given. */
+  /** Serves one URI; any other is not found, or `otherError` when given. */
   private def serving(uri: String, ttl: Long, scope: CacheScope, otherError: Option[Throwable] = None): ResourceProvider[IO] =
     new ResourceProvider[IO]:
       def list(params: ListResourcesParams) =
@@ -60,9 +60,19 @@ class ProvidersSuite extends CatsEffectSuite:
       assertEquals((first, second), ("a://1", "b://2"))
       none match
         case Left(McpException(error)) => assertEquals(error.code, ErrorCode.ResourceNotFound)
-        case other                     => fail(s"not -32002: $other")
+        case other                     => fail(s"expected not found, got $other")
 
-  test("all: an error other than -32002 stops the search"):
+  test("all: a provider that raises the wire's own -32602 for a missing URI is passed over too"):
+    val missing = McpException(JsonRpcError(ErrorCode.InvalidParams, "no such file", Some(io.circe.Json.obj("uri" -> io.circe.Json.fromString("b://2")))))
+    val all     = ResourceProvider.all(serving("a://1", 0L, CacheScope.`private`, Some(missing)), serving("b://2", 0L, CacheScope.`private`))
+    read(all, "b://2").map(assertEquals(_, "b://2"))
+
+  test("all: a -32602 about anything else stops the search"):
+    val invalid = McpException(JsonRpcError(ErrorCode.InvalidParams, "bad cursor"))
+    val all     = ResourceProvider.all(serving("a://1", 0L, CacheScope.`private`, Some(invalid)), serving("b://2", 0L, CacheScope.`private`))
+    read(all, "b://2").attempt.map(r => assertEquals(r.left.map(_.getMessage), Left("bad cursor")))
+
+  test("all: an error other than not found stops the search"):
     val all = ResourceProvider.all(serving("a://1", 0L, CacheScope.`private`, Some(RuntimeException("disk on fire"))), serving("b://2", 0L, CacheScope.`private`))
     read(all, "b://2").attempt.map(r => assertEquals(r.left.map(_.getMessage), Left("disk on fire")))
 

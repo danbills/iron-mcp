@@ -213,7 +213,7 @@ object McpServer:
       )
 
 /** Raised by a provider to answer with a specific JSON-RPC error, such as
-  * `-32002` for a resource that does not exist. Tools should not raise it: a
+  * [[McpException.resourceNotFound]]. Tools should not raise it: a
   * tool's failure is an `isError` result the model can read.
   */
 final case class McpException(error: JsonRpcError) extends RuntimeException(error.message: String)
@@ -225,6 +225,7 @@ object McpException:
   def unknownTool(name: String): McpException =
     McpException(JsonRpcError(ErrorCode.InvalidParams, s"Unknown tool: $name".assumeNonEmpty))
 
+  /** For a `ResourceProvider` asked for a URI it does not have. The client is told `-32602`, with the URI. */
   def resourceNotFound(uri: String): McpException =
     McpException(JsonRpcError(ErrorCode.ResourceNotFound, "resource not found", Some(io.circe.Json.obj("uri" -> io.circe.Json.fromString(uri)))))
 

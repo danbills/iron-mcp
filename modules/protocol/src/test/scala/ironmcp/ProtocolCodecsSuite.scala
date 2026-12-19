@@ -392,6 +392,14 @@ class ProtocolCodecsSuite extends FunSuite:
       Some(ClientCapabilityNeeded.ElicitationUrl)
     )
 
+  test("isResourceNotFound: -32602 naming a uri (SEP-2164) or the older -32002, and nothing else"):
+    def error(raw: String) = io.circe.parser.decode[JsonRpcError](raw).fold(e => fail("not an error", e), identity)
+    assert(error("""{"code":-32602,"message":"Resource not found","data":{"uri":"file:///nope"}}""").isResourceNotFound)
+    assert(error("""{"code":-32002,"message":"Resource not found"}""").isResourceNotFound)
+    assert(!error("""{"code":-32602,"message":"bad cursor"}""").isResourceNotFound)
+    assert(!error("""{"code":-32602,"message":"bad cursor","data":{"cursor":"x"}}""").isResourceNotFound)
+    assert(!error("""{"code":-32603,"message":"internal error","data":{"uri":"file:///nope"}}""").isResourceNotFound)
+
   test("SEP-3415 general-purpose error codes round-trip via fromInt and JSON"):
     val codes = List(
       ErrorCode.NotFound              -> -32023,

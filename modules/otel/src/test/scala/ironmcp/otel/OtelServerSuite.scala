@@ -229,8 +229,8 @@ class OtelServerSuite extends CatsEffectSuite:
       hooked <- seen.get
     yield
       reply match
-        case Some(JsonRpcMessage.Failure(_, error)) => assertEquals(error.code, ErrorCode.ResourceNotFound)
-        case other                                 => fail(s"expected a -32002 reply, got $other")
+        case Some(JsonRpcMessage.Failure(_, error)) => assertEquals((error.code, error.isResourceNotFound), (ErrorCode.InvalidParams, true))
+        case other                                 => fail(s"expected a -32602 reply, got $other")
       assertEquals(hooked, Nil)
 
   private def setupHandler(

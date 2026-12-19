@@ -54,8 +54,12 @@ enum ErrorCode(val code: Int):
   case InvalidParams  extends ErrorCode(-32602)
   case InternalError  extends ErrorCode(-32603)
 
+  /** A missing resource, in revisions before 2026-07-28. A 2026-07-28 server answers `-32602` (SEP-2164); clients
+    * still accept this one. [[JsonRpcError.isResourceNotFound]] recognises both.
+    */
+  case ResourceNotFound extends ErrorCode(-32002)
+
   // MCP, revision 2026-07-28
-  case ResourceNotFound                extends ErrorCode(-32002)
   case HeaderMismatch                  extends ErrorCode(-32020)
   case MissingRequiredClientCapability extends ErrorCode(-32021)
   case UnsupportedProtocolVersion      extends ErrorCode(-32022)
@@ -105,7 +109,14 @@ final case class JsonRpcError(
     code: ErrorCode,
     message: NonEmptyString,
     data: Option[Json] = None
-)
+):
+  /** Whether this says a resource does not exist: `-32602` naming the `uri` in its data, as 2026-07-28 has it, or
+    * the `-32002` of earlier revisions. Any other `-32602` is a mistake in the request.
+    */
+  def isResourceNotFound: Boolean = code match
+    case ErrorCode.ResourceNotFound => true
+    case ErrorCode.InvalidParams    => data.exists(_.hcursor.get[String]("uri").isRight)
+    case _                          => false
 
 object JsonRpcError:
   given Encoder[JsonRpcError] = error =>

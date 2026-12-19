@@ -35,7 +35,7 @@ object ResourceProvider:
 
   /** Several providers as one: their resources and templates listed together,
     * and a read tried on each in turn until one knows the URI (any answer but
-    * `-32002`). A result is cached as briefly, and as privately, as the
+    * "resource not found"). A result is cached as briefly, and as privately, as the
     * strictest of its parts. Lists are not paginated across providers.
     */
   def all[F[_]](first: ResourceProvider[F], rest: ResourceProvider[F]*)(using F: MonadThrow[F]): ResourceProvider[F] =
@@ -57,7 +57,7 @@ object ResourceProvider:
 
       def read(params: ReadResourceParams): F[ReadResourceResult | InputRequiredResult] =
         providers.tail.foldLeft(providers.head.read(params)) { (attempt, next) =>
-          attempt.recoverWith { case McpException(error) if error.code == ErrorCode.ResourceNotFound => next.read(params) }
+          attempt.recoverWith { case McpException(error) if error.isResourceNotFound => next.read(params) }
         }
 
   private def shortest(ttls: List[CacheTtlMs]): CacheTtlMs = ttls.minBy(t => t: Long)

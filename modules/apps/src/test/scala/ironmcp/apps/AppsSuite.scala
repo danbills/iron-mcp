@@ -68,9 +68,9 @@ class AppsSuite extends CatsEffectSuite:
             case other => fail(s"unexpected $other")
         case other => fail(s"unexpected $other")
 
-  test("an unknown ui:// URI is -32002"):
+  test("an unknown ui:// URI is -32602"):
     client.flatMap(_.readResource("ui://demo/missing.html")).attempt.map {
-      case Left(McpClientError.Rpc(error)) => assertEquals(error.code.code, -32002)
+      case Left(McpClientError.Rpc(error)) => assertEquals(error.code.code, -32602)
       case other                           => fail(s"unexpected $other")
     }
 
@@ -150,7 +150,7 @@ a::after { content: "<\/style>$1"; } /* <\/STYLE> */
       assertEquals(listed.cacheScope, CacheScope.`private`)
       assert(ui.isInstanceOf[ReadResourceResult] && video.isInstanceOf[ReadResourceResult])
       missing match
-        case Left(McpClientError.Rpc(error)) => assertEquals(error.code.code, -32002)
+        case Left(McpClientError.Rpc(error)) => assertEquals(error.code.code, -32602)
         case other                           => fail(s"unexpected $other")
 
   test("Visibility, UiToolMeta, UiCsp, UiResourceMeta codecs and defaults, and UiHtml fallback"):

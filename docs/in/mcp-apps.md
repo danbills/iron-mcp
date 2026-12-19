@@ -42,7 +42,7 @@ The model reads the text block. The View gets `structuredContent`, which is deri
 
 ## Serving the View
 
-`UiResources` serves self-contained HTML documents. It lists and reads them as `text/html;profile=mcp-app`, together with their `_meta.ui` (CSP, `prefersBorder`). Any other URI gets `-32002`.
+`UiResources` serves self-contained HTML documents. It lists and reads them as `text/html;profile=mcp-app`, together with their `_meta.ui` (CSP, `prefersBorder`). Any other URI gets `-32602`, resource not found.
 
 ```scala mdoc:silent
 val thermo = McpServer[IO](

@@ -91,7 +91,7 @@ class ClientSuite extends CatsEffectSuite:
       case other             => fail(s"unexpected $other")
     }
 
-  test("resources: list, templates, read, and -32002 raised as an Rpc error"):
+  test("resources: list, templates, read, and a missing one raised as an Rpc error"):
     for
       c         <- client()
       listed    <- c.allResources
@@ -105,7 +105,7 @@ class ClientSuite extends CatsEffectSuite:
         case r: ReadResourceResult => assertEquals(r.contents, List(ResourceContents.Text("file:///a.md", "# A")))
         case other                 => fail(s"unexpected $other")
       missing match
-        case Left(McpClientError.Rpc(error)) => assertEquals(error.code, ErrorCode.ResourceNotFound)
+        case Left(McpClientError.Rpc(error)) => assertEquals((error.code, error.isResourceNotFound), (ErrorCode.InvalidParams, true))
         case other                           => fail(s"unexpected $other")
 
   test("prompts: list and get with arguments"):

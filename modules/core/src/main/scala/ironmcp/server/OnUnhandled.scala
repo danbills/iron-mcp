@@ -43,11 +43,15 @@ object OnUnhandled:
 
   /** The reply a recovering handler sends for `error`: the [[McpException]]'s
     * error, or `-32603` with no detail. A notification gets none.
+    *
+    * Providers raise [[ErrorCode.ResourceNotFound]] for a missing resource, so that it stays distinct from a bad
+    * request inside the server; on the wire it is `-32602`, as 2026-07-28 requires (SEP-2164).
     */
   def reply(message: JsonRpcMessage, error: Throwable): Option[JsonRpcMessage] =
     val rpc = error match
-      case McpException(rpc) => rpc
-      case _                 => JsonRpcError(ErrorCode.InternalError, "internal error")
+      case McpException(rpc) if rpc.code == ErrorCode.ResourceNotFound => rpc.copy(code = ErrorCode.InvalidParams)
+      case McpException(rpc)                                           => rpc
+      case _                                                           => JsonRpcError(ErrorCode.InternalError, "internal error")
     message match
       case JsonRpcMessage.Request(id, _, _) => Some(JsonRpcMessage.Failure(Some(id), rpc))
       case _                                => None

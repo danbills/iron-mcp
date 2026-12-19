@@ -48,7 +48,7 @@ class ServerPartsSuite extends CatsEffectSuite:
     assertEquals(OnUnhandled.reply(JsonRpcMessage.Notification("x", None), RuntimeException("e")), None)
     assertEquals(
       OnUnhandled.reply(JsonRpcMessage.Request(RequestId.Num(1), "x", None), McpException.resourceNotFound("a://b")),
-      Some(JsonRpcMessage.Failure(Some(RequestId.Num(1)), McpException.resourceNotFound("a://b").error))
+      Some(JsonRpcMessage.Failure(Some(RequestId.Num(1)), McpException.resourceNotFound("a://b").error.copy(code = ErrorCode.InvalidParams)))
     )
 
   test("a ServerHandler that only answers handle gets the emitting variants by default"):

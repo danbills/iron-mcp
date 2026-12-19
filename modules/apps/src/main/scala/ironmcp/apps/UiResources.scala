@@ -19,7 +19,7 @@ final case class UiResource(
 )
 
 /** A [[ResourceProvider]] serving Views. Each is listed and read with the
-  * Apps media type and its `_meta.ui`; any other URI is `-32002`.
+  * Apps media type and its `_meta.ui`; any other URI is not found (`-32602`).
   *
   * Views are the same for every caller, so results are publicly cacheable.
   */

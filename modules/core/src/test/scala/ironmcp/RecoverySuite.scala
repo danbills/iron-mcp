@@ -26,10 +26,10 @@ class RecoverySuite extends CatsEffectSuite:
       .flatMap(reply => IO.fromOption(reply)(AssertionError("no reply")))
       .flatMap(reply => IO.fromEither(parser.parse(Wire.encode(reply))))
 
-  test("McpException becomes its own error: -32002 for a missing resource"):
+  test("McpException becomes its own error: -32602 with the URI for a missing resource (SEP-2164)"):
     send(s"""{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"file:///nope","_meta":$meta}}""").map { json =>
       assertEquals(json.hcursor.get[Int]("id"), Right(7))
-      assertEquals(json.hcursor.downField("error").get[Int]("code"), Right(-32002))
+      assertEquals(json.hcursor.downField("error").get[Int]("code"), Right(-32602))
       assertEquals(json.hcursor.downField("error").downField("data").get[String]("uri"), Right("file:///nope"))
     }
 
@@ -56,4 +56,4 @@ class RecoverySuite extends CatsEffectSuite:
     yield
       assertEquals(calls, List("resources/list" -> "db password is hunter2"))
       assert(listReply.exists { case JsonRpcMessage.Failure(_, e) => e.code == ErrorCode.InternalError; case _ => false })
-      assert(readReply.exists { case JsonRpcMessage.Failure(_, e) => e.code == ErrorCode.ResourceNotFound; case _ => false })
+      assert(readReply.exists { case JsonRpcMessage.Failure(_, e) => e.isResourceNotFound && e.code == ErrorCode.InvalidParams; case _ => false })
