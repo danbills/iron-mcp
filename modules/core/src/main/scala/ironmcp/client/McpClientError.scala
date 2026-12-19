@@ -27,6 +27,12 @@ object McpClientError:
   /** The server sent something that is not the answer the protocol promises. */
   final case class Malformed(reason: String) extends McpClientError(s"malformed response: $reason")
 
+  /** A response, or one event of a response stream, was larger than the
+    * client's cap (`what` says which, `limit` is the cap in bytes). The rest
+    * was not read.
+    */
+  final case class TooLarge(what: String, limit: Long) extends McpClientError(s"$what exceeds the $limit-byte limit")
+
   /** Still `input_required` after the allowed number of rounds. */
   final case class RetryBudgetExhausted(rounds: Int) extends McpClientError(s"still input_required after $rounds rounds")
 

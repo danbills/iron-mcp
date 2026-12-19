@@ -840,6 +840,7 @@ class EventsClientSuite extends CatsEffectSuite:
       assertEquals(oDefault, List("fiber-cancelled"))
       assertEquals(oNotify, List("fiber-cancelled", "notify:notifications/cancelled"))
       assert(!EventsClient.isRetryable(McpClientError.Rpc(JsonRpcError(ErrorCode.HeaderMismatch, "stale"))))
+      assert(!EventsClient.isRetryable(McpClientError.TooLarge("an event", 16L)))
       assertEquals(tries, 1)
       res match
         case Left(McpClientError.Rpc(err)) => assertEquals(err.code, ErrorCode.HeaderMismatch)
