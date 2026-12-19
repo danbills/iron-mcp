@@ -1,0 +1,138 @@
+# Build and test every platform iron-mcp targets: the JVM, Scala Native and Scala.js, plus the coreJVM coverage
+# gate and the end-to-end suite (it/). The commands are the ones AGENTS.md lists; `Test/testFull`, never `test`,
+# because sbt 2's `test` is incremental.
+#
+# Hardening: read-only token, no credentials left in .git, every action pinned to a full commit SHA (Dependabot
+# keeps the pins current; see .github/dependabot.yml), and a timeout on every job.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  JAVA_VERSION: "21"
+  SBT_OPTS: -Xmx4g -Xss4m
+
+jobs:
+  jvm:
+    name: JVM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # sbt-dynver reads the version from tags
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: sbt
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
+      - name: Test (JVM modules)
+        run: >-
+          sbt -batch
+          "protocolJVM/Test/testFull; coreJVM/Test/testFull; http/Test/testFull; otel/Test/testFull;
+          auth/Test/testFull; otelAuth/Test/testFull; eventlogJVM/Test/testFull; tasksJVM/Test/testFull;
+          eventsJVM/Test/testFull; eventsHttp/Test/testFull; skillsJVM/Test/testFull; serverCard/Test/testFull;
+          appsJVM/Test/testFull; weather/Test/testFull; nasa/Test/testFull"
+      - name: Compile the runnable servers
+        run: sbt -batch "demoJVM/compile; fixtureJVM/compile; appsProbe/compile"
+      - name: Verify the guides (mdoc)
+        run: sbt -batch "docs/run"
+
+  coverage:
+    name: Core coverage (100%)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: sbt
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
+      - name: Statement and branch coverage of iron-mcp-core
+        run: scripts/coverage.sh
+
+  native:
+    name: Scala Native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: sbt
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
+      - name: Toolchain
+        run: clang --version
+      - name: Test (Native modules)
+        run: >-
+          sbt -batch
+          "protocolNative/Test/testFull; coreNative/Test/testFull; eventlogNative/Test/testFull;
+          tasksNative/Test/testFull; eventsNative/Test/testFull; skillsNative/Test/testFull;
+          appsNative/Test/testFull"
+      - name: Link the demo and fixture binaries
+        run: sbt -batch "demoNative/nativeLink; fixtureNative/nativeLink"
+
+  js:
+    name: Scala.js
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: sbt
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+      - name: Test (Scala.js modules)
+        run: sbt -batch "protocolJS/Test/testFull; appsView/Test/testFull"
+      - name: Link the apps probe View
+        run: sbt -batch "appsProbeView/fullLinkJS"
+
+  e2e:
+    name: End to end (MCP Inspector CLI)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: sbt
+      - uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - name: Native and JVM fixture against the pinned Inspector CLI
+        run: scripts/it.sh

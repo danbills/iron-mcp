@@ -491,3 +491,16 @@ class ProtocolCodecsSuite extends FunSuite:
     roundTrip(rootsPresent)
     assertEquals(rootsPresent.asJson.hcursor.downField("_meta").downField("example.com/trace").as[String], Right("abc-123"))
     assert(decode[ListRootsResult]("""{"roots":[],"_meta":{"/leading":1}}""").isLeft)
+
+  // Found by JsonRpcPropertySuite: circe's Decoder[Long] also reads a numeric string, so `"9"` came back as `9`.
+  test("a request id that is a string of digits stays a string, and a number stays a number"):
+    assertEquals(decode[RequestId]("\"9\""), Right(RequestId.Text("9")))
+    assertEquals(decode[RequestId]("\"-12\""), Right(RequestId.Text("-12")))
+    assertEquals(decode[RequestId]("9"), Right(RequestId.Num(9L)))
+    assertEquals(
+      decode[JsonRpcMessage]("""{"jsonrpc":"2.0","id":"1","method":"ping"}"""),
+      Right(JsonRpcMessage.Request(RequestId.Text("1"), "ping", None))
+    )
+    assertEquals((RequestId.Text("1"): RequestId).asJson, Json.fromString("1"))
+    assertEquals(decode[ProgressToken]("\"7\""), Right(ProgressToken.Text("7")))
+    assertEquals(decode[ProgressToken]("7"), Right(ProgressToken.Num(7L)))

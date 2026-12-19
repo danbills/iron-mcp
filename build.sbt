@@ -8,6 +8,7 @@ val http4sVersion     = "0.23.37"
 val otel4sVersion     = "1.1.0"
 val munitVersion      = "1.3.5"
 val munitCeVersion    = "2.2.0"
+val munitScalacheckVersion = "1.3.1" // property tests (scalacheck 1.20) on JVM, Native and JS
 val fs2Version        = "3.13.0"
 val log4catsVersion   = "2.8.0"   // what http4s 0.23.37 depends on
 
@@ -85,14 +86,15 @@ lazy val protocol = crossProject(JVMPlatform, NativePlatform, JSPlatform)
       "io.github.iltotore" %% "iron-circe"   % ironVersion,
       "io.circe"           %% "circe-core"   % circeVersion,
       "io.circe"           %% "circe-parser" % circeVersion,
-      "org.scalameta"      %% "munit"        % munitVersion % Test
+      "org.scalameta"      %% "munit"        % munitVersion % Test,
+      "org.scalameta"      %% "munit-scalacheck" % munitScalacheckVersion % Test
     )
   )
 
 lazy val core = crossProject(JVMPlatform, NativePlatform)
   .crossType(CrossType.Pure)
   .in(file("modules/core"))
-  .dependsOn(protocol)
+  .dependsOn(protocol % "compile->compile;test->test") // test->test: the property suites share WireGen
   .settings(
     name        := "iron-mcp-core",
     description := "A Model Context Protocol server for Scala 3 — protocol revision 2026-07-28, " +
@@ -101,7 +103,8 @@ lazy val core = crossProject(JVMPlatform, NativePlatform)
       "org.typelevel"      %% "cats-effect"       % catsEffectVersion,
       "co.fs2"             %% "fs2-io"            % fs2Version,
       "org.scalameta"      %% "munit"             % munitVersion   % Test,
-      "org.typelevel"      %% "munit-cats-effect" % munitCeVersion % Test
+      "org.typelevel"      %% "munit-cats-effect" % munitCeVersion % Test,
+      "org.scalameta"      %% "munit-scalacheck"  % munitScalacheckVersion % Test
     )
   )
   .jvmSettings(

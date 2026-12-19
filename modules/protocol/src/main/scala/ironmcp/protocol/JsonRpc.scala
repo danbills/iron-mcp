@@ -32,15 +32,18 @@ object RequestId:
     case RequestId.Num(v)  => Json.fromLong(v)
     case RequestId.Text(v) => Json.fromString(v)
 
+  /** Dispatches on the JSON type, not on what parses: circe's `Decoder[Long]` also accepts a numeric string, so
+    * trying `Long` first read the id `"9"` as `9`, and the response went back with an id the client never sent.
+    */
   given Decoder[RequestId] = Decoder.instance { cursor =>
-    cursor.as[Long].map(RequestId.Num.apply).orElse {
+    if cursor.value.isNumber then cursor.as[Long].map(RequestId.Num.apply)
+    else
       cursor.as[String].flatMap { raw =>
         raw.refineEither[Not[Empty]] match {
           case Right(text) => Right(RequestId.Text(text))
           case Left(why)   => Left(DecodingFailure(why, cursor.history))
         }
       }
-    }
   }
 
 /** Error codes: the five JSON-RPC standards plus the MCP-specific ones. */
