@@ -4,8 +4,6 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
 
 ## [Unreleased]
 
-## [0.15.1] — 2026-12-19
-
 ### Fixed
 
 - **`iron-mcp-core`**: Reading a resource that does not exist answers `-32602` (Invalid Params) with the URI in `data`, as revision 2026-07-28 requires (SEP-2164), instead of the `-32002` of earlier revisions. This covers every server that wraps `McpServer` (tasks, events, skills, OpenTelemetry) and Views served by `UiResources`. Providers need no change: they still raise `McpException.resourceNotFound`, and `ResourceProvider.all` still tries the next provider. **If your client compares the code with `ErrorCode.ResourceNotFound`, use `error.isResourceNotFound` instead.**

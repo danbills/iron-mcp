@@ -7,7 +7,7 @@ Start with a greeting that knows how many times it can say hello. The host gets 
 For a JVM sbt project:
 
 ```scala
-libraryDependencies += "io.github.danbills" %% "iron-mcp-core" % "0.15.1"
+libraryDependencies += "io.github.danbills" %% "iron-mcp-core" % "0.15.0"
 ```
 
 ## Run the demo from a checkout
