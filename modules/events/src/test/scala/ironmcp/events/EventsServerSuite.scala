@@ -309,8 +309,11 @@ class EventsServerSuite extends CatsEffectSuite:
 
       // Full stream lifecycle with requested heartbeatMs = 5 (clamped up to minHeartbeatMs = 20)
       sink: NotificationSink[IO] = n =>
-        notifs.update(_ :+ n) *>
-          (if (n.method: String) == (EventsMethod.Heartbeat: String) then hbSeen.complete(()).void else IO.unit)
+        notifs.updateAndGet(_ :+ n).flatMap { seen =>
+          // A slow start can emit heartbeats before the first event: only one after it lets the stream go on.
+          val afterEvent = seen.exists(m => (m.method: String) == (EventsMethod.Event: String))
+          if afterEvent && (n.method: String) == (EventsMethod.Heartbeat: String) then hbSeen.complete(()).void else IO.unit
+        }
       streamReq = makeRequest(
                     42L,
                     EventsMethod.Stream,
@@ -332,7 +335,7 @@ class EventsServerSuite extends CatsEffectSuite:
       // Check notification order & shapes
       val methods = emitted.map(_.method: String)
       assertEquals(methods.head, EventsMethod.Active: String)
-      assertEquals(methods(1), EventsMethod.Event: String)
+      assertEquals(methods.drop(1).find(_ != (EventsMethod.Heartbeat: String)), Some(EventsMethod.Event: String))
       assert(methods.contains(EventsMethod.Heartbeat: String))
       assert(methods.count(_ == (EventsMethod.Active: String)) == 2) // initial active + mid-stream gap active
       assert(methods.contains(EventsMethod.Error: String))
@@ -346,7 +349,10 @@ class EventsServerSuite extends CatsEffectSuite:
       assertEquals(active0._meta.subscriptionId, RequestId.Num(42L))
 
       // Heartbeat carries cursor advanced by evt-1 ("1")
-      val hbNotif = emitted.find(n => (n.method: String) == (EventsMethod.Heartbeat: String)).getOrElse(fail("missing hb"))
+      val hbNotif = emitted
+        .dropWhile(n => (n.method: String) != (EventsMethod.Event: String))
+        .find(n => (n.method: String) == (EventsMethod.Heartbeat: String))
+        .getOrElse(fail("missing hb"))
       val hb      = hbNotif.params.getOrElse(fail("hb params")).as[EventsHeartbeatNotificationParams].fold(fail("decode", _), identity)
       assertEquals(hb.cursor, Some("1"))
       assertEquals(hb._meta.subscriptionId, RequestId.Num(42L))
