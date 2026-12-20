@@ -132,15 +132,17 @@ final class OtelServer[F[_]](
       .filter(t => telemetry.knownTools.isEmpty || telemetry.knownTools.contains(t))
       .getOrElse("unknown")
 
-    val metricAttrs = List(
-      Attribute(McpSemantics.Attributes.MethodName, methodStr),
+    // Every distinct value here is a new time series held in memory, so nothing
+    // a client can make up goes in. A refused request may name any method or tool.
+    def metricAttrs(refused: Boolean) = List(
+      Attribute(McpSemantics.Attributes.MethodName, if refused then OtelServer.knownMethod(methodStr) else methodStr),
       Attribute(McpSemantics.Attributes.NetworkTransport, transport),
-      Attribute(McpSemantics.Attributes.ProtocolVersion, version)
+      Attribute(McpSemantics.Attributes.ProtocolVersion, if version == (LatestProtocolVersion: String) then version else "unsupported")
     ) ++ (methodStr match
       case "tools/call" =>
         targetOpt.toList.flatMap(_ =>
           List(
-            Attribute(McpSemantics.Attributes.GenAiToolName, safeToolName),
+            Attribute(McpSemantics.Attributes.GenAiToolName, if refused && telemetry.knownTools.isEmpty then "unknown" else safeToolName),
             Attribute(McpSemantics.Attributes.GenAiOperationName, "execute_tool")
           )
         )
@@ -182,7 +184,7 @@ final class OtelServer[F[_]](
                        _ <- recordToolError
                        _ <- telemetry.metrics.serverOperationDuration.record(
                               durationSec,
-                              metricAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, exName)
+                              metricAttrs(refused = true) :+ Attribute(McpSemantics.Attributes.ErrorType, exName)
                             )
                        res <- if recovering then OnUnhandled.recover(req, hook)(F.raiseError(ex)) else F.raiseError(ex)
                      yield res
@@ -206,20 +208,20 @@ final class OtelServer[F[_]](
                        _ <- recordProtocol
                        _ <- telemetry.metrics.serverOperationDuration.record(
                               durationSec,
-                              metricAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, codeStr)
+                              metricAttrs(refused = true) :+ Attribute(McpSemantics.Attributes.ErrorType, codeStr)
                             )
                      yield Some(JsonRpcMessage.Failure(reqId, rpcError))
 
                    case Right(Some(JsonRpcMessage.Success(reqId, resultJson))) =>
                      for
                        _ <- inspectSuccess(methodStr, targetOpt, resultJson, span)
-                       _ <- telemetry.metrics.serverOperationDuration.record(durationSec, metricAttrs)
+                       _ <- telemetry.metrics.serverOperationDuration.record(durationSec, metricAttrs(refused = false))
                      yield Some(JsonRpcMessage.Success(reqId, resultJson))
 
                    case Right(other) =>
                      for
                        _ <- span.setStatus(StatusCode.Ok)
-                       _ <- telemetry.metrics.serverOperationDuration.record(durationSec, metricAttrs)
+                       _ <- telemetry.metrics.serverOperationDuration.record(durationSec, metricAttrs(refused = false))
                      yield other
       yield reply
     }
@@ -301,6 +303,17 @@ final class OtelServer[F[_]](
     else span.setStatus(StatusCode.Ok)
 
 object OtelServer:
+
+  private val extensionMethods: Set[String] = Set(
+    "tasks/get", "tasks/cancel", "tasks/update",
+    "events/list", "events/poll", "events/stream", "events/subscribe", "events/unsubscribe",
+    "skills/list", "resources/directory/read"
+  )
+
+  /** `method` if the spec or an extension defines it, else `_OTHER`. */
+  private[otel] def knownMethod(method: String): String = Method.parse(method) match
+    case Method.Unknown(raw) if !extensionMethods.contains(raw) => "_OTHER"
+    case _                                                      => method
 
   /** Instruments a [[ServerHandler]], automatically discovering its registered
     * tools for metric cardinality protection when `telemetry.knownTools` is

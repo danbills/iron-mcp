@@ -413,3 +413,32 @@ class OtelServerSuite extends CatsEffectSuite:
         val toolNames = points.flatMap(pt => Option(pt.getAttributes.get(JAttributeKey.stringKey("gen_ai.tool.name")))).toSet
         assertEquals(toolNames, Set("get_forecast", "unknown"))
     }
+
+  test("a client cannot add metric series by making up versions, methods or tools"):
+    setup().flatMap { (server, _, metricReader) =>
+      def meta(version: String) = Json.obj(
+        ReservedMeta.ProtocolVersion    -> Json.fromString(version),
+        ReservedMeta.ClientCapabilities -> Json.obj()
+      )
+      def call(id: Long, method: String, version: String, name: String) =
+        server.handleRecovering(
+          new JsonRpcMessage.Request(
+            RequestId.Num(id),
+            method.refineUnsafe,
+            Some(Json.obj("name" -> Json.fromString(name), "arguments" -> Json.obj(), "_meta" -> meta(version)))
+          )
+        )
+      for
+        _ <- (1 to 20).toList.foldLeft(IO.unit) { (acc, i) =>
+               acc *> call(i.toLong, "tools/call", s"v$i", s"tool-$i") *> call(100L + i, s"made/up-$i", LatestProtocolVersion, "x").void
+             }
+        metrics = metricReader.collectAllMetrics().asScala.toList
+        dur     = findMetric(metrics, McpSemantics.Metrics.ServerOperationDuration).getOrElse(fail("no server duration metric"))
+        points  = dur.getHistogramData.getPoints.asScala.toList
+        values  = (key: String) => points.flatMap(p => Option(p.getAttributes.get(JAttributeKey.stringKey(key)))).toSet
+      yield
+        assertEquals(points.size, 2)
+        assertEquals(values("mcp.protocol.version"), Set("unsupported", LatestProtocolVersion: String))
+        assertEquals(values("mcp.method.name"), Set("tools/call", "_OTHER"))
+        assertEquals(values("gen_ai.tool.name"), Set("unknown"))
+    }
