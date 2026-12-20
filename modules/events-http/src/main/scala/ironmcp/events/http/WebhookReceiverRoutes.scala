@@ -207,8 +207,8 @@ object WebhookReceiverRoutes:
           case Left(status) => F.pure(Response[F](status))
           case Right(headers) =>
             clock.realTime.map(_.toSeconds).flatMap { nowSec =>
-              val drift = math.abs(nowSec - headers.timestampSec)
-              if drift > config.toleranceSec then F.pure(Response[F](Status.Unauthorized))
+              val drift = (BigInt(nowSec) - BigInt(headers.timestampSec)).abs
+              if drift > BigInt(config.toleranceSec) then F.pure(Response[F](Status.Unauthorized))
               else
                 secrets.secretsFor(headers.subscriptionId).flatMap { boundSecrets =>
                   if boundSecrets.nonEmpty then

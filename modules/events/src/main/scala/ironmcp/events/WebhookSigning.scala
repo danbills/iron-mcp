@@ -72,8 +72,8 @@ object WebhookSigning:
       toleranceSec: Long = EventsExtension.SignatureTimestampToleranceSeconds,
       verifyAsymmetric: Option[(String, Array[Byte]) => Boolean] = None
   ): Either[String, Unit] =
-    val drift = math.abs(nowSec - timestampSec)
-    if drift > toleranceSec then
+    val drift = (BigInt(nowSec) - BigInt(timestampSec)).abs
+    if drift > BigInt(toleranceSec) then
       Left(s"webhook timestamp outside tolerance (${drift}s > ${toleranceSec}s)")
     else
       val payload = signingInput(webhookId, timestampSec, rawBody)

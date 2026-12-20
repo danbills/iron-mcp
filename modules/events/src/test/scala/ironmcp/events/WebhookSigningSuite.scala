@@ -78,6 +78,24 @@ class WebhookSigningSuite extends CatsEffectSuite:
     assert(WebhookSigning.verify(List(secretA), msgId, ts, rawBody, sig, nowSec = ts + 301L).isLeft)
     assert(WebhookSigning.verify(List(secretA), msgId, ts, rawBody, sig, nowSec = ts - 301L).isLeft)
 
+  test("rejects replay timestamps that overflow signed 64-bit subtraction"):
+    val rawBody = """{"type":"gap","cursor":null}""".getBytes(UTF_8)
+    val now     = 1765929600L
+    val cases = List(
+      now -> (Long.MinValue + now), // now - ts wraps to Long.MinValue; math.abs(Long.MinValue) < 0
+      now -> Long.MinValue,
+      now -> Long.MaxValue,
+      0L -> Long.MinValue,
+      Long.MaxValue -> Long.MinValue,
+      Long.MinValue -> Long.MaxValue
+    )
+    cases.foreach { (nowSec, ts) =>
+      val sig = WebhookSigning.sign(secretA, msgId, ts, rawBody)
+      val res = WebhookSigning.verify(List(secretA), msgId, ts, rawBody, sig, nowSec = nowSec)
+      assert(res.isLeft, s"expected overflow timestamp ts=$ts now=$nowSec to be rejected, got $res")
+      assert(res.left.exists(_.contains("outside tolerance")), s"expected tolerance error for ts=$ts now=$nowSec, got $res")
+    }
+
   test("constantTimeEquals and SecureRandom webhook-id / challenge generators"):
     assert(WebhookSigning.constantTimeEquals("abc", "abc"))
     assert(!WebhookSigning.constantTimeEquals("abc", "abd"))

@@ -225,6 +225,27 @@ class WebhookReceiverRoutesSuite extends CatsEffectSuite:
       assertEquals(rTamper.status, Status.Unauthorized)
       assertEquals(count, 0)
 
+  test("rejects timestamps that overflow signed 64-bit subtraction with 401"):
+    for
+      now       <- nowSecIO
+      lookup    <- SecretLookup.inMemory[IO]
+      _         <- lookup.bind("sub_ovf", secretA)
+      delivered <- Ref.of[IO, Int](0)
+      app        = WebhookReceiverRoutes.routes[IO](lookup)(_ => delivered.update(_ + 1)).orNotFound
+      rawBody    = (WebhookBody.Event(sampleEvent): WebhookBody).asJson.noSpaces.getBytes(UTF_8)
+      extremes   = List(Long.MinValue + now, Long.MinValue, Long.MaxValue)
+      statuses  <- extremes.zipWithIndex.traverse { (ts, idx) =>
+                     val whId = WebhookId.parse(s"msg_ovf_$idx").fold(fail(_), identity)
+                     val sig  = WebhookSigning.sign(secretA, whId, ts, rawBody)
+                     app.run(signedPost(uri"/webhooks/mcp", "sub_ovf", whId, ts, rawBody, sig)).map(ts -> _.status)
+                   }
+      count     <- delivered.get
+    yield
+      statuses.foreach { (ts, status) =>
+        assertEquals(status, Status.Unauthorized, s"expected 401 for overflow timestamp $ts")
+      }
+      assertEquals(count, 0)
+
   test("returns 503 (or configurable 425) for unknown subscription ID on Event/Gap/Terminated"):
     for
       now       <- nowSecIO

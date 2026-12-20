@@ -8,6 +8,8 @@ import io.circe.syntax.*
 
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.attribute.PosixFilePermissions
 import java.nio.file.{FileSystems, Files, Path, StandardCopyOption, StandardOpenOption}
@@ -46,7 +48,7 @@ object FileEventJournal:
       .flatMap { (disk, loaded) =>
         Resource
           .make(F.blocking(disk.startSegment(loaded.seq + 1)) *> Ref.of[F, Position[S]](Position(loaded.seq, 0, loaded.state)))(
-            position => position.get.flatMap(p => F.blocking(if p.sinceSnapshot > 0 then disk.snapshot(p.seq, p.state)))
+            position => position.get.flatMap(p => F.blocking(if !p.failed && p.sinceSnapshot > 0 then disk.snapshot(p.seq, p.state)))
           )
           .map { position =>
             new EventJournal[F, E, S]:
@@ -54,17 +56,21 @@ object FileEventJournal:
               def append(events: List[E], after: S): F[Unit] =
                 position.get.flatMap { p =>
                   val seq = p.seq + events.size
-                  F.blocking(disk.write(p.seq + 1, events)) *> {
-                    if p.sinceSnapshot + events.size >= snapshotEvery then
-                      F.blocking(disk.snapshot(seq, after)) *> position.set(Position(seq, 0, after))
-                    else position.set(Position(seq, p.sinceSnapshot + events.size, after))
-                  }
+                  val writeAndSnapshot =
+                    F.blocking(disk.write(p.seq + 1, events)) *> {
+                      if p.sinceSnapshot + events.size >= snapshotEvery then
+                        F.blocking(disk.snapshot(seq, after)) *> position.set(Position(seq, 0, after))
+                      else position.set(Position(seq, p.sinceSnapshot + events.size, after))
+                    }
+                  writeAndSnapshot.onError(_ => position.update(_.copy(failed = true)))
                 }
           }
       }
 
-  /** The last event written, how many since the last snapshot, and the state they lead to. */
-  private final case class Position[S](seq: Long, sinceSnapshot: Int, state: S)
+  /** The last event written, how many since the last snapshot, the state they lead to, and whether a write failed. */
+  private final case class Position[S](seq: Long, sinceSnapshot: Int, state: S, failed: Boolean = false)
+
+  private final case class RawLine(start: Int, end: Int, afterNewline: Int)
 
   private final case class Loaded[S](seq: Long, state: S)
 
@@ -111,17 +117,50 @@ object FileEventJournal:
       }
       val files = segments
       files.zipWithIndex.foldLeft(base) { case (acc, ((_, file), i)) =>
-        val lines    = Files.readAllLines(file, UTF_8).asScala.toVector.filter(_.nonEmpty)
+        val bytes    = Files.readAllBytes(file)
+        val lines    = splitLines(bytes)
         val lastFile = i == files.size - 1
-        lines.zipWithIndex.foldLeft(acc) { case (state, (line, j)) =>
-          parser.decode[Entry[E]](line) match
-            case Right(entry) if entry.seq <= state.seq     => state
-            case Right(entry) if entry.seq == state.seq + 1 => Loaded(entry.seq, evolve(state.state, entry.event))
+        val (loaded, truncateTo) = lines.zipWithIndex.foldLeft((acc, Option.empty[Long])) { case ((state, _), (raw, j)) =>
+          val isTornAllowed = lastFile && j == lines.size - 1
+          decodeUtf8(bytes, raw.start, raw.end).flatMap(parser.decode[Entry[E]](_)) match
+            case Right(entry) if entry.seq <= state.seq     => (state, None)
+            case Right(entry) if entry.seq == state.seq + 1 => (Loaded(entry.seq, evolve(state.state, entry.event)), None)
             case Right(entry) => throw unreadable(file, s"event ${entry.seq} follows ${state.seq}")
-            case Left(_) if lastFile && j == lines.size - 1 => state // cut short by a crash: never answered
+            case Left(_) if isTornAllowed =>
+              val validEnd = if j == 0 then 0L else lines(j - 1).afterNewline.toLong
+              (state, Some(validEnd))
             case Left(e) => throw unreadable(file, s"line ${j + 1}: ${e.getMessage}")
         }
+        truncateTo.foreach(size => truncateFile(file, size))
+        loaded
       }
+
+    private def splitLines(bytes: Array[Byte]): Vector[RawLine] =
+      val out = Vector.newBuilder[RawLine]
+      var i   = 0
+      val n   = bytes.length
+      while i < n do
+        val start = i
+        while i < n && bytes(i) != '\n'.toByte do i += 1
+        val end          = if i > start && bytes(i - 1) == '\r'.toByte then i - 1 else i
+        val afterNewline = if i < n then i + 1 else n
+        if end > start then out += RawLine(start, end, afterNewline)
+        i = afterNewline
+      out.result()
+
+    private def decodeUtf8(bytes: Array[Byte], start: Int, end: Int): Either[CharacterCodingException, String] =
+      val decoder = UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+      try Right(decoder.decode(ByteBuffer.wrap(bytes, start, end - start)).toString)
+      catch case e: CharacterCodingException => Left(e)
+
+    private def truncateFile(file: Path, size: Long): Unit =
+      val chan = FileChannel.open(file, StandardOpenOption.WRITE)
+      try
+        chan.truncate(size): Unit
+        if fsync then chan.force(true)
+      finally chan.close()
 
     private def unreadable(file: Path, why: String) = IllegalStateException(s"journal $file is unreadable: $why")
 

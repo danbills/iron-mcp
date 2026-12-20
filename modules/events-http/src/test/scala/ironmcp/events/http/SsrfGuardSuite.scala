@@ -75,6 +75,10 @@ class SsrfGuardSuite extends CatsEffectSuite:
     val blocked = List(
       "::",
       "::1",
+      "::169.254.169.254",  // deprecated IPv4-compatible ::/96 (RFC 4291)
+      "::10.0.0.1",
+      "::127.0.0.1",
+      "::93.184.216.34",
       "::ffff:127.0.0.1",
       "::ffff:10.0.0.1",
       "::ffff:169.254.169.254",
@@ -112,8 +116,16 @@ class SsrfGuardSuite extends CatsEffectSuite:
     val mappedMetadata = rawIpv6(
       Array[Byte](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff.toByte, 0xff.toByte, 169.toByte, 254.toByte, 169.toByte, 254.toByte)
     )
+    val compatMetadata = rawIpv6(
+      Array[Byte](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 169.toByte, 254.toByte, 169.toByte, 254.toByte)
+    )
+    val compatPrivate = rawIpv6(
+      Array[Byte](0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1)
+    )
     assert(!SsrfGuard.isGloballyRoutable(mappedLoopback))
     assert(!SsrfGuard.isGloballyRoutable(mappedMetadata))
+    assert(!SsrfGuard.isGloballyRoutable(compatMetadata))
+    assert(!SsrfGuard.isGloballyRoutable(compatPrivate))
 
   test("isGloballyRoutable accepts public IPv6 unicast addresses"):
     val allowed = List(
