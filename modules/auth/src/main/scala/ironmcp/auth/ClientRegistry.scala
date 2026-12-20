@@ -67,27 +67,37 @@ final class ClientRegistry[F[_]: Sync](
 
   /** The id of the client that authenticated this request. */
   def authenticate(form: Map[String, String], headers: Headers): F[Either[Failure, String]] =
-    val basic = headers.get[Authorization].collect { case Authorization(BasicCredentials(user, password)) => (decode(user), decode(password)) }
-    val post  = (form.get("client_id"), form.get("client_secret")).tupled.filter(_ => form.contains("client_secret"))
-    val jwt   = form.get("client_assertion")
+    val basic = headers.get[Authorization].collect {
+      case Authorization(BasicCredentials(user, password)) =>
+        for
+          u <- decode(user)
+          p <- decode(password)
+        yield (u, p)
+    }
+    val post = (form.get("client_id"), form.get("client_secret")).tupled.filter(_ => form.contains("client_secret"))
+    val jwt  = form.get("client_assertion")
     List(basic.isDefined, form.contains("client_secret"), jwt.isDefined).count(identity) match
-      case 0 => Sync[F].pure(Left(Failure("invalid_client", "no client authentication")))
+      case 0          => Sync[F].pure(Left(Failure("invalid_client", "no client authentication")))
       case n if n > 1 => Sync[F].pure(Left(Failure("invalid_request", "more than one client authentication method")))
       case _ =>
-        (basic.orElse(post), jwt) match
-          case (Some((id, secret)), _) =>
-            Sync[F].pure(
-              for
-                _ <- Either.cond(form.get("client_id").forall(_ == id), (), Failure("invalid_request", "client_id differs from the authenticated client"))
-                _ <- clients.get(id) match
-                  case Some(s: ClientCredential.Secret) if s.matches(secret) => Right(())
-                  case Some(_: ClientCredential.Secret)                     => Left(Failure("invalid_client", s"wrong secret for $id"))
-                  case Some(other)                                          => Left(Failure("invalid_client", s"$id must authenticate with ${other.method}"))
-                  case None                                                 => Left(Failure("invalid_client", s"unknown client $id"))
-              yield id
-            )
-          case (None, Some(assertion)) => verifyAssertion(assertion, form)
-          case (None, None)            => Sync[F].pure(Left(Failure("invalid_client", "no client authentication")))
+        (basic, post, jwt) match
+          case (Some(Left(f)), _, _)             => Sync[F].pure(Left(f))
+          case (Some(Right((id, secret))), _, _) => authenticateSecret(id, secret, form)
+          case (None, Some((id, secret)), _)     => authenticateSecret(id, secret, form)
+          case (None, None, Some(assertion))     => verifyAssertion(assertion, form)
+          case _                                 => Sync[F].pure(Left(Failure("invalid_client", "no client authentication")))
+
+  private def authenticateSecret(id: String, secret: String, form: Map[String, String]): F[Either[Failure, String]] =
+    Sync[F].pure(
+      for
+        _ <- Either.cond(form.get("client_id").forall(_ == id), (), Failure("invalid_request", "client_id differs from the authenticated client"))
+        _ <- clients.get(id) match
+          case Some(s: ClientCredential.Secret) if s.matches(secret) => Right(())
+          case Some(_: ClientCredential.Secret)                     => Left(Failure("invalid_client", s"wrong secret for $id"))
+          case Some(other)                                          => Left(Failure("invalid_client", s"$id must authenticate with ${other.method}"))
+          case None                                                 => Left(Failure("invalid_client", s"unknown client $id"))
+      yield id
+    )
 
   private def verifyAssertion(assertion: String, form: Map[String, String]): F[Either[Failure, String]] =
     val checked =
@@ -110,7 +120,10 @@ final class ClientRegistry[F[_]: Sync](
         exp <- c.get[Long]("exp").leftMap(_ => Failure("invalid_client", "assertion has no exp"))
         nbf <- c.get[Option[Long]]("nbf").leftMap(_ => Failure("invalid_client", "assertion nbf is not a number"))
         iat <- c.get[Option[Long]]("iat").leftMap(_ => Failure("invalid_client", "assertion iat is not a number"))
-        jti <- c.get[String]("jti").leftMap(_ => Failure("invalid_client", "assertion has no jti"))
+        jti <- c
+          .get[String]("jti")
+          .leftMap(_ => Failure("invalid_client", "assertion has no jti"))
+          .filterOrElse(j => j.nonEmpty && j.length <= MaxJtiLength, Failure("invalid_client", "assertion jti is empty or too long"))
       yield (id, exp, nbf, iat, jti)
     checked match
       case Left(f) => Sync[F].pure(Left(f))
@@ -121,13 +134,20 @@ final class ClientRegistry[F[_]: Sync](
           else if exp - now > (maxAssertionLifetime + clockSkew).toSeconds then Sync[F].pure(Left(Failure("invalid_client", s"assertion lives longer than $maxAssertionLifetime")))
           else if nbf.exists(_ - skew > now) then Sync[F].pure(Left(Failure("invalid_client", "assertion is not yet valid")))
           else if iat.exists(_ - skew > now) then Sync[F].pure(Left(Failure("invalid_client", "assertion issued in the future")))
-          else replay.firstUse(s"client-assertion:$id:$jti", exp + skew).map(first => Either.cond(first, id, Failure("invalid_client", "assertion replayed")))
+          else replay.firstUse(replayKey(id, jti), exp + skew).map(first => Either.cond(first, id, Failure("invalid_client", "assertion replayed")))
         }
 
-  private def decode(s: String) = URLDecoder.decode(s, UTF_8)
+  private def decode(s: String): Either[Failure, String] =
+    try Right(URLDecoder.decode(s, UTF_8))
+    catch case _: IllegalArgumentException => Left(Failure("invalid_client", "malformed percent-encoding in basic credentials"))
 
 object ClientRegistry:
   val AssertionType = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+  val MaxJtiLength  = 256
+
+  /** Length-prefixed replay cache key so colons inside `clientId` or `jti` cannot collide. */
+  private[auth] def replayKey(clientId: String, jti: String): String =
+    s"client-assertion:${clientId.length}:$clientId:${jti.length}:$jti"
 
   /** `error` is the OAuth code for the response; `detail` is for the audit log. */
   final case class Failure(error: String, detail: String)

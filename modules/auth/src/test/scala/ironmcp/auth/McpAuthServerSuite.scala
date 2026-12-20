@@ -469,3 +469,38 @@ class McpAuthServerSuite extends CatsEffectSuite:
     assertEquals(azpOnly.principal, Some("https://idp-a.example azp-client"))
     assertEquals(anonymousClaims.principal, None)
     assertEquals(emptyIss.principal, None)
+
+  test("McpAuthServer.routesFor and routesForOptional forward effectful paramHeadersF"):
+    val lookup: (String, Option[Json]) => IO[Map[String, String]] = (method, _) =>
+      IO.pure(if method == "tools/call" then Map("dummy" -> "Dummy") else Map.empty)
+    val authApp = McpAuthServer
+      .routesFor(hsValidator, config, lookup)((_, c) => IO.pure(Right(serverFor(Some(c)))))
+      .orNotFound
+    val optApp = McpAuthServer
+      .routesForOptional(hsValidator, config.copy(policy = policy.publicListing), lookup)((_, c) => IO.pure(Right(serverFor(c))))
+      .orNotFound
+    val tok = hs(claims(scope = "reports:read"))
+    def callWithDummy(app: HttpApp[IO], tool: String, token: Option[String], param: Option[String]) =
+      val body = s"""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"$tool","arguments":{"dummy":"ok"},"_meta":{"io.modelcontextprotocol/protocolVersion":"${ironmcp.protocol.LatestProtocolVersion}","clientCapabilities":{}}}}"""
+      val base = List(
+        Header.Raw(CIString("Host"), "localhost:5309"),
+        Header.Raw(CIString("MCP-Protocol-Version"), ironmcp.protocol.LatestProtocolVersion),
+        Header.Raw(CIString("Mcp-Method"), "tools/call"),
+        Header.Raw(CIString("Mcp-Name"), ironmcp.http.McpHeaders.encode(tool))
+      ) ++ token.map(t => Header.Raw(CIString("Authorization"), s"Bearer $t")) ++
+        param.map(v => Header.Raw(CIString("Mcp-Param-Dummy"), v))
+      app.run(
+        Request[IO](Method.POST, uri"/mcp", headers = Headers(base))
+          .withEntity(body)
+          .withContentType(org.http4s.headers.`Content-Type`(MediaType.application.json))
+      )
+    for
+      m1  <- callWithDummy(authApp, "read_summary", Some(tok), None)
+      ok1 <- callWithDummy(authApp, "read_summary", Some(tok), Some("ok"))
+      m2  <- callWithDummy(optApp, "hello", None, None)
+      ok2 <- callWithDummy(optApp, "hello", None, Some("ok"))
+    yield
+      assertEquals(m1.status, Status.BadRequest)
+      assertEquals(ok1.status, Status.Ok)
+      assertEquals(m2.status, Status.BadRequest)
+      assertEquals(ok2.status, Status.Ok)

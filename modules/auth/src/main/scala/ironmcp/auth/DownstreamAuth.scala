@@ -188,7 +188,8 @@ final class DownstreamAuth[F[_]] private (
         }
 
   /** The caller's token, refreshed first if it is about to expire; `None` if
-    * there is none (or it can no longer be refreshed).
+    * there is none (or it was revoked and can no longer be refreshed).
+    * Transient refresh errors leave the stored token in the vault and fail.
     */
   def current(owner: Owner): F[Option[StoredToken]] =
     F.realTime.map(_.toSeconds).flatMap { now =>
@@ -201,7 +202,10 @@ final class DownstreamAuth[F[_]] private (
               OAuthEndpoint
                 .post[F, TokenResponse](http, api.server.issuer, api.server.token_endpoint, api.client, List("grant_type" -> "refresh_token", "refresh_token" -> rt) ++ api.resource.map("resource" -> _))
                 .flatMap(r => store(owner, r, now, Some(rt)).map(Some(_)))
-                .handleErrorWith(_ => vault.remove(owner, api.name).as(None))
+                .handleErrorWith {
+                  case err if isTerminalRefreshError(err) => vault.remove(owner, api.name).as(None)
+                  case err                                => F.raiseError(err)
+                }
         case None => F.pure(None)
       }
     }
@@ -338,6 +342,15 @@ object DownstreamAuth:
   val StatePrefix = "downstream:"
 
   private[auth] final case class Pending(owner: Owner, verifier: String, until: Long)
+
+  /** Terminal OAuth token-endpoint errors that mean the stored refresh token
+    * itself can no longer be used (RFC 6749 §5.2). Transient failures (5xx,
+    * 429, network timeouts, or server-side client credential errors) keep the
+    * vault entry intact so a later call can retry.
+    */
+  private[auth] def isTerminalRefreshError(error: Throwable): Boolean = error match
+    case OAuthError.TokenEndpoint(_, code, _) => code == "invalid_grant" || code == "invalid_token"
+    case _                                    => false
 
   private def b64(bytes: Array[Byte]): String = Base64.getUrlEncoder.withoutPadding.encodeToString(bytes)
 

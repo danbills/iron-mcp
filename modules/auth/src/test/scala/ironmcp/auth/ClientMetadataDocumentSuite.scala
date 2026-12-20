@@ -357,7 +357,10 @@ class ClientMetadataDocumentSuite extends CatsEffectSuite:
       "link-local IPv6"    -> ip6(0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
       "doc IPv6"           -> ip6(0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1),
       "IPv4-mapped 127"    -> ip6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1),
-      "IPv4-mapped meta"   -> ip6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 169, 254, 169, 254)
+      "IPv4-mapped meta"   -> ip6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 169, 254, 169, 254),
+      "IPv4-compat meta"   -> ip6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 169, 254, 169, 254),
+      "IPv4-compat 10/8"   -> ip6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1),
+      "IPv4-compat 127"    -> ip6(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1)
     )
 
     for

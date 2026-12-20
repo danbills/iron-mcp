@@ -150,3 +150,27 @@ class OtelClientSuite extends CatsEffectSuite:
     yield
       assertEquals(spans.map(_.getName), cases.map(_._3))
       assert(tps.forall(_.isDefined))
+
+  test("clientOperationDuration excludes high-cardinality attributes"):
+    setup().flatMap { (client, spanExporter, metricReader) =>
+      val args = JsonObject("message" -> io.circe.Json.fromString("hello"))
+      for
+        _ <- client.callTool("echo", args)
+        _ <- client.readResource("file:///per-user-resource-42").attempt
+        _ <- client.getPrompt("dynamic-prompt-99").attempt
+        spans   = spanExporter.getFinishedSpanItems.asScala.toList
+        metrics = metricReader.collectAllMetrics().asScala.toList
+        dur     = metrics.find(_.getName == McpSemantics.Metrics.ClientOperationDuration).getOrElse(fail("no client duration metric"))
+        points  = dur.getHistogramData.getPoints.asScala.toList
+      yield
+        val clientToolSpan = spans.find(s => s.getKind.name() == "CLIENT" && s.getName == "tools/call echo").getOrElse(fail("missing client tool span"))
+        assertEquals(clientToolSpan.getAttributes.get(JAttributeKey.stringKey("gen_ai.tool.name")), "echo")
+        assert(Option(clientToolSpan.getAttributes.get(JAttributeKey.stringKey("jsonrpc.request.id"))).isDefined)
+
+        val forbidden = Set("jsonrpc.request.id", "mcp.session.id", "mcp.resource.uri", "gen_ai.prompt.name", "gen_ai.tool.name")
+        points.foreach { pt =>
+          val keys = pt.getAttributes.asMap.asScala.keys.map(_.getKey).toSet
+          assertEquals(keys.intersect(forbidden), Set.empty, s"high-cardinality attribute leaked onto client duration histogram: $keys")
+        }
+        assert(points.nonEmpty)
+    }

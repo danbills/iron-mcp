@@ -281,6 +281,7 @@ object ClientMetadataDocument:
   private val SpecialUseV6: List[Cidr] = List(
     cidr6(0, 0, 0, 0, 0, 0, 0, 0, 128),          // Unspecified ::/128
     cidr6(0, 0, 0, 0, 0, 0, 0, 1, 128),          // Loopback ::1/128
+    cidr6(0, 0, 0, 0, 0, 0, 0, 0, 96),           // Deprecated IPv4-compatible ::/96 (RFC 4291)
     cidr6(0, 0, 0, 0, 0xffff, 0, 0, 0, 96),      // IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
     cidr6(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0, 96), // IPv4-IPv6 Translation 64:ff9b::/96 (RFC 6052)
     cidr6(0x0064, 0xff9b, 1, 0, 0, 0, 0, 0, 48), // Local-Use Translation 64:ff9b:1::/48 (RFC 8215)

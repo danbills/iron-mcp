@@ -107,7 +107,7 @@ final class OtelServer[F[_]](
 
     val sessionOpt = params.flatMap(_.hcursor.downField("_meta").get[String]("sessionId").toOption)
 
-    val initialAttrs = List(
+    val spanAttrs = List(
       Attribute(McpSemantics.Attributes.MethodName, methodStr),
       Attribute(McpSemantics.Attributes.RequestId, requestIdString(id)),
       Attribute(McpSemantics.Attributes.NetworkTransport, transport),
@@ -128,7 +128,26 @@ final class OtelServer[F[_]](
         case _ => Nil
       )
 
-    val configuredBuilder = linked.addAttributes(initialAttrs)
+    val safeToolName = targetOpt
+      .filter(t => telemetry.knownTools.isEmpty || telemetry.knownTools.contains(t))
+      .getOrElse("unknown")
+
+    val metricAttrs = List(
+      Attribute(McpSemantics.Attributes.MethodName, methodStr),
+      Attribute(McpSemantics.Attributes.NetworkTransport, transport),
+      Attribute(McpSemantics.Attributes.ProtocolVersion, version)
+    ) ++ (methodStr match
+      case "tools/call" =>
+        targetOpt.toList.flatMap(_ =>
+          List(
+            Attribute(McpSemantics.Attributes.GenAiToolName, safeToolName),
+            Attribute(McpSemantics.Attributes.GenAiOperationName, "execute_tool")
+          )
+        )
+      case _ => Nil
+    )
+
+    val configuredBuilder = linked.addAttributes(spanAttrs)
 
     configuredBuilder.build.use { span =>
       for
@@ -147,9 +166,6 @@ final class OtelServer[F[_]](
                      val exName = ex.getClass.getName
                      val recordToolError =
                        if methodStr == "tools/call" then
-                         val safeToolName = targetOpt
-                           .filter(t => telemetry.knownTools.isEmpty || telemetry.knownTools.contains(t))
-                           .getOrElse("unknown")
                          span.addAttribute(Attribute(McpSemantics.Attributes.ErrorRung, ErrorRung.ToolError.wire)) >>
                            telemetry.metrics.toolCalls.inc(
                              Seq(
@@ -166,7 +182,7 @@ final class OtelServer[F[_]](
                        _ <- recordToolError
                        _ <- telemetry.metrics.serverOperationDuration.record(
                               durationSec,
-                              initialAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, exName)
+                              metricAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, exName)
                             )
                        res <- if recovering then OnUnhandled.recover(req, hook)(F.raiseError(ex)) else F.raiseError(ex)
                      yield res
@@ -190,20 +206,20 @@ final class OtelServer[F[_]](
                        _ <- recordProtocol
                        _ <- telemetry.metrics.serverOperationDuration.record(
                               durationSec,
-                              initialAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, codeStr)
+                              metricAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, codeStr)
                             )
                      yield Some(JsonRpcMessage.Failure(reqId, rpcError))
 
                    case Right(Some(JsonRpcMessage.Success(reqId, resultJson))) =>
                      for
                        _ <- inspectSuccess(methodStr, targetOpt, resultJson, span)
-                       _ <- telemetry.metrics.serverOperationDuration.record(durationSec, initialAttrs)
+                       _ <- telemetry.metrics.serverOperationDuration.record(durationSec, metricAttrs)
                      yield Some(JsonRpcMessage.Success(reqId, resultJson))
 
                    case Right(other) =>
                      for
                        _ <- span.setStatus(StatusCode.Ok)
-                       _ <- telemetry.metrics.serverOperationDuration.record(durationSec, initialAttrs)
+                       _ <- telemetry.metrics.serverOperationDuration.record(durationSec, metricAttrs)
                      yield other
       yield reply
     }

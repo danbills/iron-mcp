@@ -211,3 +211,42 @@ class DownstreamAuthSuite extends CatsEffectSuite:
       assertEquals(res.status, Status.BadRequest)
       assert(!body.contains("<script>"), body)
       assert(body.contains("<title>gh&lt;/title&gt;&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;</title>"), body)
+
+  test("DownstreamAuth.current removes vault entry on terminal invalid_grant but preserves it on transient failures"):
+    val owner   = Owner(issuer, "alice")
+    val expired = StoredToken("old-access", Some("old-refresh"), Some(0L), Set("repo:read"))
+
+    def runWith(http: Client[IO]): IO[(Either[Throwable, Option[StoredToken]], Option[StoredToken])] =
+      for
+        vault <- TokenVault.inMemory[IO](vaultKey)
+        _     <- vault.put(owner, api.name, expired)
+        auth  <- DownstreamAuth[IO](http, api, vault, ticketKey, "http://mcp.localhost/oauth/downstream/github/start")
+        res   <- auth.current(owner).attempt
+        kept  <- vault.get(owner, api.name)
+      yield (res, kept)
+
+    val invalidGrant = Client.fromHttpApp(HttpRoutes.of[IO] {
+      case POST -> Root / "token" => BadRequest(Json.obj("error" -> "invalid_grant".asJson))
+    }.orNotFound)
+    val serverError = Client.fromHttpApp(HttpRoutes.of[IO] {
+      case POST -> Root / "token" => ServiceUnavailable(Json.obj("error" -> "temporarily_unavailable".asJson))
+    }.orNotFound)
+    val clientError = Client.fromHttpApp(HttpRoutes.of[IO] {
+      case POST -> Root / "token" => Unauthorized(org.http4s.headers.`WWW-Authenticate`(Challenge("Basic", "gh")), Json.obj("error" -> "invalid_client".asJson))
+    }.orNotFound)
+    val networkBoom = Client[IO](_ => cats.effect.Resource.eval(IO.raiseError(new java.io.IOException("connection reset"))))
+
+    for
+      (rTerm, keptTerm) <- runWith(invalidGrant)
+      (r503, kept503)   <- runWith(serverError)
+      (rCli, keptCli)   <- runWith(clientError)
+      (rNet, keptNet)   <- runWith(networkBoom)
+    yield
+      assertEquals(rTerm.toOption, Some(None))
+      assertEquals(keptTerm, None)
+      assert(r503.isLeft)
+      assertEquals(kept503, Some(expired))
+      assert(rCli.isLeft)
+      assertEquals(keptCli, Some(expired))
+      assert(rNet.isLeft)
+      assertEquals(keptNet, Some(expired))

@@ -20,6 +20,11 @@ import org.typelevel.otel4s.trace.Tracer
   *
   * Neither carries the token. Combine with a durable log with
   * [[AuthAudit.both]].
+  *
+  * Wrap `McpAuthServer` routes with [[ironmcp.otel.OtelHttp.traceRequests]] so
+  * an active server span exists for early `401`/`403`/`503` responses (before
+  * [[ironmcp.otel.OtelServer]] runs) and `mcp.auth.decision` events are not
+  * dropped to a no-op span.
   */
 object OtelAuth:
 

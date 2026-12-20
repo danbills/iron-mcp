@@ -359,3 +359,57 @@ class OtelServerSuite extends CatsEffectSuite:
       assertEquals(spans.map(_.getName), cases.map(_._3))
       assertEquals(McpSemantics.extractTarget("events/poll", Some(Json.obj("name" -> Json.fromString("")))), None)
       assertEquals(McpSemantics.extractTarget("tasks/get", None), None)
+
+  test("serverOperationDuration excludes high-cardinality attributes and sanitizes unknown tool names"):
+    setup().flatMap { (server, spanExporter, metricReader) =>
+      val withSession = Json.obj(
+        ReservedMeta.ProtocolVersion    -> Json.fromString(LatestProtocolVersion),
+        ReservedMeta.ClientCapabilities -> Json.obj(),
+        "sessionId"                     -> Json.fromString("sess-123")
+      )
+      val toolKnown = new JsonRpcMessage.Request(
+        RequestId.Num(101L),
+        "tools/call",
+        Some(Json.obj("name" -> Json.fromString("get_forecast"), "arguments" -> Json.obj("city" -> Json.fromString("Oslo")), "_meta" -> withSession))
+      )
+      val toolUnknown = new JsonRpcMessage.Request(
+        RequestId.Num(102L),
+        "tools/call",
+        Some(Json.obj("name" -> Json.fromString("evil_random_tool_42"), "arguments" -> Json.obj(), "_meta" -> withSession))
+      )
+      val resRead = new JsonRpcMessage.Request(
+        RequestId.Num(103L),
+        "resources/read",
+        Some(Json.obj("uri" -> Json.fromString("file:///secret/user-42"), "_meta" -> withSession))
+      )
+      val promptGet = new JsonRpcMessage.Request(
+        RequestId.Num(104L),
+        "prompts/get",
+        Some(Json.obj("name" -> Json.fromString("user-prompt-99"), "_meta" -> withSession))
+      )
+      for
+        _ <- server.handleRecovering(toolKnown)
+        _ <- server.handleRecovering(toolUnknown)
+        _ <- server.handleRecovering(resRead)
+        _ <- server.handleRecovering(promptGet)
+        spans   = spanExporter.getFinishedSpanItems.asScala.toList
+        metrics = metricReader.collectAllMetrics().asScala.toList
+        dur     = findMetric(metrics, McpSemantics.Metrics.ServerOperationDuration).getOrElse(fail("no server duration metric"))
+        points  = dur.getHistogramData.getPoints.asScala.toList
+      yield
+        val toolSpan = spans.find(_.getName == "tools/call evil_random_tool_42").getOrElse(fail("missing unknown tool span"))
+        assertEquals(toolSpan.getAttributes.get(JAttributeKey.stringKey("jsonrpc.request.id")), "102")
+        assertEquals(toolSpan.getAttributes.get(JAttributeKey.stringKey("mcp.session.id")), "sess-123")
+        assertEquals(toolSpan.getAttributes.get(JAttributeKey.stringKey("gen_ai.tool.name")), "evil_random_tool_42")
+
+        val forbidden = Set("jsonrpc.request.id", "mcp.session.id", "mcp.resource.uri", "gen_ai.prompt.name")
+        points.foreach { pt =>
+          val keys = pt.getAttributes.asMap.asScala.keys.map(_.getKey).toSet
+          assertEquals(keys.intersect(forbidden), Set.empty, s"high-cardinality attribute leaked onto duration histogram: $keys")
+          Option(pt.getAttributes.get(JAttributeKey.stringKey("gen_ai.tool.name"))).foreach { name =>
+            assertNotEquals(name, "evil_random_tool_42")
+          }
+        }
+        val toolNames = points.flatMap(pt => Option(pt.getAttributes.get(JAttributeKey.stringKey("gen_ai.tool.name")))).toSet
+        assertEquals(toolNames, Set("get_forecast", "unknown"))
+    }

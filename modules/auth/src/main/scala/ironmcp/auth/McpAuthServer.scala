@@ -3,6 +3,7 @@ package auth
 
 import cats.effect.Async
 import cats.syntax.all.*
+import io.circe.Json
 import io.circe.syntax.*
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.constraint.all.*
@@ -117,7 +118,45 @@ object McpAuthServer:
   def routesFor[F[_]: Async](validator: TokenValidator[F], config: Config, hooks: Hooks[F])(
       serverFor: (Request[F], TokenClaims) => F[Either[Response[F], ServerHandler[F]]]
   ): HttpRoutes[F] =
-    build(validator, config, hooks, optional = false) { (req, caller) =>
+    build(validator, config, hooks, optional = false, None)(requireCaller(config, serverFor))
+
+  /** Like [[routesFor]], with an effectful per-request `Mcp-Param-*` header lookup. */
+  def routesFor[F[_]: Async](
+      validator: TokenValidator[F],
+      config: Config,
+      paramHeadersF: (String, Option[Json]) => F[Map[String, String]]
+  )(
+      serverFor: (Request[F], TokenClaims) => F[Either[Response[F], ServerHandler[F]]]
+  ): HttpRoutes[F] =
+    routesFor(validator, config, Hooks.default[F], paramHeadersF)(serverFor)
+
+  /** Like [[routesFor]], with an audit hook and an effectful per-request `Mcp-Param-*` header lookup. */
+  def routesFor[F[_]: Async](
+      validator: TokenValidator[F],
+      config: Config,
+      audit: AuthAudit[F],
+      paramHeadersF: (String, Option[Json]) => F[Map[String, String]]
+  )(
+      serverFor: (Request[F], TokenClaims) => F[Either[Response[F], ServerHandler[F]]]
+  ): HttpRoutes[F] =
+    routesFor(validator, config, Hooks.audited(audit), paramHeadersF)(serverFor)
+
+  /** Like [[routesFor]], with hooks and an effectful per-request `Mcp-Param-*` header lookup. */
+  def routesFor[F[_]: Async](
+      validator: TokenValidator[F],
+      config: Config,
+      hooks: Hooks[F],
+      paramHeadersF: (String, Option[Json]) => F[Map[String, String]]
+  )(
+      serverFor: (Request[F], TokenClaims) => F[Either[Response[F], ServerHandler[F]]]
+  ): HttpRoutes[F] =
+    build(validator, config, hooks, optional = false, Some(paramHeadersF))(requireCaller(config, serverFor))
+
+  private def requireCaller[F[_]: Async](
+      config: Config,
+      serverFor: (Request[F], TokenClaims) => F[Either[Response[F], ServerHandler[F]]]
+  ): (Request[F], Option[TokenClaims]) => F[Either[Response[F], ServerHandler[F]]] =
+    (req, caller) =>
       caller match
         case Some(claims) => serverFor(req, claims)
         case None =>
@@ -131,7 +170,6 @@ object McpAuthServer:
               )
             )
           )
-    }
 
   /** Sign-in is needed only for what the policy does not mark
     * [[Access.Public]]: anonymous callers reach public tools (and, with
@@ -154,7 +192,39 @@ object McpAuthServer:
   def routesForOptional[F[_]: Async](validator: TokenValidator[F], config: Config, hooks: Hooks[F])(
       serverFor: (Request[F], Option[TokenClaims]) => F[Either[Response[F], ServerHandler[F]]]
   ): HttpRoutes[F] =
-    build(validator, config, hooks, optional = true)(serverFor)
+    build(validator, config, hooks, optional = true, None)(serverFor)
+
+  /** Like [[routesForOptional]], with an effectful per-request `Mcp-Param-*` header lookup. */
+  def routesForOptional[F[_]: Async](
+      validator: TokenValidator[F],
+      config: Config,
+      paramHeadersF: (String, Option[Json]) => F[Map[String, String]]
+  )(
+      serverFor: (Request[F], Option[TokenClaims]) => F[Either[Response[F], ServerHandler[F]]]
+  ): HttpRoutes[F] =
+    routesForOptional(validator, config, Hooks.default[F], paramHeadersF)(serverFor)
+
+  /** Like [[routesForOptional]], with an audit hook and an effectful per-request `Mcp-Param-*` header lookup. */
+  def routesForOptional[F[_]: Async](
+      validator: TokenValidator[F],
+      config: Config,
+      audit: AuthAudit[F],
+      paramHeadersF: (String, Option[Json]) => F[Map[String, String]]
+  )(
+      serverFor: (Request[F], Option[TokenClaims]) => F[Either[Response[F], ServerHandler[F]]]
+  ): HttpRoutes[F] =
+    routesForOptional(validator, config, Hooks.audited(audit), paramHeadersF)(serverFor)
+
+  /** Like [[routesForOptional]], with hooks and an effectful per-request `Mcp-Param-*` header lookup. */
+  def routesForOptional[F[_]: Async](
+      validator: TokenValidator[F],
+      config: Config,
+      hooks: Hooks[F],
+      paramHeadersF: (String, Option[Json]) => F[Map[String, String]]
+  )(
+      serverFor: (Request[F], Option[TokenClaims]) => F[Either[Response[F], ServerHandler[F]]]
+  ): HttpRoutes[F] =
+    build(validator, config, hooks, optional = true, Some(paramHeadersF))(serverFor)
 
   /** The RFC 9728 document, at the resource's metadata path and at the root
     * well-known path (clients fall back to it).
@@ -228,11 +298,17 @@ object McpAuthServer:
             .map(_.as(claims))
         }
 
-  private def build[F[_]](validator: TokenValidator[F], config: Config, hooks: Hooks[F], optional: Boolean)(
+  private def build[F[_]](
+      validator: TokenValidator[F],
+      config: Config,
+      hooks: Hooks[F],
+      optional: Boolean,
+      paramHeadersF: Option[(String, Option[Json]) => F[Map[String, String]]]
+  )(
       serverFor: (Request[F], Option[TokenClaims]) => F[Either[Response[F], ServerHandler[F]]]
   )(using F: Async[F]): HttpRoutes[F] =
     val metadataUrl = config.resourceMetadataUrl
-    val mcp = McpHttp.routesFor[F](config.mcpConfig) { req =>
+    val dispatch: Request[F] => F[Either[Response[F], ServerHandler[F]]] = { req =>
       val method = req.headers.get(McpHeaders.Method).map(_.head.value).getOrElse("")
       val name   = req.headers.get(McpHeaders.Name).map(_.head.value).flatMap(McpHeaders.decode)
       val target = Target.of(method, name)
@@ -315,6 +391,9 @@ object McpAuthServer:
                 .as(Left(AuthChallenge.forbidden[F](a.required, metadataUrl, primary, config.dpopAlgorithms, additional)))
       }
     }
+    val mcp = paramHeadersF match
+      case Some(lookup) => McpHttp.routesFor[F](config.mcpConfig, lookup)(dispatch)
+      case None         => McpHttp.routesFor[F](config.mcpConfig)(dispatch)
     val mcpWithNonce: HttpRoutes[F] = config.dpopSettings.nonce.filter(_.emitOnSuccess) match
       case None => mcp
       case Some(dn) =>

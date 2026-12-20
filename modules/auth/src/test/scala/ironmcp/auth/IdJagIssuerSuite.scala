@@ -306,3 +306,89 @@ class IdJagIssuerSuite extends CatsEffectSuite:
       assertEquals(futureNbf.left.map(_.error), Left("invalid_client"))
       assertEquals(futureIat.left.map(_.error), Left("invalid_client"))
       assertEquals(withinSkew, Right("kiosk"))
+
+  test("ClientRegistry handles malformed basic percent-encoding, bounds jti, and uses collision-free replay keys"):
+    def assertionWithJti(jti: String): Map[String, String] =
+      val payload = Json.obj(
+        "iss" -> "kiosk".asJson,
+        "sub" -> "kiosk".asJson,
+        "aud" -> idpIssuer.asJson,
+        "exp" -> (now + 120).asJson,
+        "jti" -> jti.asJson
+      )
+      val jwt = Jwt.sign(JwsAlgorithm.RS256, clientKey.getPrivate, JsonObject("kid" -> "kiosk-1".asJson, "typ" -> "JWT".asJson), payload)
+      Map("client_assertion_type" -> ClientRegistry.AssertionType, "client_assertion" -> jwt)
+
+    for
+      replay <- ReplayCache.inMemory[IO]()
+      reg = ClientRegistry[IO](
+        Map(
+          "desktop" -> ClientCredential.Secret.of(secret).fold(e => fail(e.toString), identity),
+          "kiosk"   -> ClientCredential.Keys(KeySet.of(vkey(clientKey, "kiosk-1")))
+        ),
+        idpIssuer,
+        endpoint,
+        replay
+      )
+      badPct   <- reg.authenticate(Map.empty, Headers(Authorization(BasicCredentials("des%ZZtop", secret))))
+      emptyJti <- reg.authenticate(assertionWithJti(""), Headers.empty)
+      longJti  <- reg.authenticate(assertionWithJti("x" * (ClientRegistry.MaxJtiLength + 1)), Headers.empty)
+      maxJti   <- reg.authenticate(assertionWithJti("y" * ClientRegistry.MaxJtiLength), Headers.empty)
+    yield
+      assertEquals(badPct.left.map(_.error), Left("invalid_client"))
+      assertEquals(emptyJti.left.map(_.error), Left("invalid_client"))
+      assertEquals(longJti.left.map(_.error), Left("invalid_client"))
+      assertEquals(maxJti, Right("kiosk"))
+      assertNotEquals(ClientRegistry.replayKey("a", "b:c"), ClientRegistry.replayKey("a:b", "c"))
+
+  test("IdJagIssuer enforces maxBodyBytes before decoding, rejects non-string typ, audits missing sub, and checks EmailDomains strictly"):
+    def tokenWithRawTyp(typJson: Json): String =
+      Jwt.sign(
+        JwsAlgorithm.ES256,
+        ssoKey.getPrivate,
+        JsonObject("kid" -> "sso".asJson, "typ" -> "JWT".asJson),
+        Json.obj("iss" -> ssoIssuer.asJson, "sub" -> "ada".asJson, "aud" -> "desktop".asJson, "iat" -> now.asJson, "exp" -> (now + 300).asJson, "typ" -> typJson)
+      )
+    val noSubToken = Jwt.sign(
+      JwsAlgorithm.ES256,
+      ssoKey.getPrivate,
+      JsonObject("kid" -> "sso".asJson, "typ" -> "JWT".asJson),
+      Json.obj("iss" -> ssoIssuer.asJson, "aud" -> "desktop".asJson, "iat" -> now.asJson, "exp" -> (now + 300).asJson, "typ" -> "ID".asJson)
+    )
+    def emailClaims(email: String) = TokenClaims(
+      iss = ssoIssuer,
+      sub = Some("ada"),
+      aud = List("desktop"),
+      exp = now + 300,
+      rawJson = Json.obj("email" -> email.asJson, "email_verified" -> true.asJson)
+    )
+    val domainWho = IdJagIssuer.Who.EmailDomains(Set("corp.example"))
+    assert(domainWho.covers(emailClaims("ada@corp.example")))
+    assert(domainWho.covers(emailClaims("ada@CORP.EXAMPLE")))
+    assert(!domainWho.covers(emailClaims("@corp.example")))
+    assert(!domainWho.covers(emailClaims("ada@evil.com@corp.example")))
+    assert(!domainWho.covers(emailClaims("corp.example")))
+    assert(!domainWho.covers(emailClaims("ada@evilcorp.example")))
+    assert(!domainWho.covers(emailClaims("ada@")))
+
+    for
+      audit  <- Ref.of[IO, List[AuthEvent]](Nil)
+      base   <- issuer(audit)
+      config  = base.copy(maxBodyBytes = 32)
+      http    = Client.fromHttpApp(IdJagIssuer.routes[IO](config).orNotFound)
+      fullHttp = Client.fromHttpApp(IdJagIssuer.routes[IO](base).orNotFound)
+      bigReq = Request[IO](Method.POST, Uri.unsafeFromString(endpoint))
+        .withEntity(Array.fill[Byte](64)(0xff.toByte))
+        .withContentType(`Content-Type`(MediaType.application.`x-www-form-urlencoded`))
+      tooBig <- http.run(bigReq).use(r => IO.pure(r.status))
+      typNum  <- exchange(fullHttp, tokenExchange(tokenWithRawTyp(Json.fromInt(123))), basic)
+      typNull <- exchange(fullHttp, tokenExchange(tokenWithRawTyp(Json.Null)), basic)
+      typBool <- exchange(fullHttp, tokenExchange(tokenWithRawTyp(Json.fromBoolean(true))), basic)
+      typArr  <- exchange(fullHttp, tokenExchange(tokenWithRawTyp(Json.arr("ID".asJson))), basic)
+      noSub   <- exchange(fullHttp, tokenExchange(noSubToken), basic)
+      events  <- audit.get
+    yield
+      assertEquals(tooBig, Status.PayloadTooLarge)
+      List(typNum, typNull, typBool, typArr).foreach(r => assertEquals(error(r), Some("invalid_grant"), r.toString))
+      assertEquals(error(noSub), Some("invalid_grant"))
+      assert(events.exists(e => !e.allowed && e.reason == "invalid_grant" && e.detail.exists(_.contains("no sub"))))

@@ -58,7 +58,13 @@ object IdJagIssuer:
       case Groups(gs, name) => id.claim[List[String]](name).exists(_.exists(gs.contains))
       case EmailDomains(ds) =>
         id.claim[Boolean]("email_verified").contains(true) &&
-          id.claim[String]("email").exists(e => ds.exists(d => e.toLowerCase.endsWith("@" + d.toLowerCase)))
+          id.claim[String]("email").exists { e =>
+            e.split("@", -1) match
+              case Array(local, domain) if local.nonEmpty && domain.nonEmpty =>
+                val lowerDomain = domain.toLowerCase(java.util.Locale.ROOT)
+                ds.exists(d => lowerDomain == d.toLowerCase(java.util.Locale.ROOT))
+              case _ => false
+          }
       case Matching(_, test) => test(id)
 
     override def toString = this match
@@ -180,7 +186,12 @@ object IdJagIssuer:
       val c = payload.hcursor
       for
         _ <- Either.cond(!parts.typ.exists(t => t.equalsIgnoreCase("at+jwt") || t.equalsIgnoreCase(EnterpriseAuth.IdJagTyp)), (), s"header typ ${parts.typ.getOrElse("")} is not an ID token's")
-        _ <- Either.cond(c.get[String]("typ").toOption.forall(_ == "ID"), (), s"payload typ ${c.get[String]("typ").getOrElse("")} is not ID")
+        _ <- c.downField("typ").focus match
+          case None => Right(())
+          case Some(j) =>
+            j.asString match
+              case Some("ID") => Right(())
+              case _          => Left(s"payload typ ${j.noSpaces} is not ID")
         _ <- Either.cond(c.downField("scope").failed && c.downField("scp").failed, (), "an ID token carries no scopes")
       yield ()
   )
@@ -233,7 +244,8 @@ object IdJagIssuer:
                   audit(nowMillis, false, "invalid_grant", Some("subject token: several audiences and azp is not the client"), Some(client), Some(id), form.get("resource"), requested, Set.empty, None) *>
                     refuse("invalid_grant", "azp")
                 case Right(id) if id.sub.isEmpty =>
-                  refuse("invalid_grant", "the ID token has no sub")
+                  audit(nowMillis, false, "invalid_grant", Some("subject token: the ID token has no sub"), Some(client), Some(id), form.get("resource"), requested, Set.empty, None) *>
+                    refuse("invalid_grant", "the ID token has no sub")
                 case Right(id) =>
                   config.policy.decide(Request(id, client, form("audience"), form.get("resource"), requested, now)).flatMap {
                     case Decision.Deny(error, reason) =>
@@ -314,21 +326,23 @@ object IdJagIssuer:
         if !isForm then Async[F].pure(json(Status.BadRequest, Json.obj("error" -> "invalid_request".asJson)))
         else
           req.body.take(config.maxBodyBytes.toLong + 1).compile.to(Array).flatMap { bytes =>
-            val body = new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
-            UrlForm.decodeString(Charset.`UTF-8`)(body) match
-              case _ if bytes.length > config.maxBodyBytes => Async[F].pure(json(Status.PayloadTooLarge, Json.obj("error" -> "invalid_request".asJson)))
-              case Left(_) => Async[F].pure(json(Status.BadRequest, Json.obj("error" -> "invalid_request".asJson)))
-              case Right(form) if form.values.exists(_._2.size > 1) =>
-                Async[F].pure(json(Status.BadRequest, Json.obj("error" -> "invalid_request".asJson, "error_description" -> "a parameter appears more than once".asJson)))
-              case Right(form) =>
-                exchange(config, form.values.view.mapValues(_.headOption.getOrElse("")).toMap, req.headers).map {
-                  case Outcome.Issued(token) => json(Status.Ok, token.asJson)
-                  case Outcome.Refused(status, error, _) =>
-                    val response = json(status, Json.obj("error" -> error.asJson, "error_description" -> publicDescription(error).asJson))
-                    if status == Status.Unauthorized && req.headers.get[headers.Authorization].isDefined then
-                      response.putHeaders(`WWW-Authenticate`(Challenge("Basic", config.issuer)))
-                    else response
-                }
+            if bytes.length > config.maxBodyBytes then
+              Async[F].pure(json(Status.PayloadTooLarge, Json.obj("error" -> "invalid_request".asJson)))
+            else
+              val body = new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
+              UrlForm.decodeString(Charset.`UTF-8`)(body) match
+                case Left(_) => Async[F].pure(json(Status.BadRequest, Json.obj("error" -> "invalid_request".asJson)))
+                case Right(form) if form.values.exists(_._2.size > 1) =>
+                  Async[F].pure(json(Status.BadRequest, Json.obj("error" -> "invalid_request".asJson, "error_description" -> "a parameter appears more than once".asJson)))
+                case Right(form) =>
+                  exchange(config, form.values.view.mapValues(_.headOption.getOrElse("")).toMap, req.headers).map {
+                    case Outcome.Issued(token) => json(Status.Ok, token.asJson)
+                    case Outcome.Refused(status, error, _) =>
+                      val response = json(status, Json.obj("error" -> error.asJson, "error_description" -> publicDescription(error).asJson))
+                      if status == Status.Unauthorized && req.headers.get[headers.Authorization].isDefined then
+                        response.putHeaders(`WWW-Authenticate`(Challenge("Basic", config.issuer)))
+                      else response
+                  }
           }
       case req if req.method == Method.GET && req.uri.path.renderString == jwksPath =>
         Async[F].pure(config.signer.jwks.fold(e => json(Status.InternalServerError, Json.obj("error" -> e.asJson)), k => json(Status.Ok, k.asJson).putHeaders(`Cache-Control`(CacheDirective.`max-age`(5.minutes)))))

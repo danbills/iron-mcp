@@ -27,7 +27,7 @@ object OtelClient:
       val targetOpt = McpSemantics.extractTarget(methodStr, message.params)
 
       val spanName = targetOpt.fold(methodStr)(t => s"$methodStr $t")
-      val initialAttrs = List(
+      val spanAttrs = List(
         Attribute(McpSemantics.Attributes.MethodName, methodStr),
         Attribute(McpSemantics.Attributes.RequestId, requestIdString(message.id)),
         Attribute(McpSemantics.Attributes.NetworkTransport, networkTransport)
@@ -46,10 +46,19 @@ object OtelClient:
         case _ => Nil
       )
 
+      val metricAttrs = List(
+        Attribute(McpSemantics.Attributes.MethodName, methodStr),
+        Attribute(McpSemantics.Attributes.NetworkTransport, networkTransport)
+      ) ++ (methodStr match
+        case "tools/call" if targetOpt.isDefined =>
+          List(Attribute(McpSemantics.Attributes.GenAiOperationName, "execute_tool"))
+        case _ => Nil
+      )
+
       telemetry.tracer
         .spanBuilder(spanName)
         .withSpanKind(SpanKind.Client)
-        .addAttributes(initialAttrs)
+        .addAttributes(spanAttrs)
         .build
         .use { span =>
           for
@@ -68,7 +77,7 @@ object OtelClient:
                            _ <- span.addAttribute(Attribute(McpSemantics.Attributes.ErrorType, exName))
                            _ <- telemetry.metrics.clientOperationDuration.record(
                                   durationSec,
-                                  initialAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, exName)
+                                  metricAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, exName)
                                 )
                            res <- F.raiseError[JsonRpcMessage](ex)
                          yield res
@@ -81,13 +90,13 @@ object OtelClient:
                                _ <- span.addAttribute(Attribute(McpSemantics.Attributes.ErrorType, codeStr))
                                _ <- telemetry.metrics.clientOperationDuration.record(
                                       durationSec,
-                                      initialAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, codeStr)
+                                      metricAttrs :+ Attribute(McpSemantics.Attributes.ErrorType, codeStr)
                                     )
                              yield replyMsg
                            case _ =>
                              for
                                _ <- span.setStatus(StatusCode.Ok)
-                               _ <- telemetry.metrics.clientOperationDuration.record(durationSec, initialAttrs)
+                               _ <- telemetry.metrics.clientOperationDuration.record(durationSec, metricAttrs)
                              yield replyMsg
           yield reply
         }

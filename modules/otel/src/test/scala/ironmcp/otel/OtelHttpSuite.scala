@@ -515,3 +515,36 @@ class OtelHttpSuite extends CatsEffectSuite:
       assert(out.exists(_.contains("\"done\":true")), s"missing stream reply: $out")
       assertEquals(spans.map(_.getName).toSet, Set("tools/call echo", "events/stream alerts"))
       assert(spans.forall(_.getAttributes.get(JAttributeKey.stringKey("network.transport")) == "pipe"))
+
+  test("OtelStdio.pipe discovers known tools via OtelServer.instrument for metric cardinality protection"):
+    val unknownCall = callBody("unregistered_stdio_tool").replace(""""id":1""", """"id":2""")
+    for
+      (tel, _, metricReader) <- setupTelemetry()
+      out <- fs2.Stream
+               .emits(List(callBody("echo"), unknownCall))
+               .through(OtelStdio.pipe(defaultServer, tel))
+               .compile
+               .toList
+      metrics = metricReader.collectAllMetrics().asScala.toList
+      dur     = metrics.find(_.getName == McpSemantics.Metrics.ServerOperationDuration).getOrElse(fail("no duration metric"))
+      names   = dur.getHistogramData.getPoints.asScala.flatMap(pt => Option(pt.getAttributes.get(JAttributeKey.stringKey("gen_ai.tool.name")))).toSet
+    yield
+      assert(out.exists(_.contains("Echo: hi")))
+      assertEquals(names, Set("echo", "unknown"))
+
+  test("OtelHttp.routes and routesFor forward effectful paramHeadersF"):
+    val dynamicLookup: (String, Option[Json]) => IO[Map[String, String]] = (method, _) =>
+      IO.pure(if method == "tools/call" then Map("message" -> "Message") else Map.empty)
+    for
+      (telemetry, _, _) <- setupTelemetry()
+      appRoutes = OtelHttp.routes(defaultServer, telemetry, McpHttp.Config(), dynamicLookup).orNotFound
+      appFor    = OtelHttp.routesFor[IO](telemetry, McpHttp.Config(), dynamicLookup)(_ => IO.pure(Right(defaultServer))).orNotFound
+      missing1 <- post(appRoutes, callBody("echo"), standardHeaders)
+      ok1      <- post(appRoutes, callBody("echo"), ("Mcp-Param-Message" -> "hi") :: standardHeaders)
+      missing2 <- post(appFor, callBody("echo"), standardHeaders)
+      ok2      <- post(appFor, callBody("echo"), ("Mcp-Param-Message" -> "hi") :: standardHeaders)
+    yield
+      assertEquals(missing1._1, Status.BadRequest)
+      assertEquals(ok1._1, Status.Ok)
+      assertEquals(missing2._1, Status.BadRequest)
+      assertEquals(ok2._1, Status.Ok)
