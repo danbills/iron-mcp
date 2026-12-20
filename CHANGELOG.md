@@ -7,10 +7,18 @@ All notable changes to iron-mcp. Versions follow [Semantic Versioning](https://s
 ### Fixed
 
 - **`iron-mcp-core`**: Reading a resource that does not exist answers `-32602` (Invalid Params) with the URI in `data`, as revision 2026-07-28 requires (SEP-2164), instead of the `-32002` of earlier revisions. This covers every server that wraps `McpServer` (tasks, events, skills, OpenTelemetry) and Views served by `UiResources`. Providers need no change: they still raise `McpException.resourceNotFound`, and `ResourceProvider.all` still tries the next provider. **If your client compares the code with `ErrorCode.ResourceNotFound`, use `error.isResourceNotFound` instead.**
+- **`iron-mcp-eventlog`**: Tolerate crash-truncated multi-byte UTF-8 on the last journal line, truncate torn tails before starting a new segment so a second crash cannot brick recovery, and skip snapshots on release after `JournalFailed`.
+- **`iron-mcp-events` / `iron-mcp-events-http`**: Use overflow-safe `BigInt` arithmetic for webhook replay-window timestamp checks (fixing `Long.MinValue` overflow), and block deprecated RFC 4291 IPv4-compatible IPv6 `::/96` in `SsrfGuard`.
+- **`iron-mcp-auth`**: Block `::/96` in `ClientMetadataDocument`, catch malformed `%` escapes and cap/length-prefix `jti` in `ClientRegistry`, enforce `maxBodyBytes` before form decoding / reject non-string `typ` / audit missing `sub` / validate single-`@` emails in `IdJagIssuer`, and remove stored refresh tokens in `DownstreamAuth.current` only on terminal errors (`invalid_grant`/`invalid_token`).
+- **`iron-mcp-otel`**: Drop high-cardinality attributes (`RequestId`, `SessionId`, raw tool/URI/prompt) from `OtelServer` and `OtelClient` duration histograms, and populate `knownTools` in `OtelStdio`.
+- **`iron-mcp-core` / `iron-mcp-skills`**: Add a cursor cycle guard in `McpClient.all`, bump the default client version to `0.15.0`, and raise `McpException.resourceNotFound` for missing `skill://` reads in `McpSkills`.
+- **`iron-mcp-apps` / build / `it`**: Honor `TraceArgs(format)` in `TraceApp.tool` while preserving `TraceReport` structured output, harden `TraceApp` inline JS, replace the `project/Mcpb.scala` tool-name regex with a recursive-descent JSON parser, and update the `it/inspector.test.ts` fallback path to `scala-3.10.1`.
 
 ### Added
 
 - **`iron-mcp-protocol`**: `JsonRpcError#isResourceNotFound` recognises both codes, so a client also understands servers that still send `-32002`.
+- **`iron-mcp-core`**: URL-mode elicitation support in `McpClient` / `InputHandlers` (`elicitUrl`, `ElicitationCapability.url`).
+- **`iron-mcp-auth` / `iron-mcp-otel`**: `paramHeadersF` overloads on `McpAuthServer` and `OtelHttp`, plus `OtelHttp.traceRequests` so `OtelAuth.audit` records `mcp.auth.decision` span events on early `401`/`403`/`503` responses.
 
 ### Changed
 
