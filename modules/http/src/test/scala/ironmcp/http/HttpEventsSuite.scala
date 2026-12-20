@@ -739,3 +739,47 @@ class HttpEventsSuite extends CatsEffectSuite:
       assertEquals(r2.status, Status.BadRequest)
       assertEquals(r3.status, Status.Ok)
       assertEquals(r4.status, Status.Ok)
+
+  private val floodBody =
+    s"""{"jsonrpc":"2.0","id":21,"method":"tools/list","params":{"_meta":$requestMetaStr}}"""
+
+  private def floodRequest: Request[IO] =
+    Request[IO](Method.POST, uri"/mcp")
+      .withEntity(floodBody)
+      .withContentType(`Content-Type`(MediaType.application.json))
+      .putHeaders(
+        Header.Raw(CIString("Accept"), "application/json, text/event-stream"),
+        Header.Raw(McpHeaders.ProtocolVersion, LatestProtocolVersion),
+        Header.Raw(McpHeaders.Method, "tools/list"),
+        Header.Raw(CIString("Host"), "localhost")
+      )
+
+  private val tick = new JsonRpcMessage.Notification("notifications/progress", Some(Json.obj()))
+
+  test("a client that does not read holds its own request back, and all it was sent still arrives"):
+    for
+      sent <- Ref.of[IO, Int](0)
+      total = 1000
+      server = customEventServer { (req, emit) =>
+                 (emit(tick) *> sent.update(_ + 1)).replicateA_(total).as(Some(JsonRpcMessage.Success(req.id, Json.obj())))
+               }
+      resp   <- McpHttp.routes[IO](server).orNotFound.run(floodRequest)
+      _      <- IO.sleep(200.millis)
+      stuck  <- sent.get
+      body   <- resp.bodyText.compile.string.timeout(10.seconds)
+    yield
+      assert(stuck <= McpHttp.MaxQueuedNotifications + 2, s"$stuck notifications were queued")
+      assertEquals(body.split("notifications/progress", -1).length - 1, total)
+      assert(body.contains("\"result\""), "the reply is last")
+
+  test("hanging up cancels a request that is waiting for room, even in an uncancelable emit"):
+    for
+      cancelled <- Deferred[IO, Unit]
+      server = customEventServer { (_, emit) =>
+                 IO.uncancelable(_ => emit(tick)).foreverM.onCancel(cancelled.complete(()).void)
+               }
+      resp <- McpHttp.routes[IO](server).orNotFound.run(floodRequest)
+      _    <- IO.sleep(200.millis)
+      _    <- resp.body.take(1).compile.drain.timeout(5.seconds)
+      _    <- cancelled.get.timeout(5.seconds)
+    yield ()

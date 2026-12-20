@@ -2,7 +2,7 @@ package ironmcp
 package http
 
 import cats.data.{Kleisli, OptionT}
-import cats.effect.{Async, Concurrent, Resource}
+import cats.effect.{Async, Concurrent, Deferred, Resource}
 import cats.effect.std.Queue
 import cats.effect.syntax.all.*
 import cats.syntax.all.*
@@ -319,6 +319,9 @@ object McpHttp:
       .maxOption
       .exists(best => matches.exists(m => mediaRangeSpecificity(m.mediaRange) == best && m.qValue > QValue.Zero))
 
+  /** Per request, before a handler that emits has to wait for the client. */
+  private[http] val MaxQueuedNotifications: Int = 64
+
   private enum StreamItem:
     case Notify(notification: JsonRpcMessage.Notification)
     case Reply(reply: Option[JsonRpcMessage])
@@ -328,21 +331,28 @@ object McpHttp:
   /** Runs the request with a sink, and answers with SSE only once a
     * notification arrives ahead of the reply. One queue carries both, in order,
     * so the first item decides: a reply means nothing was emitted before it.
+    *
+    * The queue is bounded: a client that reads slowly slows its own request
+    * down instead of filling memory. Once the client is `gone`, nothing waits
+    * for room in it, so the request can always be cancelled.
     */
   private def streamed[F[_]](server: ServerHandler[F], message: JsonRpcMessage)(using F: Concurrent[F]): F[Response[F]] =
-    Queue.unbounded[F, StreamItem].flatMap { queue =>
+    (Queue.bounded[F, StreamItem](MaxQueuedNotifications), Deferred[F, Unit]).flatMapN { (queue, gone) =>
+      def offer(item: StreamItem): F[Unit] =
+        queue.tryOffer(item).ifM(F.unit, F.race(gone.get, queue.offer(item)).void)
       F.uncancelable { poll =>
         server
-          .handleEmittingRecovering(message, n => queue.offer(StreamItem.Notify(n)))
+          .handleEmittingRecovering(message, n => offer(StreamItem.Notify(n)))
           .attempt
           .flatMap {
-            case Right(reply) => queue.offer(StreamItem.Reply(reply))
-            case Left(err)    => queue.offer(StreamItem.Failed(err))
+            case Right(reply) => offer(StreamItem.Reply(reply))
+            case Left(err)    => offer(StreamItem.Failed(err))
           }
-          .onCancel(queue.offer(StreamItem.Canceled))
+          .onCancel(offer(StreamItem.Canceled))
           .start
           .flatMap { fiber =>
-            poll(queue.take).onCancel(fiber.cancel).flatMap {
+            val hangUp = gone.complete(()) *> fiber.cancel
+            poll(queue.take).onCancel(hangUp).flatMap {
               case StreamItem.Reply(reply) => F.pure(replied(reply))
               case StreamItem.Failed(err)  => F.raiseError(err)
               case StreamItem.Canceled     => F.pure(accepted)
@@ -359,7 +369,7 @@ object McpHttp:
                   case StreamItem.Failed(err)        => Stream.raiseError[F](err)
                 }
                 // A client that hangs up stops the request with it.
-                F.pure(Response[F](Status.Ok).putHeaders(protocolVersionHeader).withEntity(events.onFinalize(fiber.cancel)))
+                F.pure(Response[F](Status.Ok).putHeaders(protocolVersionHeader).withEntity(events.onFinalize(hangUp)))
             }
           }
       }

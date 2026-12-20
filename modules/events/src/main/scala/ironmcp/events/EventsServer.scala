@@ -318,7 +318,7 @@ final class EventsServer[F[_]] private (
 
     for
       _     <- emit(JsonRpcMessage.Notification(EventsMethod.Active, Some(activeParams.asJson)))
-      queue <- Queue.unbounded[F, Either[Throwable, Option[EventStreamItem]]]
+      queue <- Queue.bounded[F, Either[Throwable, Option[EventStreamItem]]](MaxQueuedItems)
       _ <- F.bracketCase(
              F.start(
                start.stream
@@ -445,6 +445,9 @@ final class EventsServer[F[_]] private (
     )
 
 object EventsServer:
+
+  /** Per stream, before its source has to wait; `ReplayBuffer` then reports a gap. */
+  private val MaxQueuedItems: Int = 64
 
   /** Configuration for [[EventsServer]]. */
   final case class Config[F[_]](

@@ -6,7 +6,7 @@ import cats.data.NonEmptyList
 import cats.effect.{Concurrent, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
-import fs2.concurrent.Topic
+import fs2.concurrent.SignallingRef
 import io.circe.{Decoder, Encoder, Json, JsonObject}
 import io.circe.syntax.*
 import io.github.iltotore.iron.*
@@ -274,10 +274,12 @@ final class EventSet[F[_]](
   def allEvents: F[List[McpEvent[F]]] =
     F.pure(events)
 
-/** Mutable [[EventProvider]] backed by a `Ref` and `fs2.concurrent.Topic` emitting `listChanged`. */
+/** Mutable [[EventProvider]] emitting `listChanged`. Changes a subscriber has not
+  * read yet reach it as one notification, so a slow subscriber never delays a change.
+  */
 final class DynamicEventSet[F[_]] private[events] (
     ref: Ref[F, List[McpEvent[F]]],
-    topic: Topic[F, Unit],
+    changes: SignallingRef[F, Long],
     val pageSize: Int
 )(using F: Concurrent[F])
     extends EventProvider[F]:
@@ -285,13 +287,13 @@ final class DynamicEventSet[F[_]] private[events] (
   override val supportsListChanged: Boolean = true
 
   override def listChanged: Stream[F, Unit] =
-    topic.subscribe(64)
+    Stream.resource(subscribeListChanged).flatten
 
   override protected[events] def pageSizeHint: Int = pageSize
 
   /** Subscribes to list-change notifications, guaranteeing registration before the resource yields. */
   override def subscribeListChanged: Resource[F, Stream[F, Unit]] =
-    topic.subscribeAwait(64)
+    changes.getAndDiscreteUpdates.map(_._2.void)
 
   def list(cursor: Option[Cursor]): F[ListEventsResult] =
     ref.get.map(EventSet.paginate(_, cursor, pageSize))
@@ -307,7 +309,7 @@ final class DynamicEventSet[F[_]] private[events] (
     ref.update { current =>
       val idx = current.indexWhere(e => (e.name: String) == (event.name: String))
       if idx >= 0 then current.updated(idx, event) else current :+ event
-    } *> topic.publish1(()).void
+    } *> changes.update(_ + 1)
 
   /** Removes an event type by name, notifying subscribers if it existed. */
   def remove(name: String): F[Boolean] =
@@ -316,11 +318,11 @@ final class DynamicEventSet[F[_]] private[events] (
         val filtered = current.filterNot(e => (e.name: String) == name)
         (filtered, filtered.size < current.size)
       }
-      .flatTap(removed => topic.publish1(()).void.whenA(removed))
+      .flatTap(removed => changes.update(_ + 1).whenA(removed))
 
   /** Atomically replaces the entire catalog and notifies subscribers. */
   def replaceAll(events: List[McpEvent[F]]): F[Unit] =
-    ref.set(events) *> topic.publish1(()).void
+    ref.set(events) *> changes.update(_ + 1)
 
 object EventSet:
 
@@ -328,7 +330,7 @@ object EventSet:
     new EventSet[F](events.toList)
 
   def dynamic[F[_]: Concurrent](initial: List[McpEvent[F]] = Nil, pageSize: Int = 50): F[DynamicEventSet[F]] =
-    (Ref.of[F, List[McpEvent[F]]](initial), Topic[F, Unit]).mapN((ref, topic) => new DynamicEventSet[F](ref, topic, pageSize))
+    (Ref.of[F, List[McpEvent[F]]](initial), SignallingRef.of[F, Long](0L)).mapN((ref, changes) => new DynamicEventSet[F](ref, changes, pageSize))
 
   private[events] def paginate[F[_]](events: List[McpEvent[F]], cursor: Option[Cursor], pageSize: Int): ListEventsResult =
     val size = math.max(1, pageSize)

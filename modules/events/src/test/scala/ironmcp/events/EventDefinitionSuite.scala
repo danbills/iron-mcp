@@ -12,6 +12,8 @@ import io.github.iltotore.iron.constraint.all.*
 import ironmcp.schema.JsonSchemaOf
 import munit.CatsEffectSuite
 
+import scala.concurrent.duration.*
+
 class EventDefinitionSuite extends CatsEffectSuite:
 
   type RepoSlug = String :| (Match["^[a-z0-9-]+/[a-z0-9-]+$"] DescribedAs "owner/repo slug")
@@ -104,3 +106,13 @@ class EventDefinitionSuite extends CatsEffectSuite:
       assert(rem)
       assert(!rem2)
       assertEquals(after.map(_.name: String), List("e.2"))
+
+  test("a subscriber that does not read never delays catalog changes"):
+    val e1 = McpEvent[IssueFilter, IssuePayload]("e.1", "first", NonEmptyList.one(EventDeliveryMode.Poll)).build[IO]()
+    for
+      dyn <- EventSet.dynamic[IO]()
+      n <- dyn.subscribeListChanged.use { updates =>
+             (1 to 500).toList.foldLeft(IO.unit)((acc, _) => acc *> dyn.register(e1)).timeout(5.seconds) *>
+               updates.take(1).compile.count.timeout(5.seconds)
+           }
+    yield assertEquals(n, 1L)
