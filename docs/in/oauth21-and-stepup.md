@@ -202,7 +202,7 @@ val dpopOnly = McpAuthServer.Config(resource, List(issuer), policy, dpop = DpopP
 | `Allowed` (default) | accepted | **refused** | accepted |
 | `Required` | refused, `WWW-Authenticate: DPoP algs="…"` | refused | accepted |
 
-The metadata advertises `dpop_signing_alg_values_supported`, and `dpop_bound_access_tokens_required` under `Required`. Proofs are checked for type, algorithm, a public `jwk` whose key made the signature, `htm`, `htu` (the resource's public URL), `iat` within two minutes, `ath`, and a `jti` not seen before (`ReplayCache`; in memory by default, `McpAuthServer.Hooks` takes a shared one for several replicas).
+The metadata advertises `dpop_signing_alg_values_supported`, and `dpop_bound_access_tokens_required` under `Required`. Proofs are checked for type, algorithm, a public `jwk` whose key made the signature, `htm`, `htu` (the resource's public URL), `iat` within two minutes, `ath`, and a `jti` not seen before (`ReplayCache`; in memory by default, `McpAuthServer.Hooks` takes a shared one for several replicas). The in-memory cache holds 200,000 proofs and refuses new ones when full; past half of that, a key that already holds 1% of it is refused, so one busy client cannot lock out the rest.
 
 On the client, a `Dpop.Key` binds the tokens and signs the proofs:
 
@@ -302,7 +302,7 @@ It serves `POST /token`, `GET /jwks` (the key authorization servers trust) and R
 
 ### Client ID Metadata Documents
 
-A client can publish its registration at an `https` URL that is its `client_id` (`draft-ietf-oauth-client-id-metadata-document-03`), so authorization servers that support it need no registration step and no shared secret. `ClientMetadataDocument` advertises `token_endpoint_auth_methods_supported` (defaulting to `["none"]`) alongside backwards-compatible singular `token_endpoint_auth_method`, `validate` refuses shared-secret methods, `client_secret` fields, private JWKs, and non-https / IP-literal / dot-segment IDs, `ClientMetadataDocument.routes` serves it, `ClientMetadataDocument.fetch` retrieves it with RFC 6890 SSRF blocking, no redirects, and a 5 KiB size cap, and `OAuthClient.clientId` uses it only where the server advertises `client_id_metadata_document_supported`.
+A client can publish its registration at an `https` URL that is its `client_id` (`draft-ietf-oauth-client-id-metadata-document-03`), so authorization servers that support it need no registration step and no shared secret. `ClientMetadataDocument` advertises `token_endpoint_auth_methods_supported` (defaulting to `["none"]`) alongside backwards-compatible singular `token_endpoint_auth_method`, `validate` refuses shared-secret methods, `client_secret` fields, private JWKs, and non-https / IP-literal / dot-segment IDs, `ClientMetadataDocument.routes` serves it, `ClientMetadataDocument.fetch(clientId)` retrieves it with RFC 6890 SSRF blocking, a connection only to the addresses it checked (so a second DNS answer cannot redirect it), no redirects, no proxy, and a 5 KiB size cap, and `OAuthClient.clientId` uses it only where the server advertises `client_id_metadata_document_supported`.
 
 ---
 
