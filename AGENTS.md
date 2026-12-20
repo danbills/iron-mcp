@@ -32,6 +32,7 @@ iron-mcp is an MCP server for Scala 3 (protocol revision 2026-07-28), cross-buil
 - `it/` — end-to-end tests in `bun test`: MCP Inspector's CLI (`bunx`, `--protocol-era modern`) against the fixture; `scripts/it.sh`
 - `modules/weather/` — example MCP server over the NWS (weather.gov) API, JVM-only: `Nws.scala` (models + `NwsOp` algebra + `Nws[G]` smart constructors), `NwsHttp4s.scala` (interpreter), `WeatherTools.scala` (tools as `Free` programs), `Main.scala` (wiring)
 - `modules/nasa/` — example MCP server over NASA's APOD API (`NASA_API_KEY`), JVM-only, same layout (`ApodOp`, `ApodHttp4s`, `ApodTools`)
+- `web/` — the Iron MCP Workshop page, Scala.js in its own sbt build (not part of the root build); `web/build.sh` links it into `site/` (`index.html` and `style.css` are committed, the generated `site/main.js` is not)
 - `build.sbt`, `project/` — sbt 2 build; `project/Mcpb.scala` writes `.mcpb` bundles (hand-written manifest JSON and zip Unix modes, since the build has no JSON or zip library)
 
 ## Build, Test, and Development Commands
