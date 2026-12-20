@@ -90,9 +90,187 @@ object Mcpb {
     val output  = new StringBuilder
     val exit = Process(binary.toString).#<(new java.io.ByteArrayInputStream(request.getBytes("UTF-8"))).!(ProcessLogger(line => output.append(line).append('\n'), _ => ()))
     if (exit != 0) sys.error(s"$binary exited with $exit while listing its tools")
-    // A tool's name is the only "name" with a string value in a tools/list
-    // reply: properties are object keys, not "name" fields.
-    "\"name\":\"([a-zA-Z0-9_-]+)\"".r.findAllMatchIn(output.toString).map(_.group(1)).toSet
+    extractToolNames(output.toString)
+  }
+
+  /** Parses a `tools/list` JSON-RPC reply (or a stream of JSON-RPC messages
+    * containing one) and returns the `name` of each entry in `result.tools`.
+    * Supports dotted SEP-986 names, arbitrary whitespace, escaped characters,
+    * and ignores nested `"name"` fields inside `inputSchema` / `properties`.
+    */
+  def extractToolNames(output: String): Set[String] = {
+    val values = parseJsonValues(output)
+    val tools = values.iterator.flatMap {
+      case JObj(fields) =>
+        fields.get("result").flatMap {
+          case JObj(resultFields) => resultFields.get("tools").collect { case JArr(items) => items }
+          case _                  => None
+        }
+      case _ => None
+    }.toSeq.headOption.getOrElse {
+      sys.error(s"tools/list response did not contain result.tools array: ${output.take(300)}")
+    }
+    tools.collect {
+      case JObj(fields) =>
+        fields.get("name") match {
+          case Some(JStr(name)) => name
+          case other            => sys.error(s"tool entry missing string name field: $other")
+        }
+      case other => sys.error(s"tool entry is not a JSON object: $other")
+    }.toSet
+  }
+
+  private sealed trait JVal
+  private final case class JObj(fields: Map[String, JVal]) extends JVal
+  private final case class JArr(items: Vector[JVal])       extends JVal
+  private final case class JStr(value: String)             extends JVal
+  private case object JOther                               extends JVal
+
+  private def parseJsonValues(input: String): Vector[JVal] = {
+    val len = input.length
+    var i   = 0
+
+    def skipWs(): Unit =
+      while (i < len && { val c = input.charAt(i); c == ' ' || c == '\t' || c == '\r' || c == '\n' }) i += 1
+
+    def expect(ch: Char): Unit = {
+      skipWs()
+      if (i >= len || input.charAt(i) != ch)
+        sys.error(s"Invalid JSON in tools/list output at offset $i: expected '$ch'")
+      i += 1
+    }
+
+    def parseHex4(): Int = {
+      if (i + 4 > len) sys.error(s"Truncated unicode escape in tools/list output at offset $i")
+      val hex = input.substring(i, i + 4)
+      i += 4
+      Integer.parseInt(hex, 16)
+    }
+
+    def parseString(): String = {
+      expect('"')
+      val sb = new StringBuilder
+      while (i < len) {
+        val c = input.charAt(i)
+        i += 1
+        if (c == '"') return sb.toString
+        else if (c == '\\') {
+          if (i >= len) sys.error(s"Unterminated escape in tools/list output at offset $i")
+          val esc = input.charAt(i)
+          i += 1
+          esc match {
+            case '"'  => sb.append('"')
+            case '\\' => sb.append('\\')
+            case '/'  => sb.append('/')
+            case 'b'  => sb.append('\b')
+            case 'f'  => sb.append('\f')
+            case 'n'  => sb.append('\n')
+            case 'r'  => sb.append('\r')
+            case 't'  => sb.append('\t')
+            case 'u'  => sb.append(parseHex4().toChar)
+            case _    => sys.error(s"Invalid escape '\\$esc' in tools/list output at offset ${i - 1}")
+          }
+        } else sb.append(c)
+      }
+      sys.error("Unterminated string in tools/list output")
+    }
+
+    def parseObject(): JObj = {
+      expect('{')
+      val b = Map.newBuilder[String, JVal]
+      skipWs()
+      if (i < len && input.charAt(i) == '}') {
+        i += 1
+        return JObj(b.result())
+      }
+      var done = false
+      while (!done) {
+        val key = parseString()
+        expect(':')
+        val value = parseValue()
+        b += (key -> value)
+        skipWs()
+        if (i >= len) sys.error("Unterminated object in tools/list output")
+        input.charAt(i) match {
+          case ',' => i += 1
+          case '}' => i += 1; done = true
+          case c   => sys.error(s"Invalid JSON in tools/list output at offset $i: expected ',' or '}', got '$c'")
+        }
+      }
+      JObj(b.result())
+    }
+
+    def parseArray(): JArr = {
+      expect('[')
+      val b = Vector.newBuilder[JVal]
+      skipWs()
+      if (i < len && input.charAt(i) == ']') {
+        i += 1
+        return JArr(b.result())
+      }
+      var done = false
+      while (!done) {
+        b += parseValue()
+        skipWs()
+        if (i >= len) sys.error("Unterminated array in tools/list output")
+        input.charAt(i) match {
+          case ',' => i += 1
+          case ']' => i += 1; done = true
+          case c   => sys.error(s"Invalid JSON in tools/list output at offset $i: expected ',' or ']', got '$c'")
+        }
+      }
+      JArr(b.result())
+    }
+
+    def parseLiteral(lit: String): JVal = {
+      if (!input.startsWith(lit, i))
+        sys.error(s"Invalid JSON literal in tools/list output at offset $i: expected '$lit'")
+      i += lit.length
+      JOther
+    }
+
+    def parseNumber(): JVal = {
+      if (i < len && input.charAt(i) == '-') i += 1
+      val digitsStart = i
+      while (i < len && input.charAt(i).isDigit) i += 1
+      if (i == digitsStart) sys.error(s"Invalid JSON number in tools/list output at offset $i")
+      if (i < len && input.charAt(i) == '.') {
+        i += 1
+        val fracStart = i
+        while (i < len && input.charAt(i).isDigit) i += 1
+        if (i == fracStart) sys.error(s"Invalid JSON number in tools/list output at offset $i")
+      }
+      if (i < len && (input.charAt(i) == 'e' || input.charAt(i) == 'E')) {
+        i += 1
+        if (i < len && (input.charAt(i) == '+' || input.charAt(i) == '-')) i += 1
+        val expStart = i
+        while (i < len && input.charAt(i).isDigit) i += 1
+        if (i == expStart) sys.error(s"Invalid JSON number in tools/list output at offset $i")
+      }
+      JOther
+    }
+
+    def parseValue(): JVal = {
+      skipWs()
+      if (i >= len) sys.error("Unexpected end of JSON in tools/list output")
+      input.charAt(i) match {
+        case '{' => parseObject()
+        case '[' => parseArray()
+        case '"' => JStr(parseString())
+        case 't' => parseLiteral("true")
+        case 'f' => parseLiteral("false")
+        case 'n' => parseLiteral("null")
+        case _   => parseNumber()
+      }
+    }
+
+    val results = Vector.newBuilder[JVal]
+    skipWs()
+    while (i < len) {
+      results += parseValue()
+      skipWs()
+    }
+    results.result()
   }
 
   /** Writes `<dir>/manifest.json` and `<dir>/server/<binary>`, and zips them into `out`. */

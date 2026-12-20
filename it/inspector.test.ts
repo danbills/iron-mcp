@@ -11,7 +11,7 @@ import { describe, expect, setDefaultTimeout, test } from "bun:test";
 setDefaultTimeout(60_000);
 
 const fixture =
-  process.env.FIXTURE ?? `${import.meta.dir}/../target/out/native0.5/scala-3.9.0/iron-mcp-fixture/iron-mcp-fixture`;
+  process.env.FIXTURE ?? `${import.meta.dir}/../target/out/native0.5/scala-3.10.1/iron-mcp-fixture/iron-mcp-fixture`;
 
 type Run = { exitCode: number; out: any; err: any };
 

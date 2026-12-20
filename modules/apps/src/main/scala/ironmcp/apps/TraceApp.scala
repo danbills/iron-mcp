@@ -5,6 +5,7 @@ import cats.Show
 import cats.effect.Sync
 import cats.syntax.all.*
 import io.circe.{Decoder, Encoder, Json}
+import io.circe.syntax.*
 import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
 import io.github.iltotore.iron.circe.given
@@ -121,6 +122,33 @@ object TraceApp:
       otlpJson       = TraceRenderer.renderJson(trace, TraceFormat.OtlpJson)
     )
 
+  private enum ReportFormat:
+    case Summary, Perfetto, Otlp, Raw
+
+  private def parseFormat(format: Option[NonEmptyString]): Either[String, ReportFormat] =
+    format.map(_.trim.toLowerCase) match
+      case None | Some("summary") => Right(ReportFormat.Summary)
+      case Some("perfetto")       => Right(ReportFormat.Perfetto)
+      case Some("otlp")           => Right(ReportFormat.Otlp)
+      case Some("raw" | "json")   => Right(ReportFormat.Raw)
+      case Some(other)            => Left(s"Unknown trace format '$other' (expected: summary, perfetto, otlp, raw, json)")
+
+  private def renderText(format: ReportFormat, trace: ServerTrace, report: TraceReport): String =
+    format match
+      case ReportFormat.Summary  => Show[TraceReport].show(report)
+      case ReportFormat.Perfetto => TraceRenderer.render(trace, TraceFormat.Perfetto)
+      case ReportFormat.Otlp     => TraceRenderer.render(trace, TraceFormat.OtlpJson)
+      case ReportFormat.Raw      => report.asJson.spaces2
+
+  private final case class RenderedTrace(text: String, report: TraceReport)
+
+  private given ToolOutput[RenderedTrace] =
+    val base = summon[ToolOutput[TraceReport]]
+    new ToolOutput[RenderedTrace]:
+      val schema: Option[ObjectSchema] = base.schema
+      def result(value: RenderedTrace): CallToolResult =
+        base.result(value.report).copy(content = List(ContentBlock.Text(value.text)))
+
   def tool[F[_]: Sync](
       recorder: TraceRecorder[F],
       name: ToolName = "server_trace"
@@ -130,7 +158,15 @@ object TraceApp:
       description = "Opens an interactive MCP App trace & performance viewer for this MCP server (waterfall timeline, P50/P95/max latencies, DAG step spans, and Perfetto / OTLP JSON / Raw JSON export).",
       title       = Some("MCP Server Trace Viewer"),
       annotations = Some(ToolAnnotations(readOnlyHint = Some(true), openWorldHint = Some(false)))
-    )(_ => recorder.snapshot.map(buildReport)).withUi(ViewUri)
+    )(args =>
+      parseFormat(args.format) match
+        case Left(err) => Sync[F].pure(Left(err))
+        case Right(fmt) =>
+          recorder.snapshot.map { trace =>
+            val report = buildReport(trace)
+            Right(RenderedTrace(renderText(fmt, trace, report), report))
+          }
+    ).withUi(ViewUri)
 
   lazy val resource: UiResource = UiResource(
     uri         = ViewUri,
@@ -214,7 +250,6 @@ object TraceApp:
       |  .wf-track { position: relative; height: 14px; border-radius: 4px; background: rgba(148, 163, 184, 0.12); overflow: hidden; }
       |  .wf-bar { position: absolute; top: 2px; bottom: 2px; border-radius: 3px; min-width: 3px; background: var(--accent); }
       |  .wf-bar.err { background: var(--bad); }
-      |  .wf-bar.dag { background: var(--indigo); }
       |  .wf-dur { text-align: right; font-family: ui-monospace, monospace; font-size: 11.5px; color: var(--muted); }
       |  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
       |  @media (max-width: 780px) { .two-col { grid-template-columns: 1fr; } }
@@ -302,7 +337,7 @@ object TraceApp:
       |      const left = ((s.startEpochNs - minNs) / totalNs) * 100;
       |      const width = Math.max(0.8, (s.durationNs / totalNs) * 100);
       |      const indent = s.parentSpanId && byId.has(s.parentSpanId) ? "padding-left:18px;" : "";
-      |      const cls = s.status === "error" ? "err" : (s.method && s.method.startsWith("dags") ? "dag" : "");
+      |      const cls = s.status === "error" ? "err" : "";
       |      return `<div class="wf-row" data-idx="${idx}" style="${indent}"><div class="wf-name" title="${esc(s.name)}">${esc(s.name)}</div><div class="wf-track"><div class="wf-bar ${cls}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"></div></div><div class="wf-dur">${Number(s.durationMs).toFixed(2)}ms</div></div>`;
       |    }).join("") || `<div class="sub">No spans recorded yet.</div>`;
       |
@@ -327,9 +362,15 @@ object TraceApp:
       |  document.getElementById("dlPerfetto").addEventListener("click", () => latest && downloadJson("mcp-trace-perfetto.json", latest.perfetto));
       |  document.getElementById("dlOtlp").addEventListener("click", () => latest && downloadJson("mcp-trace-otlp.json", latest.otlpJson));
       |  document.getElementById("cpPerfetto").addEventListener("click", () => latest && navigator.clipboard && navigator.clipboard.writeText(JSON.stringify(latest.perfetto)));
-      |  document.getElementById("refreshBtn").addEventListener("click", async () => {
-      |    const res = await rpc("tools/call", { name: toolName, arguments: {} });
-      |    if (res && res.structuredContent) render(res.structuredContent);
+      |  document.getElementById("refreshBtn").addEventListener("click", () => {
+      |    rpc("tools/call", { name: toolName, arguments: {} })
+      |      .then((res) => {
+      |        if (res && res.structuredContent) render(res.structuredContent);
+      |      })
+      |      .catch((err) => {
+      |        const sub = document.getElementById("subtitle");
+      |        if (sub) sub.textContent = `Refresh failed: ${err && err.message ? err.message : "unknown error"}`;
+      |      });
       |  });
       |  window.addEventListener("message", (e) => {
       |    const m = e.data;
@@ -347,7 +388,7 @@ object TraceApp:
       |    }
       |    if (m.method === "ui/resource-teardown" && m.id !== undefined) host.postMessage({ jsonrpc: "2.0", id: m.id, result: {} }, "*");
       |  });
-      |  new ResizeObserver(reportSize).observe(document.body);
+      |  if (document.body) new ResizeObserver(reportSize).observe(document.body);
       |  rpc("ui/initialize", { appInfo: { name: "iron-mcp-trace-viewer", version: "0.1.0" }, appCapabilities: {}, protocolVersion: "2026-01-26" })
       |    .then((res) => {
       |      if (res && res.hostContext) {
