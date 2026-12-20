@@ -99,7 +99,7 @@ object McpSkills:
           else
             run(SkillOp.ReadFile(params.uri)).flatMap {
               case Some(contents) => F.pure(ReadResourceResult(List(contents), ttl, scope))
-              case None           => F.raiseError(McpException(unknown))
+              case None           => F.raiseError(McpException.resourceNotFound(params.uri))
             }
         else base.resources.fold(F.raiseError[ReadResourceResult | InputRequiredResult](McpException.resourceNotFound(params.uri)))(_.read(params))
 

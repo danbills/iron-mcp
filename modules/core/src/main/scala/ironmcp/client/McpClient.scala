@@ -21,22 +21,37 @@ import scala.concurrent.duration.*
 final case class InputHandlers[F[_]](
     elicitation: Option[ElicitFormParams => F[ElicitResult]] = None,
     sampling: Option[CreateMessageParams => F[CreateMessageResult]] = None,
-    roots: Option[F[List[Root]]] = None
+    roots: Option[F[List[Root]]] = None,
+    elicitUrl: Option[ElicitUrlParams => F[ElicitResult]] = None
 ):
   def capabilities: ClientCapabilities =
+    val elicitationCap = Option.when(elicitation.isDefined || elicitUrl.isDefined)(
+      ElicitationCapability(
+        form = elicitation.map(_ => JsonObject.empty),
+        url = elicitUrl.map(_ => JsonObject.empty)
+      )
+    )
     ClientCapabilities(
-      elicitation = elicitation.map(_ => ElicitationCapability(form = Some(JsonObject.empty))),
+      elicitation = elicitationCap,
       sampling = sampling.map(_ => SamplingCapability()),
       roots = roots.map(_ => JsonObject.empty)
     )
 
   /** Both sets of handlers; where both have one, `other`'s wins. */
   def ++(other: InputHandlers[F]): InputHandlers[F] =
-    InputHandlers(other.elicitation.orElse(elicitation), other.sampling.orElse(sampling), other.roots.orElse(roots))
+    InputHandlers(
+      other.elicitation.orElse(elicitation),
+      other.sampling.orElse(sampling),
+      other.roots.orElse(roots),
+      other.elicitUrl.orElse(elicitUrl)
+    )
 
 object InputHandlers:
   def none[F[_]]: InputHandlers[F] = InputHandlers[F]()
   def elicitation[F[_]](handler: ElicitFormParams => F[ElicitResult]): InputHandlers[F] = InputHandlers(elicitation = Some(handler))
+
+  /** Answers URL-mode `elicitation/create` requests. */
+  def elicitUrl[F[_]](handler: ElicitUrlParams => F[ElicitResult]): InputHandlers[F] = InputHandlers(elicitUrl = Some(handler))
 
   /** Runs the server's `sampling/createMessage` on the client's model. */
   def sampling[F[_]](handler: CreateMessageParams => F[CreateMessageResult]): InputHandlers[F] = InputHandlers(sampling = Some(handler))
@@ -189,7 +204,10 @@ final class McpClient[F[_]] private (
         def decoded[P: Decoder]: F[P] =
           F.fromEither(params.getOrElse(Json.obj()).as[P].leftMap(f => McpClientError.Malformed(s"input request '$key': ${f.getMessage}")))
         val answered: Option[F[Json]] = (method: String) match
-          case "elicitation/create"     => handlers.elicitation.map(h => decoded[ElicitFormParams].flatMap(h).map(_.asJson))
+          case "elicitation/create" =>
+            val isUrlMode = params.exists(_.hcursor.get[String]("mode").contains("url"))
+            if isUrlMode then handlers.elicitUrl.map(h => decoded[ElicitUrlParams].flatMap(h).map(_.asJson))
+            else handlers.elicitation.map(h => decoded[ElicitFormParams].flatMap(h).map(_.asJson))
           case "sampling/createMessage" => handlers.sampling.map(h => decoded[CreateMessageParams].flatMap(h).map(_.asJson))
           case "roots/list"             => handlers.roots.map(_.map(roots => ListRootsResult(roots).asJson))
           case _                        => None
@@ -203,9 +221,12 @@ final class McpClient[F[_]] private (
       .addAll(Option.when(retry.inputResponses.nonEmpty)("inputResponses" -> retry.inputResponses.asJson))
 
   private def all[A](fetch: Option[String] => F[(List[A], Option[Cursor])]): F[List[A]] =
-    F.tailRecM((Option.empty[String], List.empty[A])) { (cursor, acc) =>
+    F.tailRecM((Option.empty[String], Set.empty[String], List.empty[A])) { (cursor, seen, acc) =>
       fetch(cursor).map { (items, next) =>
-        next.map(c => (Some(c: String), acc ++ items)).toLeft(acc ++ items)
+        val combined = acc ++ items
+        next match
+          case Some(c) if !seen.contains(c) => Left((Some(c: String), seen + (c: String), combined))
+          case _                            => Right(combined)
       }
     }
 
@@ -213,7 +234,7 @@ object McpClient:
 
   def apply[F[_]](
       transport: ClientTransport[F],
-      info: Implementation = Implementation(name = "iron-mcp-client", version = "0.5.0"),
+      info: Implementation = Implementation(name = "iron-mcp-client", version = "0.15.0"),
       handlers: InputHandlers[F] = InputHandlers.none[F],
       extensions: Map[String, JsonObject] = Map.empty
   )(using F: MonadThrow[F], R: Ref.Make[F]): F[McpClient[F]] =

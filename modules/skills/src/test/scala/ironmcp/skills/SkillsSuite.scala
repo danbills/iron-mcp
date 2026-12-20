@@ -9,7 +9,7 @@ import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
 import ironmcp.client.{ClientTransport, McpClient, McpClientError}
 import ironmcp.protocol.*
-import ironmcp.server.{McpServer, ResourceProvider}
+import ironmcp.server.{McpException, McpServer, ResourceProvider}
 import ironmcp.transport.{Stdio, Wire}
 import munit.CatsEffectSuite
 
@@ -577,3 +577,59 @@ final class SkillsSuite extends CatsEffectSuite:
     ).flatMap(_.as[GetSkillResult])
     assertEquals(omittedGet.map(_.resultType), Right(ResultType.Complete))
     assertEquals(omittedGet.map(_.skill.frontmatter("topNull")), Right(Some(Json.Null)))
+
+  test("missing skill:// reads return resourceNotFound (isResourceNotFound = true) and ResourceProvider.all falls through") {
+    catalog.use { snapshot =>
+      val base   = McpServer[IO](Implementation("skills-test", "1"))
+      val server = McpSkills.server(base, snapshot.interpreter[IO])
+      val skillsResources = server.resources.getOrElse(fail("Expected skills ResourceProvider"))
+      val fallback = new ResourceProvider[IO]:
+        def list(params: ListResourcesParams): IO[ListResourcesResult] =
+          IO.pure(ListResourcesResult(Nil, 0L, CacheScope.`private`))
+        def read(params: ReadResourceParams): IO[ReadResourceResult | InputRequiredResult] =
+          IO.pure(ReadResourceResult(List(ResourceContents.Text(params.uri, "fallback")), 0L, CacheScope.`private`))
+      val combined = ResourceProvider.all(skillsResources, fallback)
+      val meta     = RequestMeta(LatestProtocolVersion, ClientCapabilities())
+      val missing  = ReadResourceParams("skill://sample/does-not-exist.md", meta)
+      val invalid  = ReadResourceParams("skill://sample/../escape.md", meta)
+      for
+        c           <- client(server)
+        wireMissing <- c.readResource("skill://sample/does-not-exist.md").attempt
+        wireInvalid <- c.readResource("skill://sample/../escape.md").attempt
+        directMiss  <- skillsResources.read(missing).attempt
+        directBad   <- skillsResources.read(invalid).attempt
+        fellThrough <- combined.read(missing)
+        badBlocked  <- combined.read(invalid).attempt
+      yield
+        wireMissing match
+          case Left(McpClientError.Rpc(error)) =>
+            assertEquals(error.code, ErrorCode.InvalidParams)
+            assert(error.isResourceNotFound, s"Expected isResourceNotFound=true, got $error")
+            assertEquals(error.data.flatMap(_.hcursor.get[String]("uri").toOption), Some("skill://sample/does-not-exist.md"))
+          case other => fail(s"Expected Rpc resourceNotFound error, got $other")
+        wireInvalid match
+          case Left(McpClientError.Rpc(error)) =>
+            assertEquals(error.code, ErrorCode.InvalidParams)
+            assert(!error.isResourceNotFound, s"Expected isResourceNotFound=false for invalid URI, got $error")
+          case other => fail(s"Expected Rpc invalid URI error, got $other")
+        directMiss match
+          case Left(McpException(error)) =>
+            assertEquals(error.code, ErrorCode.ResourceNotFound)
+            assert(error.isResourceNotFound, s"Expected isResourceNotFound=true, got $error")
+          case other => fail(s"Expected McpException.resourceNotFound, got $other")
+        directBad match
+          case Left(McpException(error)) =>
+            assertEquals(error.code, ErrorCode.InvalidParams)
+            assert(!error.isResourceNotFound, s"Expected isResourceNotFound=false for invalid URI, got $error")
+          case other => fail(s"Expected McpException(InvalidParams), got $other")
+        assertEquals(
+          fellThrough.asInstanceOf[ReadResourceResult].contents,
+          List(ResourceContents.Text("skill://sample/does-not-exist.md", "fallback"))
+        )
+        badBlocked match
+          case Left(McpException(error)) =>
+            assertEquals(error.code, ErrorCode.InvalidParams)
+            assert(!error.isResourceNotFound)
+          case other => fail(s"Expected invalid URI not to fall through, got $other")
+    }
+  }

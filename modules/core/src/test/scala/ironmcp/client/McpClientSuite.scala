@@ -4,6 +4,7 @@ package client
 import cats.effect.IO
 import io.circe.syntax.*
 import io.circe.{Json, JsonObject}
+import io.github.iltotore.iron.*
 import io.github.iltotore.iron.autoRefine
 import ironmcp.protocol.*
 import munit.CatsEffectSuite
@@ -178,3 +179,93 @@ class McpClientSuite extends CatsEffectSuite:
         Some(Map(tasksExt -> JsonObject.empty, eventsExt -> JsonObject.empty, customExt -> customV2))
       )
       assertEquals(wireExtensions(requests(4)), Some(Map(tasksExt -> JsonObject.empty, eventsExt -> JsonObject.empty)))
+
+  test("default client info version is 0.15.0"):
+    scripted(ok(Json.obj())).map { (client, _) =>
+      assertEquals(client.info.version: String, "0.15.0")
+    }
+
+  test("InputHandlers declares form and url elicitation capabilities independently and merges both"):
+    val formOnly = InputHandlers.elicitation[IO](_ => IO.pure(ElicitResult(ElicitAction.Decline)))
+    val urlOnly  = InputHandlers.elicitUrl[IO](_ => IO.pure(ElicitResult(ElicitAction.Accept)))
+    val urlAlt   = InputHandlers.elicitUrl[IO](_ => IO.pure(ElicitResult(ElicitAction.Cancel)))
+    val both     = formOnly ++ urlOnly
+    val replaced = urlOnly ++ urlAlt
+
+    assertEquals(InputHandlers.none[IO].capabilities.elicitation, None)
+    assertEquals(formOnly.capabilities.elicitation, Some(ElicitationCapability(form = Some(JsonObject.empty), url = None)))
+    assertEquals(urlOnly.capabilities.elicitation, Some(ElicitationCapability(form = None, url = Some(JsonObject.empty))))
+    assertEquals(
+      both.capabilities.elicitation,
+      Some(ElicitationCapability(form = Some(JsonObject.empty), url = Some(JsonObject.empty)))
+    )
+    val urlReq = InputRequest.elicitUrl(ElicitUrlParams("Sign in", "https://example.com/auth", "e-1")).asJson
+    for
+      (client, _) <- scripted(ok(Json.obj()), replaced)
+      ans         <- client.answer("k", urlReq)
+    yield assertEquals(ans.as[ElicitResult], Right(ElicitResult(ElicitAction.Cancel)))
+
+  test("answer dispatches elicitation/create by mode for url and form requests"):
+    val urlParams  = ElicitUrlParams("Sign in", "https://example.com/login", "elicit-1")
+    val formParams = ElicitFormParams("Enter name", ObjectSchema.empty, mode = Some("form"))
+    val formNoMode = Json.obj(
+      "method" -> (InputRequest.ElicitMethod: String).asJson,
+      "params" -> Json.obj("message" -> "Enter name".asJson, "requestedSchema" -> ObjectSchema.empty.asJson)
+    )
+    val badUrlParams = Json.obj(
+      "method" -> (InputRequest.ElicitMethod: String).asJson,
+      "params" -> Json.obj("mode" -> "url".asJson, "message" -> "Sign in".asJson)
+    )
+    val badMode = Json.obj(
+      "method" -> (InputRequest.ElicitMethod: String).asJson,
+      "params" -> Json.obj("mode" -> "sms".asJson, "message" -> "hi".asJson, "requestedSchema" -> ObjectSchema.empty.asJson)
+    )
+    val formHandler = InputHandlers.elicitation[IO](p => IO.pure(ElicitResult(ElicitAction.Accept, Some(JsonObject("msg" -> (p.message: String).asJson)))))
+    val urlHandler  = InputHandlers.elicitUrl[IO](p => IO.pure(ElicitResult(ElicitAction.Accept, Some(JsonObject("id" -> (p.elicitationId: String).asJson)))))
+    for
+      (formOnly, _)  <- scripted(ok(Json.obj()), formHandler)
+      (urlOnly, _)   <- scripted(ok(Json.obj()), urlHandler)
+      (both, _)      <- scripted(ok(Json.obj()), formHandler ++ urlHandler)
+      urlOk          <- urlOnly.answer("u", InputRequest.elicitUrl(urlParams).asJson)
+      urlBothOk      <- both.answer("u", InputRequest.elicitUrl(urlParams).asJson)
+      urlMissing     <- formOnly.answer("u", InputRequest.elicitUrl(urlParams).asJson).attempt
+      urlMalformed   <- urlOnly.answer("u", badUrlParams).attempt
+      formOk         <- formOnly.answer("f", InputRequest.elicit(formParams).asJson)
+      formNoModeOk   <- formOnly.answer("f", formNoMode)
+      formMissing    <- urlOnly.answer("f", InputRequest.elicit(formParams).asJson).attempt
+      formBadMode    <- formOnly.answer("f", badMode).attempt
+    yield
+      assertEquals(urlOk.as[ElicitResult], Right(ElicitResult(ElicitAction.Accept, Some(JsonObject("id" -> "elicit-1".asJson)))))
+      assertEquals(urlBothOk.as[ElicitResult], Right(ElicitResult(ElicitAction.Accept, Some(JsonObject("id" -> "elicit-1".asJson)))))
+      assertEquals(urlMissing.left.toOption, Some(McpClientError.UnsupportedInputRequest("u", "elicitation/create")))
+      assert(urlMalformed.left.exists(_.isInstanceOf[McpClientError.Malformed]), urlMalformed.toString)
+      assertEquals(formOk.as[ElicitResult], Right(ElicitResult(ElicitAction.Accept, Some(JsonObject("msg" -> "Enter name".asJson)))))
+      assertEquals(formNoModeOk.as[ElicitResult], Right(ElicitResult(ElicitAction.Accept, Some(JsonObject("msg" -> "Enter name".asJson)))))
+      assertEquals(formMissing.left.toOption, Some(McpClientError.UnsupportedInputRequest("f", "elicitation/create")))
+      assert(formBadMode.left.exists(_.isInstanceOf[McpClientError.Malformed]), formBadMode.toString)
+
+  test("allTools stops on repeated nextCursor instead of looping forever"):
+    def toolPage(name: String, next: String): Json =
+      Json.obj(
+        "tools"      -> Json.arr(Tool(name = name.assume, inputSchema = ObjectSchema.empty).asJson),
+        "ttlMs"      -> 0.asJson,
+        "cacheScope" -> "private".asJson,
+        "nextCursor" -> next.asJson
+      )
+    for
+      (selfLoop, selfSent) <- scripted(r => JsonRpcMessage.Success(r.id, toolPage("t", "c1")))
+      selfTools            <- selfLoop.allTools
+      selfRequests         <- selfSent
+      (cycle, cycleSent)   <- scripted { r =>
+                                params(r)("cursor").flatMap(_.asString) match
+                                  case None       => JsonRpcMessage.Success(r.id, toolPage("t0", "c1"))
+                                  case Some("c1") => JsonRpcMessage.Success(r.id, toolPage("t1", "c2"))
+                                  case Some(_)    => JsonRpcMessage.Success(r.id, toolPage("t2", "c1"))
+                              }
+      cycleTools           <- cycle.allTools
+      cycleRequests        <- cycleSent
+    yield
+      assertEquals(selfTools.map(_.name: String), List("t", "t"))
+      assertEquals(selfRequests.size, 2)
+      assertEquals(cycleTools.map(_.name: String), List("t0", "t1", "t2"))
+      assertEquals(cycleRequests.size, 3)
