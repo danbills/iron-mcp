@@ -18,6 +18,7 @@ import java.security.{KeyPair, KeyPairGenerator, MessageDigest, SecureRandom}
 import java.util.Base64
 import javax.crypto.{Cipher, SecretKey}
 import javax.crypto.spec.{GCMParameterSpec, SecretKeySpec}
+import scala.collection.immutable.TreeMap
 import scala.concurrent.duration.*
 
 /** Whether this resource server takes DPoP-bound tokens (RFC 9449).
@@ -163,28 +164,70 @@ trait ReplayCache[F[_]]:
   /** `true` the first time `key` is seen before `until`, `false` after. */
   def firstUse(key: String, until: Long): F[Boolean]
 
+  /** [[firstUse]], naming who presented the key (a DPoP key thumbprint, a
+    * client id), so a cache with limited room can keep one caller from using
+    * all of it. `key` alone must already be unique across callers.
+    */
+  def firstUseBy(@annotation.unused caller: String, key: String, until: Long): F[Boolean] = firstUse(key, until)
+
 object ReplayCache:
   /** In one process. Several replicas need a shared store (Valkey, with
     * `SET key 1 NX EXAT until`).
+    *
+    * Keys are dropped once they expire. A full cache refuses rather than
+    * forget (fail closed), so past half of `maxEntries` a caller that already
+    * holds 1% of them is refused: one busy or hostile caller cannot lock out
+    * the rest.
     */
-  def inMemory[F[_]: Sync](maxEntries: Int = 100000): F[ReplayCache[F]] =
-    Ref.of[F, Map[String, Long]](Map.empty).map(fromRef(_, maxEntries))
+  def inMemory[F[_]: Sync](maxEntries: Int = 200000): F[ReplayCache[F]] =
+    Ref.of[F, Seen](Seen.empty).map(fromRef(_, maxEntries))
 
   /** For constructors that cannot run an effect: the state is allocated
     * eagerly, once, as `Ref.unsafe` does.
     */
-  def unsafeInMemory[F[_]: Sync](maxEntries: Int = 100000): ReplayCache[F] =
-    fromRef(Ref.unsafe[F, Map[String, Long]](Map.empty), maxEntries)
+  def unsafeInMemory[F[_]: Sync](maxEntries: Int = 200000): ReplayCache[F] =
+    fromRef(Ref.unsafe[F, Seen](Seen.empty), maxEntries)
 
-  private def fromRef[F[_]: Sync](ref: Ref[F, Map[String, Long]], maxEntries: Int): ReplayCache[F] =
-    (key, until) =>
+  /** @param held     how many live keys each named caller has
+    * @param expiring the same keys by expiry, so dropping them needs no scan
+    */
+  private final case class Seen(
+      keys: Set[String],
+      held: Map[String, Int],
+      expiring: TreeMap[Long, List[(String, Option[String])]]
+  ):
+    def purged(now: Long): Seen =
+      val gone = expiring.rangeUntil(now)
+      if gone.isEmpty then this
+      else
+        gone.valuesIterator.flatten.foldLeft(copy(expiring = expiring.rangeFrom(now))) { case (s, (key, caller)) =>
+          s.copy(keys = s.keys - key, held = caller.fold(s.held)(c => s.held.updatedWith(c)(_.map(_ - 1).filter(_ > 0))))
+        }
+
+    def hasRoom(caller: Option[String], maxEntries: Int): Boolean =
+      keys.size < maxEntries &&
+        (keys.size < maxEntries / 2 || caller.forall(c => held.getOrElse(c, 0) < math.max(1, maxEntries / 100)))
+
+    def added(key: String, caller: Option[String], until: Long): Seen =
+      Seen(
+        keys + key,
+        caller.fold(held)(c => held.updated(c, held.getOrElse(c, 0) + 1)),
+        expiring.updated(until, (key, caller) :: expiring.getOrElse(until, Nil))
+      )
+
+  private object Seen:
+    val empty: Seen = Seen(Set.empty, Map.empty, TreeMap.empty)
+
+  private def fromRef[F[_]: Sync](ref: Ref[F, Seen], maxEntries: Int): ReplayCache[F] = new ReplayCache[F]:
+    def firstUse(key: String, until: Long): F[Boolean]                                    = use(None, key, until)
+    override def firstUseBy(caller: String, key: String, until: Long): F[Boolean] = use(Some(caller), key, until)
+
+    private def use(caller: Option[String], key: String, until: Long): F[Boolean] =
       Sync[F].realTime.flatMap { now =>
         ref.modify { seen =>
-          if seen.get(key).exists(_ >= now.toSeconds) then (seen, false)
-          else
-            val live = if seen.size >= maxEntries then seen.filter(_._2 >= now.toSeconds) else seen
-            // Full of live entries: refuse rather than forget (fail closed).
-            if live.size >= maxEntries then (live, false) else (live.updated(key, until), true)
+          val live = seen.purged(now.toSeconds)
+          if live.keys.contains(key) || !live.hasRoom(caller, maxEntries) then (live, false)
+          else (live.added(key, caller, until), true)
         }
       }
 
@@ -303,7 +346,7 @@ object Dpop:
       case Left(e) => e.asLeft[Proof].pure[F]
       case Right(p) =>
         replay
-          .firstUse(s"${p.thumbprint}:${p.jti}", p.iat + settings.window.toSeconds + settings.clockSkew.toSeconds)
+          .firstUseBy(p.thumbprint, s"${p.thumbprint}:${p.jti}", p.iat + settings.window.toSeconds + settings.clockSkew.toSeconds)
           .map(first => Either.cond(first, p, AuthError.InvalidDpopProof("the proof was already used")))
 
   /** A client's DPoP key: it signs a proof for each request.

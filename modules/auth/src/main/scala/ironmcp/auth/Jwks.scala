@@ -7,7 +7,6 @@ import io.circe.*
 import io.circe.syntax.*
 import ironmcp.protocol.WireCodec
 import org.http4s.*
-import org.http4s.circe.CirceEntityDecoder.*
 import org.http4s.client.Client
 import org.http4s.headers.`Cache-Control`
 
@@ -299,7 +298,7 @@ object JwksProvider:
       client.run(Request[F](Method.GET, uri)).use { response =>
         if !response.status.isSuccess then F.raiseError(new RuntimeException(s"JWKS fetch from $uri: ${response.status}"))
         else
-          response.as[JwksKeySet].map { set =>
+          BoundedBody.json[F, JwksKeySet](response).map { set =>
             val maxAge = response.headers.get[`Cache-Control`].flatMap(_.values.collectFirst {
               case CacheDirective.`max-age`(age) => age.toSeconds.seconds
             })

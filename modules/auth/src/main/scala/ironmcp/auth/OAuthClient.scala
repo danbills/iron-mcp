@@ -8,7 +8,6 @@ import io.circe.Codec
 import ironmcp.client.McpClientError
 import ironmcp.protocol.WireCodec
 import org.http4s.*
-import org.http4s.circe.CirceEntityDecoder.*
 import org.http4s.client.Client
 
 import java.net.URI
@@ -150,7 +149,7 @@ final class OAuthClient[F[_]](http: Client[F], random: SecureRandom[F], trust: S
         OAuthError.NoResourceMetadata(s"'$resourceMetadataUrl' is not on the origin of '$resource'")
       )
       uri      <- F.fromEither(Uri.fromString(resourceMetadataUrl)).adaptError(e => OAuthError.NoResourceMetadata(e.getMessage))
-      metadata <- http.expect[ProtectedResourceMetadata](uri).adaptError { case e => OAuthError.NoResourceMetadata(e.getMessage) }
+      metadata <- BoundedBody.get[F, ProtectedResourceMetadata](http, uri).adaptError { case e => OAuthError.NoResourceMetadata(e.getMessage) }
       _ <- F.raiseWhen(normalize(metadata.resource) != normalize(resource))(OAuthError.ResourceMismatch(resource, metadata.resource))
       issuer <- metadata.authorization_servers.find(trust) match
         case Some(found) => F.pure(found)
@@ -179,9 +178,9 @@ final class OAuthClient[F[_]](http: Client[F], random: SecureRandom[F], trust: S
         def attempt(remaining: List[String]): F[AuthorizationServerMetadata] = remaining match
           case Nil => F.raiseError(OAuthError.NoAuthorizationServerMetadata(issuer))
           case next :: rest =>
-            http.expectOption[AuthorizationServerMetadata](Request[F](Method.GET, Uri.unsafeFromString(next))).attempt.flatMap {
-              case Right(Some(found)) => F.pure(found)
-              case _                  => attempt(rest)
+            BoundedBody.get[F, AuthorizationServerMetadata](http, Uri.unsafeFromString(next)).attempt.flatMap {
+              case Right(found) => F.pure(found)
+              case Left(_)      => attempt(rest)
             }
         attempt(candidates).flatTap { found =>
           F.raiseWhen(normalize(found.issuer) != normalize(issuer))(OAuthError.IssuerMismatch(issuer, found.issuer)) *>

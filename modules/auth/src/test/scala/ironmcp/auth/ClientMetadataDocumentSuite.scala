@@ -257,9 +257,9 @@ class ClientMetadataDocumentSuite extends CatsEffectSuite:
       app = HttpApp[IO] { req =>
         seenAccept.set(req.headers.get[Accept]) *> routes.orNotFound(req)
       }
-      fetched  <- ClientMetadataDocument.fetch(Client.fromHttpApp(app), validClientId, publicConfig)
+      fetched  <- ClientMetadataDocument.fetchUsing(Client.fromHttpApp(app), validClientId, publicConfig)
       accept   <- seenAccept.get
-      plusJson <- ClientMetadataDocument.fetch(Client.fromHttpApp(plusJsonApp), validClientId, publicConfig)
+      plusJson <- ClientMetadataDocument.fetchUsing(Client.fromHttpApp(plusJsonApp), validClientId, publicConfig)
     yield
       assertEquals(fetched, Right(doc))
       assertEquals(accept, Some(Accept(MediaType.application.json)))
@@ -276,7 +276,7 @@ class ClientMetadataDocumentSuite extends CatsEffectSuite:
               Response[IO](st).putHeaders(Location(Uri.unsafeFromString("https://other.example/client.json")))
             )
           }
-          res   <- ClientMetadataDocument.fetch(Client.fromHttpApp(app), validClientId, publicConfig)
+          res   <- ClientMetadataDocument.fetchUsing(Client.fromHttpApp(app), validClientId, publicConfig)
           count <- calls.get
         yield
           assertEquals(count, 1)
@@ -315,14 +315,14 @@ class ClientMetadataDocumentSuite extends CatsEffectSuite:
     )
 
     for
-      r404 <- ClientMetadataDocument.fetch(notFound, validClientId, publicConfig)
-      r500 <- ClientMetadataDocument.fetch(serverErr, validClientId, publicConfig)
-      r201 <- ClientMetadataDocument.fetch(created, validClientId, publicConfig)
-      rHtml <- ClientMetadataDocument.fetch(htmlResp, validClientId, publicConfig)
-      rHuge <- ClientMetadataDocument.fetch(hugeStream, validClientId, publicConfig)
-      rMis  <- ClientMetadataDocument.fetch(mismatchClient, validClientId, publicConfig)
-      rSec  <- ClientMetadataDocument.fetch(sharedSecretClient, validClientId, publicConfig)
-      rDis  <- ClientMetadataDocument.fetch(
+      r404 <- ClientMetadataDocument.fetchUsing(notFound, validClientId, publicConfig)
+      r500 <- ClientMetadataDocument.fetchUsing(serverErr, validClientId, publicConfig)
+      r201 <- ClientMetadataDocument.fetchUsing(created, validClientId, publicConfig)
+      rHtml <- ClientMetadataDocument.fetchUsing(htmlResp, validClientId, publicConfig)
+      rHuge <- ClientMetadataDocument.fetchUsing(hugeStream, validClientId, publicConfig)
+      rMis  <- ClientMetadataDocument.fetchUsing(mismatchClient, validClientId, publicConfig)
+      rSec  <- ClientMetadataDocument.fetchUsing(sharedSecretClient, validClientId, publicConfig)
+      rDis  <- ClientMetadataDocument.fetchUsing(
         Client.fromHttpApp(HttpApp[IO](_ => Ok(doc.asJson.noSpaces))),
         validClientId,
         publicConfig.copy(disallowedClientIds = Set(validClientId))
@@ -373,7 +373,7 @@ class ClientMetadataDocumentSuite extends CatsEffectSuite:
       )
       _ <- blockedAddresses.foldLeft(IO.unit) { case (acc, (label, addr)) =>
         acc *> ClientMetadataDocument
-          .fetch(http, validClientId, ClientMetadataDocument.FetchConfig(dnsResolver = _ => IO.pure(List(addr))))
+          .fetchUsing(http, validClientId, ClientMetadataDocument.FetchConfig(dnsResolver = _ => IO.pure(List(addr))))
           .map { res =>
             assert(
               res.left.exists(_.isInstanceOf[ClientMetadataDocument.FetchError.DisallowedAddress]),
@@ -381,25 +381,25 @@ class ClientMetadataDocumentSuite extends CatsEffectSuite:
             )
           }
       }
-      mixed <- ClientMetadataDocument.fetch(
+      mixed <- ClientMetadataDocument.fetchUsing(
         http,
         validClientId,
         ClientMetadataDocument.FetchConfig(dnsResolver = _ => IO.pure(List(publicIp, ip4(127, 0, 0, 1))))
       )
-      emptyDns <- ClientMetadataDocument.fetch(
+      emptyDns <- ClientMetadataDocument.fetchUsing(
         http,
         validClientId,
         ClientMetadataDocument.FetchConfig(dnsResolver = _ => IO.pure(Nil))
       )
-      failedDns <- ClientMetadataDocument.fetch(
+      failedDns <- ClientMetadataDocument.fetchUsing(
         http,
         validClientId,
         ClientMetadataDocument.FetchConfig(dnsResolver = _ => IO.raiseError(new java.net.UnknownHostException("nxdomain")))
       )
-      badUrl <- ClientMetadataDocument.fetch(http, "https://127.0.0.1/client.json", publicConfig)
+      badUrl <- ClientMetadataDocument.fetchUsing(http, "https://127.0.0.1/client.json", publicConfig)
       callsBeforeOptIn <- calls.get
 
-      loopbackAllowed <- ClientMetadataDocument.fetch(
+      loopbackAllowed <- ClientMetadataDocument.fetchUsing(
         http,
         validClientId,
         ClientMetadataDocument.FetchConfig(
@@ -407,7 +407,7 @@ class ClientMetadataDocumentSuite extends CatsEffectSuite:
           allowLoopback = true
         )
       )
-      loopbackStillBlocksMetadata <- ClientMetadataDocument.fetch(
+      loopbackStillBlocksMetadata <- ClientMetadataDocument.fetchUsing(
         http,
         validClientId,
         ClientMetadataDocument.FetchConfig(
@@ -415,7 +415,7 @@ class ClientMetadataDocumentSuite extends CatsEffectSuite:
           allowLoopback = true
         )
       )
-      privateAllowed <- ClientMetadataDocument.fetch(
+      privateAllowed <- ClientMetadataDocument.fetchUsing(
         http,
         validClientId,
         ClientMetadataDocument.FetchConfig(

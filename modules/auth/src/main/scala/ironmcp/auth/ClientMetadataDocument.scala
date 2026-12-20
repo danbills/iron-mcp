@@ -1,7 +1,7 @@
 package ironmcp
 package auth
 
-import cats.effect.{Async, Sync}
+import cats.effect.{Async, Resource, Sync}
 import cats.syntax.all.*
 import fs2.Chunk
 import io.circe.*
@@ -14,6 +14,7 @@ import org.http4s.headers.{Accept, Location, `Cache-Control`, `Content-Type`}
 
 import java.net.{InetAddress, URI}
 import java.nio.charset.StandardCharsets.UTF_8
+import javax.net.ssl.SSLContext
 import scala.concurrent.duration.*
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -418,11 +419,9 @@ object ClientMetadataDocument:
 
   /** Fetches and validates a Client ID Metadata Document with default SSRF and
     * size limits (`draft-03` §4, §6, §10.7, §10.11).
-    *
-    * The supplied `http` client MUST NOT wrap redirect-following middleware.
     */
-  def fetch[F[_]: Async](http: Client[F], clientId: String): F[Either[FetchError, ClientMetadataDocument]] =
-    fetch(http, clientId, FetchConfig.default[F])
+  def fetch[F[_]: Async](clientId: String): F[Either[FetchError, ClientMetadataDocument]] =
+    fetch(clientId, FetchConfig.default[F])
 
   /** Fetches and validates a Client ID Metadata Document per `draft-03` §4, §6,
     * §10.1, §10.7, and §10.11:
@@ -430,43 +429,64 @@ object ClientMetadataDocument:
     *   - rejects `clientId`s listed in `config.disallowedClientIds`;
     *   - resolves `clientId`'s host and rejects any RFC 6890 special-use IP
     *     unless explicitly permitted by `config`;
+    *   - connects only to the addresses it checked, so a second DNS answer
+    *     cannot redirect it (DNS rebinding);
     *   - sends `Accept: application/json`;
     *   - refuses all HTTP redirects (`3xx`) and non-`200 OK` statuses;
     *   - requires an `application/json` or `application/<subtype>+json` Content-Type;
     *   - bounds body reads to `config.maxResponseBytes` (5 KiB default);
     *   - verifies exact RFC 3986 §6.2.1 string equality between `doc.client_id`
     *     and `clientId`, then runs [[validate]].
-    *
-    * The supplied `http` client MUST NOT wrap redirect-following middleware.
     */
-  def fetch[F[_]: Async](
+  def fetch[F[_]: Async](clientId: String, config: FetchConfig[F]): F[Either[FetchError, ClientMetadataDocument]] =
+    fetchPinned(clientId, config, None)
+
+  private[auth] def fetchPinned[F[_]: Async](
+      clientId: String,
+      config: FetchConfig[F],
+      ssl: Option[SSLContext]
+  ): F[Either[FetchError, ClientMetadataDocument]] =
+    fetchWith(clientId, config) { (uri, addresses) =>
+      Resource.eval(PinnedHttps.get[F](uri, "application/json", addresses, math.max(0, config.maxResponseBytes), ssl))
+    }
+
+  @deprecated("The client resolves the host again when it connects, so DNS rebinding can defeat the address check. Use fetch(clientId).", "0.15.1")
+  def fetch[F[_]: Async](http: Client[F], clientId: String): F[Either[FetchError, ClientMetadataDocument]] =
+    fetchUsing(http, clientId, FetchConfig.default[F])
+
+  @deprecated("The client resolves the host again when it connects, so DNS rebinding can defeat the address check. Use fetch(clientId, config).", "0.15.1")
+  def fetch[F[_]: Async](http: Client[F], clientId: String, config: FetchConfig[F]): F[Either[FetchError, ClientMetadataDocument]] =
+    fetchUsing(http, clientId, config)
+
+  /** [[fetch]] over any client, which must not follow redirects. Its connection is not pinned: for tests. */
+  private[auth] def fetchUsing[F[_]: Async](
       http: Client[F],
       clientId: String,
       config: FetchConfig[F]
+  ): F[Either[FetchError, ClientMetadataDocument]] =
+    fetchWith(clientId, config) { (uri, _) =>
+      Resource.eval(Uri.fromString(uri.toString).liftTo[F]).flatMap { target =>
+        http.run(Request[F](Method.GET, target, headers = Headers(Accept(MediaType.application.json))))
+      }
+    }
+
+  private def fetchWith[F[_]: Async](clientId: String, config: FetchConfig[F])(
+      send: (URI, List[InetAddress]) => Resource[F, Response[F]]
   ): F[Either[FetchError, ClientMetadataDocument]] =
     validateClientId(clientId) match
       case Left(reason) => Async[F].pure(Left(FetchError.InvalidClientId(reason)))
       case Right(_) if config.disallowedClientIds.contains(clientId) =>
         Async[F].pure(Left(FetchError.DisallowedClientId(clientId)))
-      case Right(javaUri) =>
-        Uri.fromString(clientId) match
-          case Left(err) => Async[F].pure(Left(FetchError.InvalidClientId(err.sanitized)))
-          case Right(http4sUri) =>
-            checkHost(javaUri.getHost, config).flatMap {
-              case Left(err) => Async[F].pure(Left(err))
-              case Right(_) =>
-                val req = Request[F](
-                  method = Method.GET,
-                  uri = http4sUri,
-                  headers = Headers(Accept(MediaType.application.json))
-                )
-                http
-                  .run(req)
-                  .use(resp => handleResponse(resp, clientId, config.maxResponseBytes))
-                  .recover { case NonFatal(e) =>
-                    Left(FetchError.NetworkError(Option(e.getMessage).getOrElse(e.getClass.getSimpleName)))
-                  }
-            }
+      case Right(uri) =>
+        checkHost(uri.getHost, config).flatMap {
+          case Left(err) => Async[F].pure(Left(err))
+          case Right(addresses) =>
+            send(uri, addresses)
+              .use(resp => handleResponse(resp, clientId, config.maxResponseBytes))
+              .recover { case NonFatal(e) =>
+                Left(FetchError.NetworkError(Option(e.getMessage).getOrElse(e.getClass.getSimpleName)))
+              }
+        }
 
   private def isJsonContentType(ct: `Content-Type`): Boolean =
     val mt = ct.mediaType

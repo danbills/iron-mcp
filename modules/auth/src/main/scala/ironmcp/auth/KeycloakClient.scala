@@ -6,7 +6,6 @@ import cats.syntax.all.*
 import io.circe.*
 import ironmcp.protocol.WireCodec
 import org.http4s.*
-import org.http4s.circe.CirceEntityDecoder.*
 import org.http4s.client.Client
 
 /** A Keycloak realm, seen from a resource server or a machine client.
@@ -35,7 +34,7 @@ final class KeycloakClient[F[_]: Async](client: Client[F], realmUri: Uri):
 
   def discover: F[OidcConfig] =
     ResourceIdentity.requireSecure(base).leftMap(OAuthError.Insecure(_)).liftTo[F] *>
-      client.expect[OidcConfig](Uri.unsafeFromString(s"$base/.well-known/openid-configuration")).flatTap { found =>
+      BoundedBody.get[F, OidcConfig](client, Uri.unsafeFromString(s"$base/.well-known/openid-configuration")).flatTap { found =>
         Async[F].raiseWhen(found.issuer.stripSuffix("/") != base)(OAuthError.IssuerMismatch(base, found.issuer))
       }
 

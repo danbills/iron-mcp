@@ -256,13 +256,15 @@ final class DownstreamAuth[F[_]] private (
           browserUser.traverse(_(req)).flatMap { inBrowser =>
             if inBrowser.exists(_ != Some(owner)) then page(Status.Forbidden, "This sign-in link belongs to someone else.")
             else
-              used.firstUse(s"ticket:$id", until).flatMap {
+              used.firstUseBy(s"${owner.issuer} ${owner.subject}", s"ticket:$id", until).flatMap {
                 case false => page(Status.BadRequest, "This sign-in link has already been used. Run the tool again for a new one.")
                 case true =>
                   for
                     pkce  <- Pkce.generate(random)
                     state <- random.nextBytes(24).map(b64)
-                    _     <- pending.update(m => m.filter(_._2.until >= now).updated(state, Pending(owner, pkce.verifier, now + 600)))
+                    added <- pending.modify { m =>
+                               admit(m, state, Pending(owner, pkce.verifier, now + 600), now).fold((m, false))((_, true))
+                             }
                     authorize = Uri
                       .unsafeFromString(api.server.authorization_endpoint.getOrElse(s"${api.server.issuer.stripSuffix("/")}/authorize"))
                       .withQueryParams(
@@ -276,7 +278,10 @@ final class DownstreamAuth[F[_]] private (
                           "scope"                 -> api.scopes.toList.sorted.mkString(" ")
                         ) ++ api.resource.map("resource" -> _)
                       )
-                  yield hardened(Response[F](Status.Found).putHeaders(Location(authorize)))
+                    reply <-
+                      if added then F.pure(hardened(Response[F](Status.Found).putHeaders(Location(authorize))))
+                      else page(Status.ServiceUnavailable, "Too many sign-ins are in progress. Run the tool again in a few minutes.")
+                  yield reply
               }
           }
     }
@@ -342,6 +347,18 @@ object DownstreamAuth:
   val StatePrefix = "downstream:"
 
   private[auth] final case class Pending(owner: Owner, verifier: String, until: Long)
+
+  private[auth] val MaxPendingPerOwner: Int = 8
+  private[auth] val MaxPending: Int         = 10000
+
+  /** `pending` with one more sign-in, dropping expired ones and the owner's
+    * oldest beyond [[MaxPendingPerOwner]]; `None` when [[MaxPending]] are live.
+    */
+  private[auth] def admit(pending: Map[String, Pending], state: String, added: Pending, now: Long): Option[Map[String, Pending]] =
+    val live   = pending.filter(_._2.until >= now)
+    val mine   = live.toList.filter(_._2.owner == added.owner).sortBy(_._2.until)
+    val kept   = live -- mine.take(mine.size - MaxPendingPerOwner + 1).map(_._1)
+    Option.when(kept.size < MaxPending)(kept.updated(state, added))
 
   /** Terminal OAuth token-endpoint errors that mean the stored refresh token
     * itself can no longer be used (RFC 6749 §5.2). Transient failures (5xx,

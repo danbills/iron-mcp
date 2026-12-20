@@ -6,7 +6,6 @@ import cats.syntax.all.*
 import io.circe.{Json, JsonObject}
 import io.circe.syntax.*
 import org.http4s.*
-import org.http4s.circe.CirceEntityDecoder.*
 import org.http4s.client.Client
 import org.http4s.headers.{Accept, Authorization, `Content-Type`}
 
@@ -176,9 +175,9 @@ object OAuthEndpoint:
           .putHeaders(proof.map(p => Header.Raw(Dpop.HeaderName, p)).toList)
         authed = request.withHeaders(request.headers ++ headers ++ extraHeaders)
         result <- http.run(authed).use { response =>
-          if response.status.isSuccess then response.as[A].map(Right(_))
+          if response.status.isSuccess then BoundedBody.json[F, A](response).map(Right(_))
           else
-            response.bodyText.compile.string.map { body =>
+            BoundedBody.truncated(response).map { body =>
               val json = io.circe.parser.parse(body).toOption
               val code = json.flatMap(_.hcursor.get[String]("error").toOption)
               val text = json.flatMap(_.hcursor.get[String]("error_description").toOption)

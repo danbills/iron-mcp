@@ -261,6 +261,6 @@ object EnterpriseAuth:
                   checked match
                     case Left(e) => e.asLeft[TokenClaims].pure[F]
                     case Right((claims, jti)) =>
-                      replay.firstUse(s"id-jag:${claims.iss}:$jti", claims.exp + clockSkew.toSeconds).map(first => Either.cond(first, claims, AuthError.Revoked("the ID-JAG was already used")))
+                      replay.firstUseBy(clientId, s"id-jag:${claims.iss}:$jti", claims.exp + clockSkew.toSeconds).map(first => Either.cond(first, claims, AuthError.Revoked("the ID-JAG was already used")))
                 }
             }

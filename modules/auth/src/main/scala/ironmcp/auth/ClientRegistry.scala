@@ -134,7 +134,7 @@ final class ClientRegistry[F[_]: Sync](
           else if exp - now > (maxAssertionLifetime + clockSkew).toSeconds then Sync[F].pure(Left(Failure("invalid_client", s"assertion lives longer than $maxAssertionLifetime")))
           else if nbf.exists(_ - skew > now) then Sync[F].pure(Left(Failure("invalid_client", "assertion is not yet valid")))
           else if iat.exists(_ - skew > now) then Sync[F].pure(Left(Failure("invalid_client", "assertion issued in the future")))
-          else replay.firstUse(replayKey(id, jti), exp + skew).map(first => Either.cond(first, id, Failure("invalid_client", "assertion replayed")))
+          else replay.firstUseBy(id, replayKey(id, jti), exp + skew).map(first => Either.cond(first, id, Failure("invalid_client", "assertion replayed")))
         }
 
   private def decode(s: String): Either[Failure, String] =
