@@ -7,3 +7,5 @@ project/project/
 .idea/
 *.log
 project/metals.sbt
+*.semanticdb
+site/main.js
