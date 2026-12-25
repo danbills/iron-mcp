@@ -545,4 +545,4 @@ against releasing uncommitted work.
 
 ## License
 
-MIT
+Apache-2.0

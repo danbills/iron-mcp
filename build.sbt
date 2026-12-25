@@ -24,7 +24,7 @@ inThisBuild(
   List(
     organization := "io.github.danbills",
     homepage     := Some(uri("https://github.com/danbills/iron-mcp")),
-    licenses     := List("MIT" -> uri("https://opensource.org/licenses/MIT")),
+    licenses     := List("Apache-2.0" -> uri("https://www.apache.org/licenses/LICENSE-2.0")),
     developers := List(
       Developer(
         id = "danbills",
@@ -140,7 +140,7 @@ lazy val demo = crossProject(JVMPlatform, NativePlatform)
         version = version.value,
         description = "The iron-mcp demo server: typed tools with schemas derived from Iron refinement types.",
         author = "Dan Billings",
-        license = "MIT",
+        license = "Apache-2.0",
         homepage = homepage.value.map(_.toString),
         binaryName = "iron-mcp-demo",
         tools = mcpbTools.value
