@@ -691,10 +691,12 @@ object WebhookBody:
 
 /** Document served at `https://<origin>/.well-known/mcp-webhook-receiver.json`. */
 final case class WellKnownWebhookReceiver(receivers: List[String]) derives WireCodec:
-  /** True when `path` is covered by at least one configured receiver path prefix. */
+  /** True when `path` is covered by at least one configured receiver path prefix
+    * and contains no `".."` path-traversal segments.
+    */
   def allowsPath(path: String): Boolean =
-    path.startsWith("/") && receivers.exists { prefix =>
-      prefix.startsWith("/") && (
+    path.startsWith("/") && !path.split("/", -1).contains("..") && receivers.exists { prefix =>
+      prefix.startsWith("/") && !prefix.split("/", -1).contains("..") && (
         path == prefix ||
           (prefix.endsWith("/") && path.startsWith(prefix)) ||
           path.startsWith(prefix + "/")

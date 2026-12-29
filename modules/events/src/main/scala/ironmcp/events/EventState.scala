@@ -260,7 +260,9 @@ final case class WebhookStoreState(
 object WebhookStoreState:
   val empty: WebhookStoreState = WebhookStoreState()
 
-  def endpointCacheKey(principal: String, url: String): String = s"$principal\u0000$url"
+  /** Length-prefixed injective cache key for `(principal, url)` so arbitrary delimiters (including `\u0000`) cannot collide. */
+  def endpointCacheKey(principal: String, url: String): String =
+    s"${principal.length}:$principal:${url.length}:$url"
 
   given Evolve[WebhookStoreState, WebhookStoreEvent] with
     def initial: WebhookStoreState                                          = empty

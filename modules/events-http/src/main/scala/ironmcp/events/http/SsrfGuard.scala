@@ -264,12 +264,19 @@ object SsrfGuard:
     s.exists(c => c <= 0x1f || c == 0x7f)
 
   private[http] def isIpLiteral(host: String): Boolean =
-    if host.contains(':') then true
+    if host == null || host.isEmpty then true
     else
-      val parts = host.split("\\.", -1)
-      parts.length == 4 && parts.forall { p =>
-        p.nonEmpty && p.length <= 3 && p.forall(_.isDigit) && p.toIntOption.exists(n => n >= 0 && n <= 255)
-      }
+      val h = host.stripSuffix(".")
+      if h.isEmpty || h.startsWith("[") || h.contains(":") then true
+      else
+        val labels = h.split("\\.", -1)
+        labels.nonEmpty && labels.forall { label =>
+          label.nonEmpty && (
+            label.forall(_.isDigit) ||
+              (label.length > 2 && label.regionMatches(true, 0, "0x", 0, 2) &&
+                label.drop(2).forall(c => c.isDigit || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+          )
+        }
 
   /** Resolves `host` via `config.dnsResolver` and verifies that the result is non-empty and
     * EVERY returned address is globally routable (unless `config.allowPrivateAddresses` is `true`).
@@ -311,7 +318,7 @@ object SsrfGuard:
               Sync[F].blocking(connectAndExchange(method, target, addrs, headers, body, config))
           }
 
-  private def validateHeaders(headers: List[(String, String)]): Boolean =
+  private[http] def validateHeaders(headers: List[(String, String)]): Boolean =
     headers.forall { (k, v) =>
       k.nonEmpty && !hasControlChars(k) && !k.contains(':') && !hasControlChars(v)
     }

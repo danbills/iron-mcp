@@ -243,17 +243,15 @@ final class WebhookDispatcher[F[_]] private (
             else Right(())
           }
 
-  private def negotiateRefreshBefore(nowMs: Long, ttl: TtlSpec): Option[Long] =
-    ttl match
-      case TtlSpec.NoExpiry if config.allowNoExpiry => None
-      case TtlSpec.NoExpiry | TtlSpec.Default =>
-        Some(nowMs + clampTtl(config.defaultTtlMs))
-      case TtlSpec.Millis(ms) =>
-        Some(nowMs + clampTtl(ms: Long))
-
-  private def clampTtl(requestedMs: Long): Long =
-    val floored = math.max(requestedMs, math.max(1L, config.minTtlMs))
-    config.maxTtlMs.fold(floored)(cap => math.min(floored, math.max(1L, cap)))
+  private[events] def negotiateRefreshBefore(nowMs: Long, ttl: TtlSpec): Option[Long] =
+    WebhookDispatcher.negotiateRefreshBefore(
+      nowMs = nowMs,
+      ttl = ttl,
+      defaultTtlMs = config.defaultTtlMs,
+      minTtlMs = config.minTtlMs,
+      maxTtlMs = config.maxTtlMs,
+      allowNoExpiry = config.allowNoExpiry
+    )
 
   private def checkWellKnown(url: WebhookUrl): F[Boolean] =
     parseOriginAndPath(url) match
@@ -592,17 +590,8 @@ final class WebhookDispatcher[F[_]] private (
         F.sleep(delayMs.millis) *> retry(attempt + 1)
     }
 
-  private def computeBackoffMs(attempt: Int, retryAfterMs: Option[Long]): Long =
-    val shift    = math.min(30, math.max(0, attempt))
-    val base     = math.max(0L, config.initialBackoffMs)
-    val maxCap   = math.max(base, config.maxBackoffMs)
-    val expDelay =
-      if base == 0L then 0L
-      else
-        val mult = 1L << shift
-        if base > maxCap / mult then maxCap else base * mult
-    val withHint = retryAfterMs.fold(expDelay)(hint => math.max(expDelay, hint))
-    math.min(maxCap, withHint)
+  private[events] def computeBackoffMs(attempt: Int, retryAfterMs: Option[Long]): Long =
+    WebhookDispatcher.computeBackoffMs(config.initialBackoffMs, config.maxBackoffMs, attempt, retryAfterMs)
 
   private def recordSuccess(subId: String, runtime: SubRuntime[F]): F[Unit] =
     currentTimeMs.flatMap { nowMs =>
@@ -780,9 +769,45 @@ object WebhookDispatcher:
     def initial(cursor: Option[String]): WatermarkState =
       WatermarkState(nextSeq = 1L, watermark = cursor, entries = Vector.empty)
 
-  private final case class AttemptRecord(atMs: Long, succeeded: Boolean)
+  private[events] def computeBackoffMs(
+      initialBackoffMs: Long,
+      maxBackoffMs: Long,
+      attempt: Int,
+      retryAfterMs: Option[Long]
+  ): Long =
+    val shift    = math.min(30, math.max(0, attempt))
+    val base     = math.max(0L, initialBackoffMs)
+    val maxCap   = math.max(base, maxBackoffMs)
+    val expDelay =
+      if base == 0L then 0L
+      else
+        val mult = 1L << shift
+        if base > maxCap / mult then maxCap else base * mult
+    val withHint = retryAfterMs.fold(expDelay)(hint => math.max(expDelay, hint))
+    math.min(maxCap, withHint)
 
-  private final case class HealthState(
+  private[events] def negotiateRefreshBefore(
+      nowMs: Long,
+      ttl: TtlSpec,
+      defaultTtlMs: Long,
+      minTtlMs: Long,
+      maxTtlMs: Option[Long],
+      allowNoExpiry: Boolean
+  ): Option[Long] =
+    def clampTtl(requestedMs: Long): Long =
+      val floored = math.max(requestedMs, math.max(1L, minTtlMs))
+      maxTtlMs.fold(floored)(cap => math.min(floored, math.max(1L, cap)))
+
+    ttl match
+      case TtlSpec.NoExpiry if allowNoExpiry => None
+      case TtlSpec.NoExpiry | TtlSpec.Default =>
+        Some(nowMs + clampTtl(defaultTtlMs))
+      case TtlSpec.Millis(ms) =>
+        Some(nowMs + clampTtl(ms: Long))
+
+  private[events] final case class AttemptRecord(atMs: Long, succeeded: Boolean)
+
+  private[events] final case class HealthState(
       attempts: Vector[AttemptRecord],
       suspended: Boolean,
       lastDeliveryAtMs: Option[Long],
@@ -837,7 +862,7 @@ object WebhookDispatcher:
     def reactivated: HealthState =
       copy(attempts = Vector.empty, suspended = false, failedSinceMs = None)
 
-  private object HealthState:
+  private[events] object HealthState:
     val initial: HealthState = HealthState(Vector.empty, suspended = false, None, None, None)
 
   private final case class SubRuntime[F[_]](

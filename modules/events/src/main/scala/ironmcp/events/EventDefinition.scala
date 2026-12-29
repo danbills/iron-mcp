@@ -253,12 +253,16 @@ object EventProvider:
   def filter[F[_]: Functor](provider: EventProvider[F])(predicate: EventType => Boolean): EventProvider[F] =
     new Filtered[F](provider, predicate)
 
-/** Immutable [[EventProvider]] over a fixed list of event definitions with optional pagination. */
+/** Immutable [[EventProvider]] over a fixed list of event definitions with optional pagination.
+  * Duplicate event names are deduplicated keeping the last definition.
+  */
 final class EventSet[F[_]](
-    val events: List[McpEvent[F]],
+    rawEvents: List[McpEvent[F]],
     val pageSize: Int = 50
 )(using F: Applicative[F])
     extends EventProvider[F]:
+
+  val events: List[McpEvent[F]] = EventSet.deduplicate(rawEvents)
 
   override protected[events] def pageSizeHint: Int = pageSize
 
@@ -322,7 +326,7 @@ final class DynamicEventSet[F[_]] private[events] (
 
   /** Atomically replaces the entire catalog and notifies subscribers. */
   def replaceAll(events: List[McpEvent[F]]): F[Unit] =
-    ref.set(events) *> changes.update(_ + 1)
+    ref.set(EventSet.deduplicate(events)) *> changes.update(_ + 1)
 
 object EventSet:
 
@@ -330,7 +334,22 @@ object EventSet:
     new EventSet[F](events.toList)
 
   def dynamic[F[_]: Concurrent](initial: List[McpEvent[F]] = Nil, pageSize: Int = 50): F[DynamicEventSet[F]] =
-    (Ref.of[F, List[McpEvent[F]]](initial), SignallingRef.of[F, Long](0L)).mapN((ref, changes) => new DynamicEventSet[F](ref, changes, pageSize))
+    (Ref.of[F, List[McpEvent[F]]](deduplicate(initial)), SignallingRef.of[F, Long](0L)).mapN((ref, changes) =>
+      new DynamicEventSet[F](ref, changes, pageSize)
+    )
+
+  /** Deduplicates event definitions by name, keeping the last definition for each name
+    * while preserving first-appearance order (matching [[DynamicEventSet.register]]).
+    */
+  private[events] def deduplicate[F[_]](events: List[McpEvent[F]]): List[McpEvent[F]] =
+    val lastByName = events.map(e => (e.name: String) -> e).toMap
+    val seen       = scala.collection.mutable.HashSet.empty[String]
+    val out        = List.newBuilder[McpEvent[F]]
+    events.foreach { e =>
+      val k = e.name: String
+      if seen.add(k) then lastByName.get(k).foreach(out += _)
+    }
+    out.result()
 
   private[events] def paginate[F[_]](events: List[McpEvent[F]], cursor: Option[Cursor], pageSize: Int): ListEventsResult =
     val size = math.max(1, pageSize)

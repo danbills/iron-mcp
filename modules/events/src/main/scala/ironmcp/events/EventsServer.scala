@@ -383,7 +383,7 @@ final class EventsServer[F[_]] private (
     config.maxConcurrentStreamsPerPrincipal match
       case None => run
       case Some(limit) =>
-        val key = principal.getOrElse("")
+        val key = principal
         F.uncancelable { poll =>
           streamLimiter.tryAcquire(key, limit).flatMap {
             case false =>
@@ -401,12 +401,8 @@ final class EventsServer[F[_]] private (
           }
         }
 
-  private def computeHeartbeatMs(requested: Option[PositiveLong]): PositiveLong =
-    val minHb   = math.max(1L, config.minHeartbeatMs)
-    val maxHb   = math.max(minHb, config.maxHeartbeatMs)
-    val base    = requested.fold(config.defaultHeartbeatMs)(v => v: Long)
-    val clamped = math.max(minHb, math.min(maxHb, base))
-    clamped.assume[PositiveLongC]
+  private[events] def computeHeartbeatMs(requested: Option[PositiveLong]): PositiveLong =
+    EventsServer.computeHeartbeatMs(config.defaultHeartbeatMs, config.minHeartbeatMs, config.maxHeartbeatMs, requested)
 
   private def authorizeAndValidate(event: McpEvent[F], rawArgs: JsonObject): F[Either[JsonRpcError, JsonObject]] =
     event.validateArgs(rawArgs) match
@@ -476,34 +472,46 @@ object EventsServer:
       principal: Option[String] = None,
       config: Config[F] = Config[F]()
   ): F[EventsServer[F]] =
-    Ref.of[F, Map[String, Int]](Map.empty).map { ref =>
+    Ref.of[F, Map[Option[String], Int]](Map.empty).map { ref =>
       new EventsServer[F](underlying, provider, webhookDispatcher, principal, config, StreamLimiter.fromRef(ref))
     }
 
+  private[events] def computeHeartbeatMs(
+      defaultHeartbeatMs: Long,
+      minHeartbeatMs: Long,
+      maxHeartbeatMs: Long,
+      requested: Option[PositiveLong]
+  ): PositiveLong =
+    val minHb   = math.max(1L, minHeartbeatMs)
+    val maxHb   = math.max(minHb, maxHeartbeatMs)
+    val base    = requested.fold(defaultHeartbeatMs)(v => v: Long)
+    val clamped = math.max(minHb, math.min(maxHb, base))
+    clamped.assume[PositiveLongC]
+
   private[events] trait StreamLimiter[F[_]]:
-    def tryAcquire(principalKey: String, limit: Int): F[Boolean]
-    def release(principalKey: String): F[Unit]
+    def tryAcquire(principalKey: Option[String], limit: Int): F[Boolean]
+    def release(principalKey: Option[String]): F[Unit]
 
   private[events] object StreamLimiter:
-    def fromRef[F[_]](ref: Ref[F, Map[String, Int]]): StreamLimiter[F] =
+    def fromRef[F[_]](ref: Ref[F, Map[Option[String], Int]]): StreamLimiter[F] =
       new StreamLimiter[F]:
-        def tryAcquire(principalKey: String, limit: Int): F[Boolean] =
+        def tryAcquire(principalKey: Option[String], limit: Int): F[Boolean] =
           ref.modify { current =>
             val count = current.getOrElse(principalKey, 0)
             if count >= limit then (current, false)
             else (current.updated(principalKey, count + 1), true)
           }
 
-        def release(principalKey: String): F[Unit] =
+        def release(principalKey: Option[String]): F[Unit] =
           ref.update { current =>
             val count = current.getOrElse(principalKey, 0)
             if count <= 1 then current - principalKey else current.updated(principalKey, count - 1)
           }
 
     def atomic[F[_]](using F: Concurrent[F]): StreamLimiter[F] =
-      val state = new AtomicReference[Map[String, Int]](Map.empty)
+      val state = new AtomicReference[Map[Option[String], Int]](Map.empty)
       new StreamLimiter[F]:
-        def tryAcquire(principalKey: String, limit: Int): F[Boolean] =
+        def tryAcquire(principalKey: Option[String], limit: Int): F[Boolean] =
           F.unit.map { _ =>
             var acquired = false
             var done     = false
@@ -521,7 +529,7 @@ object EventsServer:
             acquired
           }
 
-        def release(principalKey: String): F[Unit] =
+        def release(principalKey: Option[String]): F[Unit] =
           F.unit.map { _ =>
             var done = false
             while !done do
