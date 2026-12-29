@@ -40,7 +40,7 @@ object OtelAuth:
         val labels = List(
           Attribute("mcp.auth.allowed", event.allowed),
           Attribute("mcp.auth.reason", event.reason),
-          Attribute(McpSemantics.Attributes.MethodName, event.method)
+          Attribute(McpSemantics.Attributes.MethodName, OtelServer.knownMethod(event.method))
         )
         val details = labels ++ List(
           Some(Attribute("mcp.auth.target", event.target)),

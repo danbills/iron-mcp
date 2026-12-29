@@ -137,7 +137,7 @@ final class OtelServer[F[_]](
     def metricAttrs(refused: Boolean) = List(
       Attribute(McpSemantics.Attributes.MethodName, if refused then OtelServer.knownMethod(methodStr) else methodStr),
       Attribute(McpSemantics.Attributes.NetworkTransport, transport),
-      Attribute(McpSemantics.Attributes.ProtocolVersion, if version == (LatestProtocolVersion: String) then version else "unsupported")
+      Attribute(McpSemantics.Attributes.ProtocolVersion, OtelServer.knownProtocolVersion(version))
     ) ++ (methodStr match
       case "tools/call" =>
         targetOpt.toList.flatMap(_ =>
@@ -165,13 +165,14 @@ final class OtelServer[F[_]](
         durationSec = (end - start).toNanos.toDouble / 1e9
         reply <- callResult match
                    case Left(ex) =>
-                     val exName = ex.getClass.getName
+                     val exName          = ex.getClass.getName
+                     val refusedToolName = if telemetry.knownTools.isEmpty then "unknown" else safeToolName
                      val recordToolError =
                        if methodStr == "tools/call" then
                          span.addAttribute(Attribute(McpSemantics.Attributes.ErrorRung, ErrorRung.ToolError.wire)) >>
                            telemetry.metrics.toolCalls.inc(
                              Seq(
-                               Attribute(McpSemantics.Attributes.ToolName, safeToolName),
+                               Attribute(McpSemantics.Attributes.ToolName, refusedToolName),
                                Attribute(McpSemantics.Attributes.ErrorRung, ErrorRung.ToolError.wire)
                              )
                            )
@@ -304,16 +305,20 @@ final class OtelServer[F[_]](
 
 object OtelServer:
 
-  private val extensionMethods: Set[String] = Set(
+  val extensionMethods: Set[String] = Set(
     "tasks/get", "tasks/cancel", "tasks/update",
     "events/list", "events/poll", "events/stream", "events/subscribe", "events/unsubscribe",
-    "skills/list", "resources/directory/read"
+    "skills/list", "skills/get", "resources/directory/read"
   )
 
   /** `method` if the spec or an extension defines it, else `_OTHER`. */
-  private[otel] def knownMethod(method: String): String = Method.parse(method) match
+  def knownMethod(method: String): String = Method.parse(method) match
     case Method.Unknown(raw) if !extensionMethods.contains(raw) => "_OTHER"
     case _                                                      => method
+
+  /** `version` if it matches [[LatestProtocolVersion]], else `unsupported`. */
+  def knownProtocolVersion(version: String): String =
+    if version == (LatestProtocolVersion: String) then version else "unsupported"
 
   /** Instruments a [[ServerHandler]], automatically discovering its registered
     * tools for metric cardinality protection when `telemetry.knownTools` is

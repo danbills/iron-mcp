@@ -127,7 +127,10 @@ object ServerCardClient:
     */
   def isSameOriginHttps(cardSourceUri: Uri, remoteUri: Uri): Boolean =
     (cardSourceUri.scheme, remoteUri.scheme, cardSourceUri.authority, remoteUri.authority) match
-      case (Some(s1), Some(s2), Some(a1), Some(a2)) if s1 == Uri.Scheme.https && s2 == Uri.Scheme.https =>
+      case (Some(s1), Some(s2), Some(a1), Some(a2))
+          if s1 == Uri.Scheme.https && s2 == Uri.Scheme.https &&
+            a1.userInfo.isEmpty && a2.userInfo.isEmpty &&
+            a1.host.value.nonEmpty && a2.host.value.nonEmpty =>
         val hostMatches = a1.host.value.equalsIgnoreCase(a2.host.value)
         val portMatches = a1.port.getOrElse(443) == a2.port.getOrElse(443)
         hostMatches && portMatches

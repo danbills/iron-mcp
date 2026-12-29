@@ -251,7 +251,10 @@ object HostContext:
       case None              => typed
       case Some(None)        => typed.add("viewState", Json.Null)
       case Some(Some(state)) => typed.add("viewState", Json.fromJsonObject(state))
-    JsonObject.fromIterable(context.raw.toIterable ++ withViewState.toIterable)
+    val combined = JsonObject.fromIterable(context.raw.toIterable ++ withViewState.toIterable)
+    (context.raw("styles"), withViewState("styles")) match
+      case (Some(rawStyles), Some(typedStyles)) => combined.add("styles", mergeStyles(rawStyles, typedStyles))
+      case _                                    => combined
 
 /** The host's answer to `ui/initialize`. */
 final case class InitializeResult(

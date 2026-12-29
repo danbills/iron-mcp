@@ -95,7 +95,11 @@ object McpHttp:
         validPortSuffix(suffix) && names.contains(name.toLowerCase)
 
     def origin(value: String): Boolean =
-      Uri.fromString(value).toOption.flatMap(_.host).exists(h => names.contains(h.value.toLowerCase))
+      val sep = value.indexOf("://")
+      if sep <= 0 then false
+      else
+        val scheme = value.substring(0, sep).toLowerCase
+        (scheme == "http" || scheme == "https") && host(value.substring(sep + 3))
 
   private val supported: String = ironmcp.protocol.LatestProtocolVersion
 

@@ -243,7 +243,10 @@ final case class Remote(
     EventsExtensionInfo.fromRemote(this)
 
   /** Substitutes `{variable}` placeholders in `url` using `values` (falling back to
-    * `variables(name).default`). Fails with `Left` if any placeholder remains unresolved.
+    * `variables(name).default`). Fails with `Left` if any placeholder remains unresolved,
+    * if a variable value contains authority-breaking characters (`@`, `/`, `\`, `?`, `#`,
+    * whitespace, or control characters), or if the resolved string is not a valid `http(s)`
+    * URI without userinfo.
     */
   def resolveUrl(values: Map[String, String] = Map.empty): Either[String, String] =
     val raw      = url: String
@@ -262,17 +265,45 @@ final case class Remote(
             .orElse(variables.flatMap(_.get(varName)).flatMap(_.default))
           resolved match
             case Some(v) =>
-              val _ = out.append(v)
-              i = close + 1
+              Remote.validateVariableValue(varName, v, isLeading = i == 0) match
+                case Left(err) => errorOpt = Some(err)
+                case Right(clean) =>
+                  val _ = out.append(clean)
+                  i = close + 1
             case None =>
               errorOpt = Some(s"missing required remote URL variable '$varName'")
       else
         val _ = out.append(raw.charAt(i))
         i += 1
 
-    errorOpt.toLeft(out.toString)
+    errorOpt.toLeft(out.toString).flatMap(Remote.validateResolvedUrl)
 
 object Remote:
+  private def isControlOrSpace(c: Char): Boolean = c <= 0x20 || c == 0x7f
+
+  private def validateVariableValue(name: String, value: String, isLeading: Boolean): Either[String, String] =
+    if value.exists(isControlOrSpace) then
+      Left(s"remote URL variable '$name' contains whitespace or control characters")
+    else if value.exists(c => c == '@' || c == '?' || c == '#' || c == '\\') then
+      Left(s"remote URL variable '$name' contains forbidden URI delimiter")
+    else if !isLeading && value.contains('/') then
+      Left(s"remote URL variable '$name' contains forbidden '/' character")
+    else if isLeading && !(value.startsWith("https://") || value.startsWith("http://")) then
+      Left(s"leading remote URL variable '$name' must start with http:// or https://")
+    else Right(value)
+
+  private def validateResolvedUrl(resolved: String): Either[String, String] =
+    org.http4s.Uri.fromString(resolved) match
+      case Left(err) => Left(s"resolved remote URL is not a valid URI: ${err.message}")
+      case Right(uri) =>
+        val validScheme = uri.scheme.exists(s => s == org.http4s.Uri.Scheme.https || s == org.http4s.Uri.Scheme.http)
+        uri.authority match
+          case Some(auth) if validScheme && auth.userInfo.isEmpty && auth.host.value.nonEmpty =>
+            Right(resolved)
+          case Some(auth) if auth.userInfo.isDefined =>
+            Left("resolved remote URL must not contain userinfo")
+          case _ =>
+            Left("resolved remote URL must be an http(s) URI with a non-empty host")
   /** Convenience constructor for a Streamable HTTP remote endpoint. */
   def streamableHttp(
       url: RemoteUrl,
