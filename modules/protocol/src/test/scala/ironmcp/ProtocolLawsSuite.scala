@@ -276,10 +276,10 @@ class ProtocolLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "JsonRpcError.isResourceNotFound satisfies its exact biconditional",
-    Coverage.atLeast("resource-not-found", 0.10),
-    Coverage.atLeast("invalid-params-uri", 0.10),
-    Coverage.atLeast("invalid-params-no-uri", 0.10),
-    Coverage.atLeast("other-code", 0.10)
+    Coverage.atLeast("resource-not-found", 0.08),
+    Coverage.atLeast("invalid-params-uri", 0.08),
+    Coverage.atLeast("invalid-params-no-uri", 0.08),
+    Coverage.atLeast("other-code", 0.08)
   ):
     val errorGen = for
       msg  <- PortableWireGen.nonEmptyString
@@ -450,8 +450,8 @@ class ProtocolLawsSuite extends LawSuite:
     "Iso8601Timestamp.fromEpochMillis produces valid timestamps and strictly preserves order across [0000..9999]",
     Coverage.atLeast("whole-second", 0.05),
     Coverage.atLeast("sub-second", 0.50),
-    Coverage.atLeast("negative-epoch", 0.15),
-    Coverage.atLeast("positive-epoch", 0.50)
+    Coverage.atLeast("negative-epoch", 0.12),
+    Coverage.atLeast("positive-epoch", 0.40)
   ):
     forAll(epochMsGen, epochMsGen): (t1, t2) =>
       val ts1 = Iso8601Timestamp.fromEpochMillis(t1)

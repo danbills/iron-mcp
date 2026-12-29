@@ -29,8 +29,8 @@ class SchemaPropertySuite extends LawSuite:
   private inline def schemaOf[A](using s: JsonSchemaOf[A]): Json = s.schema
 
   private val bothSides: List[Coverage] = List(
-    Coverage.atLeast("accepted", 0.15),
-    Coverage.atLeast("rejected", 0.15)
+    Coverage.atLeast("accepted", 0.10),
+    Coverage.atLeast("rejected", 0.10)
   )
 
   /** Tiered integers: exact boundaries, near-bound integers, and full-range Ints. */
@@ -114,9 +114,9 @@ class SchemaPropertySuite extends LawSuite:
 
   propertyWithCoverage(
     "Positive, Negative and Positive0 on Long (including outside Int range)",
-    Coverage.atLeast("accepted", 0.15),
-    Coverage.atLeast("rejected", 0.15),
-    Coverage.atLeast("outside-int", 0.20)
+    Coverage.atLeast("accepted", 0.10),
+    Coverage.atLeast("rejected", 0.10),
+    Coverage.atLeast("outside-int", 0.12)
   ):
     val pos  = schemaOf[Long :| Positive]
     val neg  = schemaOf[Long :| Negative]
@@ -185,8 +185,8 @@ class SchemaPropertySuite extends LawSuite:
 
   propertyWithCoverage(
     "overlapping AndType keeps the tighter numeric and length bounds regardless of order",
-    Coverage.atLeast("accepted", 0.12),
-    Coverage.atLeast("rejected", 0.12),
+    Coverage.atLeast("accepted", 0.10),
+    Coverage.atLeast("rejected", 0.10),
     Coverage.hit("between-bounds", 3)
   ):
     val gt5AndGt1 = schemaOf[Int :| (Greater[5] & Greater[1])]

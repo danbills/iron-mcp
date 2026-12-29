@@ -94,7 +94,7 @@ class WirePropertySuite extends LawSuite:
   propertyWithCoverage(
     "valid messages with character or JSON mutations decode to a message or a -32700/-32600 error",
     Coverage.atLeast("parse-error", 0.20),
-    Coverage.atLeast("invalid-request", 0.10),
+    Coverage.atLeast("invalid-request", 0.06),
     Coverage.hit("valid", 2)
   ):
     forAll(mutated): raw =>

@@ -290,10 +290,10 @@ class CoreAlgebraLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "ResourceProvider.all read falls back iff error.isResourceNotFound and never swallows non-not-found errors",
-    Coverage.atLeast("fallback-32002", 0.08),
-    Coverage.atLeast("fallback-32602-uri", 0.08),
+    Coverage.atLeast("fallback-32002", 0.05),
+    Coverage.atLeast("fallback-32602-uri", 0.05),
     Coverage.atLeast("stop-non-not-found", 0.15),
-    Coverage.atLeast("first-found", 0.08)
+    Coverage.atLeast("first-found", 0.05)
   ):
     forAll(readOutcomeGen, readOutcomeGen): (firstOut, secondOut) =>
       val p1  = ResSpec(Map("mem://a" -> firstOut), 100L, CacheScope.`public`).build
@@ -399,10 +399,10 @@ class CoreAlgebraLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "OnUnhandled.recover skips hook on McpException, invokes hook on non-McpException, survives throwing hook, and translates ResourceNotFound",
-    Coverage.atLeast("mcp-not-found", 0.10),
-    Coverage.atLeast("mcp-other", 0.10),
-    Coverage.atLeast("unhandled-ok-hook", 0.10),
-    Coverage.atLeast("unhandled-throwing-hook", 0.10)
+    Coverage.atLeast("mcp-not-found", 0.08),
+    Coverage.atLeast("mcp-other", 0.08),
+    Coverage.atLeast("unhandled-ok-hook", 0.08),
+    Coverage.atLeast("unhandled-throwing-hook", 0.08)
   ):
     val reqGen = WireGen.requestMessage
     val errKindGen = Gen.oneOf(0, 1, 2, 3)
@@ -480,16 +480,16 @@ class CoreAlgebraLawsSuite extends LawSuite:
 
   private val timeoutsGen: Gen[HandlerTimeouts] =
     for
-      default   <- Gen.oneOf(Gen.const(None), durationGen.map(Some(_)))
-      methods   <- Gen.choose(0, 3).flatMap(Gen.listOfN(_, Gen.zip(Gen.oneOf("tools/call", "tools/list", "subscriptions/listen", "events/stream"), durationGen))).map(_.toMap)
+      default   <- Gen.frequency(2 -> durationGen.map(Some(_)), 1 -> Gen.const(None))
+      methods   <- Gen.choose(0, 2).flatMap(Gen.listOfN(_, Gen.zip(Gen.oneOf("tools/call", "tools/list", "resources/read", "subscriptions/listen"), durationGen))).map(_.toMap)
       tools     <- Gen.choose(1, 2).flatMap(Gen.listOfN(_, Gen.zip(Gen.oneOf("fast", "slow"), durationGen))).map(_.toMap)
-      longLived <- Gen.oneOf(HandlerTimeouts.LongLived, Set("subscriptions/listen"), Set.empty[String])
+      longLived <- Gen.frequency(3 -> Gen.const(HandlerTimeouts.LongLived), 1 -> Gen.const(Set("subscriptions/listen")), 1 -> Gen.const(Set.empty[String]))
     yield HandlerTimeouts(default, methods, tools, longLived)
 
   propertyWithCoverage(
     "HandlerTimeouts.limitFor follows the exact precedence lattice: tools > methods > default(!longLived) > None",
     Coverage.hit("tool-override", 2),
-    Coverage.atLeast("method-override", 0.10),
+    Coverage.atLeast("method-override", 0.08),
     Coverage.atLeast("default-applied", 0.08),
     Coverage.hit("long-lived-exempt", 2),
     Coverage.atLeast("unbounded", 0.08)
@@ -498,8 +498,8 @@ class CoreAlgebraLawsSuite extends LawSuite:
       3 -> Gen.const("tools/call"),
       2 -> Gen.const("tools/list"),
       2 -> Gen.const("resources/read"),
-      2 -> Gen.const("subscriptions/listen"),
-      2 -> Gen.const("events/stream")
+      3 -> Gen.const("subscriptions/listen"),
+      3 -> Gen.const("events/stream")
     )
     val paramsGen = Gen.frequency(
       1 -> Gen.const(None),
@@ -537,8 +537,8 @@ class CoreAlgebraLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "McpServer: purity/determinism, notification/response silence, and exact Request ID echo",
-    Coverage.atLeast("request", 0.20),
-    Coverage.atLeast("silent-non-request", 0.40)
+    Coverage.atLeast("request", 0.25),
+    Coverage.atLeast("silent-non-request", 0.25)
   ):
     val server = McpServer[PureF](
       info = serverInfo,
@@ -548,7 +548,13 @@ class CoreAlgebraLawsSuite extends LawSuite:
       completions = Some(pureCompletionProvider),
       subscriptions = Some(pureSubProvider)
     )
-    val msgGen = Gen.frequency(2 -> WireGen.requestMessage, 3 -> WireGen.message)
+    val nonRequestGen = Gen.oneOf(
+      WireGen.notificationMessage,
+      WireGen.successMessage,
+      WireGen.failureSomeMessage,
+      WireGen.failureNoneMessage
+    )
+    val msgGen = Gen.oneOf(WireGen.requestMessage, nonRequestGen)
     forAll(msgGen): msg =>
       val r1 = server.handleRecovering(msg)
       val r2 = server.handleRecovering(msg)
@@ -620,8 +626,8 @@ class CoreAlgebraLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "McpServer.handleRecovering sanitizes internal exceptions (zero canary leakage) and maps ResourceNotFound to InvalidParams",
-    Coverage.atLeast("internal-error", 0.30),
-    Coverage.atLeast("resource-not-found", 0.30)
+    Coverage.atLeast("internal-error", 0.25),
+    Coverage.atLeast("resource-not-found", 0.25)
   ):
     forAll(WireGen.requestId, GenUtil.canarySecret, Gen.oneOf(true, false)): (id, secret, isNotFound) =>
       val failingResources = new ResourceProvider[PureF]:

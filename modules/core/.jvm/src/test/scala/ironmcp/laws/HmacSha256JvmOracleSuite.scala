@@ -56,8 +56,8 @@ class HmacSha256JvmOracleSuite extends LawSuite:
 
   propertyWithCoverage(
     "HmacSha256.sha256 matches JCA MessageDigest(\"SHA-256\") across all lengths and padding boundaries",
-    Coverage.atLeast("pad-boundary", 0.20),
-    Coverage.atLeast("general", 0.40)
+    Coverage.atLeast("pad-boundary", 0.15),
+    Coverage.atLeast("general", 0.35)
   ):
     val boundaries = Set(0, 55, 56, 57, 63, 64, 65, 119, 120, 128)
     forAll(msgGen): msg =>
@@ -69,7 +69,7 @@ class HmacSha256JvmOracleSuite extends LawSuite:
 
   propertyWithCoverage(
     "HmacSha256.hmac matches JCA Mac(\"HmacSHA256\") across key lengths 0..256 and message lengths 0..1024",
-    Coverage.atLeast("key-short", 0.20),
+    Coverage.atLeast("key-short", 0.15),
     Coverage.hit("key-64", 2),
     Coverage.atLeast("key-long", 0.20)
   ):

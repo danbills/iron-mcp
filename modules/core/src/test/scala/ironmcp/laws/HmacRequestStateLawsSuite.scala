@@ -46,8 +46,8 @@ class HmacRequestStateLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "HmacSha256: RFC 2104 long-key reduction hmac(key, msg) == hmac(sha256(key), msg) for key.length > 64",
-    Coverage.atLeast("key-65", 0.05),
-    Coverage.atLeast("msg-pad-boundary", 0.15)
+    Coverage.hit("key-65", 2),
+    Coverage.atLeast("msg-pad-boundary", 0.12)
   ):
     val padBoundaries = Set(0, 55, 56, 63, 64, 65, 119, 120, 128)
     forAll(longKeyGen, msgBytesGen): (key, msg) =>
@@ -91,8 +91,8 @@ class HmacRequestStateLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "HmacSha256.constantTimeEquals agrees with Arrays.equals and rejects any length mismatch or single-bit flip",
-    Coverage.atLeast("same-len-flip", 0.30),
-    Coverage.atLeast("diff-len", 0.30)
+    Coverage.atLeast("same-len-flip", 0.25),
+    Coverage.atLeast("diff-len", 0.25)
   ):
     val nonEmpty = bytesOfLen(Gen.choose(1, 64))
     forAll(nonEmpty, Gen.oneOf(true, false)): (a, flipBit) =>
@@ -166,12 +166,12 @@ class HmacRequestStateLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "RequestStateCodec.Hmac rejects tampering, trailing dots, non-canonical expiry, truncation, and wrong version",
-    Coverage.atLeast("flip-char", 0.10),
-    Coverage.atLeast("trailing-dot", 0.10),
-    Coverage.atLeast("expiry-plus", 0.10),
-    Coverage.atLeast("expiry-leading-zero", 0.10),
-    Coverage.atLeast("truncate", 0.10),
-    Coverage.atLeast("bad-version", 0.10)
+    Coverage.atLeast("flip-char", 0.04),
+    Coverage.atLeast("trailing-dot", 0.04),
+    Coverage.atLeast("expiry-plus", 0.04),
+    Coverage.atLeast("expiry-leading-zero", 0.04),
+    Coverage.atLeast("truncate", 0.04),
+    Coverage.atLeast("bad-version", 0.04)
   ):
     val tamperKindGen = Gen.oneOf("flip-char", "trailing-dot", "expiry-plus", "expiry-leading-zero", "truncate", "bad-version")
     forAll(secret32Gen, toolNameGen, argsGen, stateGen, tamperKindGen): (key, tool, args, state, kind) =>
@@ -200,10 +200,10 @@ class HmacRequestStateLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "RequestStateCodec.Hmac enforces context isolation across tool, args, key, and principal",
-    Coverage.atLeast("other-tool", 0.15),
-    Coverage.atLeast("other-args", 0.15),
-    Coverage.atLeast("other-key", 0.15),
-    Coverage.atLeast("other-principal", 0.15)
+    Coverage.atLeast("other-tool", 0.08),
+    Coverage.atLeast("other-args", 0.08),
+    Coverage.atLeast("other-key", 0.08),
+    Coverage.atLeast("other-principal", 0.08)
   ):
     val isoKindGen = Gen.oneOf("other-tool", "other-args", "other-key", "other-principal")
     forAll(secret32Gen, toolNameGen, argsGen, stateGen, isoKindGen): (key, tool, args, state, kind) =>

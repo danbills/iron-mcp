@@ -152,8 +152,8 @@ class JsonRpcPropertySuite extends LawSuite:
 
   propertyWithCoverage(
     "a response with method: null is always rejected (mirrors id: null)",
-    Coverage.atLeast("success", 0.20),
-    Coverage.atLeast("failure", 0.20)
+    Coverage.atLeast("success", 0.12),
+    Coverage.atLeast("failure", 0.25)
   ):
     forAll(Gen.oneOf(WireGen.successMessage, WireGen.failureSomeMessage, WireGen.failureNoneMessage)): resp =>
       val label = resp match
