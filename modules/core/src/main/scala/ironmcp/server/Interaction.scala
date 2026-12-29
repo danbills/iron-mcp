@@ -105,7 +105,7 @@ object RequestStateCodec:
       s"v2.$payload.$expiresAt.${encoder.encodeToString(mac(tool, arguments, expiresAt, state))}"
 
     def open(tool: String, arguments: JsonObject, token: String): Option[String] =
-      token.split('.') match
+      token.split("\\.", -1) match
         case Array("v2", payload, expires, signature) =>
           for
             state     <- scala.util.Try(String(decoder.decode(payload), UTF_8)).toOption

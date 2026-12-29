@@ -71,11 +71,11 @@ private[schema] object ConstraintSchemaMacros:
       // Iron spells inclusive bounds as `Greater[V] | StrictEqual[V]`.
       case OrType(left, right) =>
         (constraintOf(left), constraintOf(right)) match
-          case (Some(("Greater", value)), Some(("StrictEqual", _))) => List("minimum" -> value)
-          case (Some(("StrictEqual", _)), Some(("Greater", value))) => List("minimum" -> value)
-          case (Some(("Less", value)), Some(("StrictEqual", _)))    => List("maximum" -> value)
-          case (Some(("StrictEqual", _)), Some(("Less", value)))    => List("maximum" -> value)
-          case _                                                    => Nil
+          case (Some(("Greater", v1)), Some(("StrictEqual", v2))) if v1 == v2 => List("minimum" -> v1)
+          case (Some(("StrictEqual", v1)), Some(("Greater", v2))) if v1 == v2 => List("minimum" -> v2)
+          case (Some(("Less", v1)), Some(("StrictEqual", v2))) if v1 == v2    => List("maximum" -> v1)
+          case (Some(("StrictEqual", v1)), Some(("Less", v2))) if v1 == v2    => List("maximum" -> v2)
+          case _                                                              => Nil
 
       case AppliedType(constructor, args) =>
         constructor.typeSymbol.name match
@@ -150,22 +150,41 @@ private[schema] object ConstraintSchemaMacros:
     }
     out.append('"').toString
 
+  private val lowerBoundKeys: Set[String] = Set("minimum", "exclusiveMinimum", "minLength", "minItems")
+  private val upperBoundKeys: Set[String] = Set("maximum", "exclusiveMaximum", "maxLength", "maxItems")
+
   private def asLength(keywords: List[(String, String)], isArray: Boolean): List[(String, String)] =
     val (minKey, maxKey) = if isArray then ("minItems", "maxItems") else ("minLength", "maxLength")
     keywords.flatMap {
-      case ("minimum", value)          => List(minKey -> value)
-      case ("maximum", value)          => List(maxKey -> value)
+      case ("minimum", value)          => List(minKey -> clampNonNeg(value))
+      case ("maximum", value)          => List(maxKey -> clampNonNeg(value))
       case ("exclusiveMinimum", value) => List(minKey -> shift(value, 1))
       case ("exclusiveMaximum", value) => List(maxKey -> shift(value, -1))
-      case ("const", value)            => List(minKey -> value, maxKey -> value)
+      case ("const", value)            => List(minKey -> clampNonNeg(value), maxKey -> clampNonNeg(value))
       case other                       => List(other)
     }
 
+  private def clampNonNeg(value: String): String =
+    value.toLongOption.fold(value)(number => math.max(0L, number).toString)
+
   private def shift(value: String, by: Int): String =
-    value.toIntOption.fold(value)(number => (number + by).toString)
+    value.toLongOption.fold(value)(number => math.max(0L, number + by).toString)
+
+  private def tighter(key: String, leftVal: String, rightVal: String): String =
+    (scala.util.Try(BigDecimal(leftVal)).toOption, scala.util.Try(BigDecimal(rightVal)).toOption) match
+      case (Some(l), Some(r)) if lowerBoundKeys.contains(key) => if l >= r then leftVal else rightVal
+      case (Some(l), Some(r)) if upperBoundKeys.contains(key) => if l <= r then leftVal else rightVal
+      case _                                                  => rightVal
 
   private def merge(
       left: List[(String, String)],
       right: List[(String, String)]
   ): List[(String, String)] =
-    left.filterNot((key, _) => right.exists(_._1 == key)) ++ right
+    val leftMap = left.toMap
+    val mergedRight = right.map { (key, rightVal) =>
+      leftMap.get(key) match
+        case Some(leftVal) => key -> tighter(key, leftVal, rightVal)
+        case None          => key -> rightVal
+    }
+    val rightKeys = right.map(_._1).toSet
+    left.filterNot((key, _) => rightKeys.contains(key)) ++ mergedRight

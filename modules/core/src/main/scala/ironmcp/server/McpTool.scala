@@ -217,16 +217,30 @@ object McpTool:
       .map(failure => CallToolResult.failed(failure.message))
 
 /** A [[ToolProvider]] over a fixed set of typed tools. Calling a name it does
-  * not have raises [[McpException.unknownTool]] (`-32602`).
+  * not have raises [[McpException.unknownTool]] (`-32602`). Duplicate tool names
+  * are deduplicated keeping the last definition so `list` and `call` never diverge.
   */
-final class ToolSet[F[_]](tools: List[McpTool[F]], ttlMs: CacheTtlMs = 60000L)(using F: ApplicativeThrow[F])
+final class ToolSet[F[_]](tools: List[McpTool[F]], val ttlMs: CacheTtlMs = 60000L)(using F: ApplicativeThrow[F])
     extends ToolProvider[F]:
 
+  private val uniqueTools: List[McpTool[F]] =
+    tools
+      .foldRight((Set.empty[String], List.empty[McpTool[F]])) { case (tool, (seen, acc)) =>
+        val name: String = tool.definition.name
+        if seen.contains(name) then (seen, acc) else (seen + name, tool :: acc)
+      }
+      ._2
+
   private val byName: Map[String, McpTool[F]] =
-    tools.map(tool => (tool.definition.name: String) -> tool).toMap
+    uniqueTools.map(tool => (tool.definition.name: String) -> tool).toMap
+
+  /** Combines two tool sets; on name collisions, `other`'s tool wins, and the stricter TTL applies. */
+  def ++(other: ToolSet[F]): ToolSet[F] =
+    val mergedTtl: CacheTtlMs = if (ttlMs: Long) <= (other.ttlMs: Long) then ttlMs else other.ttlMs
+    ToolSet(uniqueTools ++ other.uniqueTools, mergedTtl)
 
   def list(params: ListToolsParams): F[ListToolsResult] =
-    F.pure(ListToolsResult(tools.map(_.definition), ttlMs, CacheScope.`private`))
+    F.pure(ListToolsResult(uniqueTools.map(_.definition), ttlMs, CacheScope.`private`))
 
   def call(params: CallToolParams): F[CallToolResult | InputRequiredResult] =
     callEmitting(params, Emit.none[F])
@@ -237,4 +251,6 @@ final class ToolSet[F[_]](tools: List[McpTool[F]], ttlMs: CacheTtlMs = 60000L)(u
       case None       => F.raiseError(McpException.unknownTool(params.name))
 
 object ToolSet:
+  def empty[F[_]: ApplicativeThrow]: ToolSet[F] = ToolSet(Nil, 9223372036854775807L)
+
   def of[F[_]: ApplicativeThrow](tools: McpTool[F]*): ToolSet[F] = ToolSet(tools.toList)

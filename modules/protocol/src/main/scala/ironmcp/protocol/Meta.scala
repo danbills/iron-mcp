@@ -71,7 +71,7 @@ object RequestMeta:
       ++ meta.clientInfo.map(ReservedMeta.ClientInfo -> _.asJson)
       ++ meta.logLevel.map(ReservedMeta.LogLevel -> _.asJson)
       ++ meta.progressToken.map(ReservedMeta.ProgressToken -> _.asJson)
-    (meta.extra ++ reserved).asJson
+    ((meta.extra -- ReservedMeta.requestKeys) ++ reserved).asJson
 
   given Decoder[RequestMeta] = Decoder.instance { cursor =>
     for
@@ -99,7 +99,7 @@ object ResultMeta:
   given Encoder[ResultMeta] = meta =>
     val reserved = meta.serverInfo.map(ReservedMeta.ServerInfo -> _.asJson).toMap
       ++ meta.subscriptionId.map(ReservedMeta.SubscriptionId -> _.asJson).toMap
-    (meta.extra ++ reserved).asJson
+    ((meta.extra -- ReservedMeta.resultKeys) ++ reserved).asJson
 
   given Decoder[ResultMeta] = Decoder.instance { cursor =>
     for
@@ -121,7 +121,7 @@ object NotificationMeta:
   val empty: NotificationMeta = NotificationMeta()
 
   given Encoder[NotificationMeta] = meta =>
-    (meta.extra ++ meta.subscriptionId.map(ReservedMeta.SubscriptionId -> _.asJson).toMap).asJson
+    ((meta.extra - ReservedMeta.SubscriptionId) ++ meta.subscriptionId.map(ReservedMeta.SubscriptionId -> _.asJson).toMap).asJson
 
   given Decoder[NotificationMeta] = Decoder.instance { cursor =>
     for
