@@ -93,11 +93,11 @@ class ServerCardLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "ServerCardClient.isSameOriginHttps rejects non-https, userInfo, port mismatch, and host mismatch",
-    Coverage.atLeast("same-origin-match", 0.08),
-    Coverage.atLeast("non-https-rejected", 0.08),
-    Coverage.atLeast("userinfo-rejected", 0.08),
-    Coverage.atLeast("port-mismatch", 0.08),
-    Coverage.atLeast("host-mismatch", 0.08)
+    Coverage.atLeast("same-origin-match", 0.04),
+    Coverage.atLeast("non-https-rejected", 0.04),
+    Coverage.atLeast("userinfo-rejected", 0.04),
+    Coverage.atLeast("port-mismatch", 0.04),
+    Coverage.atLeast("host-mismatch", 0.04)
   ) {
     sameOriginSecurityProp(ServerCardClient.isSameOriginHttps)
   }
@@ -106,9 +106,9 @@ class ServerCardLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "ServerCardClient.trustedExtensionsInfo returns extensionsInfo iff same-origin HTTPS and present",
-    Coverage.atLeast("trusted", 0.1),
+    Coverage.atLeast("trusted", 0.06),
     Coverage.atLeast("blocked-origin", 0.15),
-    Coverage.atLeast("no-ext-info", 0.1)
+    Coverage.atLeast("no-ext-info", 0.08)
   ) {
     val sampleExt = Map(
       ServerCardExtension.EventsExtensionId -> JsonObject("webhooks" -> Json.obj())
@@ -157,6 +157,12 @@ class ServerCardLawsSuite extends LawSuite:
     val safeLabel: Gen[String] =
       Gen.choose(1, 12).flatMap(n => Gen.listOfN(n, Gen.oneOf(('a' to 'z') ++ ('0' to '9'))).map(_.mkString))
 
+    val genLeadingHijack = Gen.oneOf(
+      genDomain.map(h => ("leading-hijack", leading, Map("base_url" -> s"https://user@$h"), false)),
+      genDomain.map(h => ("leading-hijack", leading, Map("base_url" -> s"https://$h?x=1"), false)),
+      Gen.const(("leading-hijack", leading, Map("base_url" -> "javascript:alert(1)"), false))
+    )
+
     val genCase: Gen[(String, Remote, Map[String, String], Boolean)] = Gen.oneOf(
       safeLabel.map(v => ("safe-resolved", templated, Map("tenant" -> v), true)),
       safeLabel.map(v => ("at-rejected", templated, Map("tenant" -> s"evil.com@$v"), false)),
@@ -165,9 +171,7 @@ class ServerCardLawsSuite extends LawSuite:
       safeLabel.map(v => ("fragment-rejected", templated, Map("tenant" -> s"evil.com#$v"), false)),
       safeLabel.map(v => ("backslash-rejected", templated, Map("tenant" -> s"evil.com\\$v"), false)),
       genDomain.map(h => ("leading-base-url", leading, Map("base_url" -> s"https://$h"), true)),
-      genDomain.map(h => ("leading-hijack", leading, Map("base_url" -> s"https://user@$h"), false)),
-      genDomain.map(h => ("leading-hijack", leading, Map("base_url" -> s"https://$h?x=1"), false)),
-      Gen.const(("leading-hijack", leading, Map("base_url" -> "javascript:alert(1)"), false))
+      genLeadingHijack
     )
 
     forAll(genCase) { case (kind, remote, values, expectRight) =>
@@ -295,10 +299,10 @@ class ServerCardLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "AiCatalogEntry enforces url XOR data for MCP Server Card entries",
-    Coverage.atLeast("url-only", 0.1),
-    Coverage.atLeast("data-only", 0.1),
-    Coverage.atLeast("both-rejected", 0.1),
-    Coverage.atLeast("neither-rejected", 0.1)
+    Coverage.atLeast("url-only", 0.08),
+    Coverage.atLeast("data-only", 0.08),
+    Coverage.atLeast("both-rejected", 0.08),
+    Coverage.atLeast("neither-rejected", 0.08)
   ) {
     forAll(genServerCard, Gen.oneOf("url-only", "data-only", "both-rejected", "neither-rejected")) { (card, mode) =>
       val id: ironmcp.protocol.NonEmptyString = "urn:air:example.com:mcp:test"

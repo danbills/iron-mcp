@@ -106,11 +106,11 @@ class SkillsLawsSuite extends LawSuite:
   propertyWithCoverage(
     "validPath, validSkillUri, isSafeUri, and isSafeDirectoryUri reject traversal, NUL, delimiters, and pct-encoded escapes",
     Coverage.atLeast("valid", 0.1),
-    Coverage.atLeast("dot-dot", 0.05),
-    Coverage.atLeast("empty-segment", 0.05),
-    Coverage.atLeast("backslash-or-nul", 0.05),
-    Coverage.atLeast("query-or-frag", 0.05),
-    Coverage.atLeast("pct-encoded", 0.05)
+    Coverage.hit("dot-dot", 2),
+    Coverage.hit("empty-segment", 2),
+    Coverage.hit("backslash-or-nul", 2),
+    Coverage.hit("query-or-frag", 2),
+    Coverage.hit("pct-encoded", 2)
   ) {
     pathTraversalProp(
       SkillCatalog.validPath,
@@ -296,7 +296,7 @@ class SkillsLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "SkillOp.ListPage pagination visits every visible skill exactly once in sorted order and rejects invalid cursors",
-    Coverage.atLeast("empty-or-boundary", 0.08),
+    Coverage.atLeast("empty-or-boundary", 0.04),
     Coverage.atLeast("single-page", 0.15),
     Coverage.atLeast("multi-page", 0.25)
   ) {

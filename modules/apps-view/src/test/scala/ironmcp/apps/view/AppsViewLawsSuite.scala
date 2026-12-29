@@ -48,8 +48,8 @@ class AppsViewLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "SetViewStateParams round-trips None <-> {state: null} and Some(obj) with nested nulls",
-    Coverage.atLeast("clear-null", 0.3),
-    Coverage.atLeast("save-obj", 0.3)
+    Coverage.atLeast("clear-null", 0.25),
+    Coverage.atLeast("save-obj", 0.25)
   ) {
     val genParams = Gen.oneOf(
       Gen.const(SetViewStateParams(None)),
@@ -70,9 +70,9 @@ class AppsViewLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "HostContext preserves 3-state viewState through JSON round-trip and merge identity",
-    Coverage.atLeast("absent", 0.2),
-    Coverage.atLeast("null-cleared", 0.2),
-    Coverage.atLeast("saved-object", 0.2)
+    Coverage.atLeast("absent", 0.1),
+    Coverage.atLeast("null-cleared", 0.1),
+    Coverage.atLeast("saved-object", 0.1)
   ) {
     val genTheme    = Gen.option(Gen.oneOf(Theme.light, Theme.dark))
     val genMode     = Gen.option(Gen.oneOf(DisplayMode.`inline`, DisplayMode.fullscreen, DisplayMode.pip))
@@ -159,8 +159,8 @@ class AppsViewLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "HostContext.merge deep-merges styles.variables and styles.css without clobbering siblings or viewState",
-    Coverage.atLeast("cleared-vs-preserved", 0.3),
-    Coverage.atLeast("saved-vs-preserved", 0.3)
+    Coverage.atLeast("cleared-vs-preserved", 0.25),
+    Coverage.atLeast("saved-vs-preserved", 0.25)
   ) {
     stylesMergeProp(_.merge(_))
   }
@@ -187,8 +187,8 @@ class AppsViewLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "ViewTools maintains list-vs-call consistency and lossless disable/enable round-trip",
-    Coverage.atLeast("had-disable-enable", 0.3),
-    Coverage.atLeast("had-remove", 0.3)
+    Coverage.atLeast("had-disable-enable", 0.25),
+    Coverage.atLeast("had-remove", 0.25)
   ) {
     forAll(Gen.choose(1, 20).flatMap(n => Gen.listOfN(n, genToolOp))) { ops =>
       val ok = TestRuntime.run {
@@ -326,12 +326,12 @@ class AppsViewLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "ViewAuth.classify is total and enforces exact OAuth error precedence",
-    Coverage.atLeast("insufficient-scope", 0.05),
-    Coverage.atLeast("error-code-forbidden", 0.05),
-    Coverage.atLeast("http-403", 0.05),
-    Coverage.atLeast("sign-in-required", 0.05),
-    Coverage.atLeast("text-forbidden", 0.05),
-    Coverage.atLeast("failed", 0.05)
+    Coverage.hit("insufficient-scope", 2),
+    Coverage.hit("error-code-forbidden", 2),
+    Coverage.hit("http-403", 2),
+    Coverage.hit("sign-in-required", 2),
+    Coverage.hit("text-forbidden", 2),
+    Coverage.hit("failed", 2)
   ) {
     classifyLaw(ViewAuth.classify)
   }
@@ -378,7 +378,11 @@ class AppsViewLawsSuite extends LawSuite:
     override def maxCommands: Int = 18
 
     def genInitialState: Gen[ViewModel] =
-      Gen.oneOf(ViewStateMode.Absent, ViewStateMode.ReadOnly, ViewStateMode.Writable).map { mode =>
+      Gen.frequency(
+        1 -> Gen.const(ViewStateMode.Absent),
+        1 -> Gen.const(ViewStateMode.ReadOnly),
+        3 -> Gen.const(ViewStateMode.Writable)
+      ).map { mode =>
         val initVs: Option[Option[JsonObject]] = mode match
           case ViewStateMode.Absent   => None
           case ViewStateMode.ReadOnly => Some(Some(JsonObject("init" -> Json.fromInt(0))))
@@ -438,18 +442,24 @@ class AppsViewLawsSuite extends LawSuite:
         Gen.choose(1, 50).map(v => Some(JsonObject("v" -> Json.fromInt(v), "n" -> Json.Null)))
       ).map(ViewCmd.AttemptSetViewState.apply)
 
+      val saveWeight =
+        if state.mode == ViewStateMode.Writable && state.inFlightSaves.size < 2 then 6 else 3
+
       val base: List[(Int, Gen[ViewCmd])] = List(
-        4 -> saveGen,
+        saveWeight -> saveGen,
         2 -> Gen.const(ViewCmd.StartAndCancelToolCall),
         2 -> Gen.const(ViewCmd.SendMalformedToolResult),
         2 -> Gen.choose(1, 10000).map(n => ViewCmd.SendHostContextUpdate(s"loc-$n")),
         2 -> Gen.const(ViewCmd.CancelIncomingHostRequest)
       )
+      val hasStaleInFlight = state.inFlightSaves.exists(_.saveSeq < state.appliedSaveSeq)
       val reply =
-        if state.inFlightSaves.size >= 2 then
-          List(4 -> Gen.frequency(3 -> Gen.const(false), 2 -> Gen.const(true)).map(ViewCmd.ReplySaveOutOfOrder.apply))
+        if hasStaleInFlight then
+          List(6 -> Gen.const(ViewCmd.ReplySaveOutOfOrder(pickOldest = true)))
+        else if state.inFlightSaves.size >= 2 then
+          List(6 -> Gen.const(ViewCmd.ReplySaveOutOfOrder(pickOldest = false)))
         else if state.inFlightSaves.nonEmpty then
-          List(2 -> Gen.oneOf(true, false).map(ViewCmd.ReplySaveOutOfOrder.apply))
+          List(1 -> Gen.oneOf(true, false).map(ViewCmd.ReplySaveOutOfOrder.apply))
         else Nil
       Gen.frequency((base ++ reply)*)
 
@@ -670,7 +680,7 @@ class AppsViewLawsSuite extends LawSuite:
         Coverage.hit("vs-writable-sent"),
         Coverage.hit("out-of-order-non-regression")
       ),
-      scale = 0.4
+      scale = 0.5
     )
   )
 

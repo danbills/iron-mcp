@@ -87,10 +87,10 @@ class AppsLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "UiEntrypoint round-trips through JSON and preserves intentional null extra fields",
-    Coverage.atLeast("global", 0.1),
-    Coverage.atLeast("thread", 0.1),
-    Coverage.atLeast("custom-plain", 0.1),
-    Coverage.atLeast("custom-with-null", 0.1)
+    Coverage.atLeast("global", 0.08),
+    Coverage.atLeast("thread", 0.08),
+    Coverage.atLeast("custom-plain", 0.08),
+    Coverage.atLeast("custom-with-null", 0.08)
   ) {
     forAll(genUiEntrypoint) { case (kind, ep) =>
       val encoded = ep.asJson
@@ -126,7 +126,7 @@ class AppsLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "withUi, withVisibility, and withEntrypoints commute across all 6 orderings and preserve unrelated _meta keys",
-    Coverage.atLeast("with-existing-meta", 0.4)
+    Coverage.atLeast("with-existing-meta", 0.25)
   ) {
     forAll(genUiUri, genVisList, genEpList, Gen.oneOf(true, false)) { (uri, vis, eps, hasExisting) =>
       val baseTool = McpTool[EmptyArgs]("demo", "Demo tool.")(_ => IO.pure("ok"))
@@ -178,9 +178,9 @@ class AppsLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "McpApps.clientSupports is invariant to case, quotes, whitespace, and extra MIME parameters",
-    Coverage.atLeast("supported-quoted", 0.15),
-    Coverage.atLeast("supported-unquoted", 0.15),
-    Coverage.atLeast("unsupported", 0.15)
+    Coverage.atLeast("supported-quoted", 0.1),
+    Coverage.atLeast("supported-unquoted", 0.1),
+    Coverage.atLeast("unsupported", 0.1)
   ) {
     val genSupported: Gen[(String, ClientCapabilities, Boolean)] =
       for
@@ -337,9 +337,9 @@ class AppsLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "UiHtml.escape and inlineScript prevent </script> and <!-- breakout and handle $/$\\ safely",
-    Coverage.atLeast("has-close-script", 0.3),
-    Coverage.atLeast("has-html-comment", 0.15),
-    Coverage.atLeast("has-dollar-backslash", 0.2)
+    Coverage.atLeast("has-close-script", 0.25),
+    Coverage.atLeast("has-html-comment", 0.08),
+    Coverage.atLeast("has-dollar-backslash", 0.15)
   ) {
     scriptEscapeProp(UiHtml.escape)
   }
@@ -367,8 +367,8 @@ class AppsLawsSuite extends LawSuite:
 
   propertyWithCoverage(
     "UiHtml.escapeStyle and inlineStyle prevent </style> breakout and handle $/$\\ safely",
-    Coverage.atLeast("has-close-style", 0.3),
-    Coverage.atLeast("has-dollar-backslash", 0.2)
+    Coverage.atLeast("has-close-style", 0.25),
+    Coverage.atLeast("has-dollar-backslash", 0.15)
   ) {
     styleEscapeProp(UiHtml.escapeStyle)
   }

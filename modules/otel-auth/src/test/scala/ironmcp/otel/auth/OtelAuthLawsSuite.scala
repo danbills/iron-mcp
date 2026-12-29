@@ -86,7 +86,7 @@ class OtelAuthLawsSuite extends LawSuite:
   private def auditCardinalityProp(
       buildAudit: (Meter[IO], Tracer[IO]) => IO[AuthAudit[IO]]
   ): Prop =
-    forAll(Gen.nonEmptyListOf(genAdversarialMethod).map(_.take(12))) { methods =>
+    forAll(Gen.choose(4, 12).flatMap(n => Gen.listOfN(n, genAdversarialMethod))) { methods =>
       val emittedMethods = TestRuntime.run {
         for
           reader <- IO(InMemoryMetricReader.create())
