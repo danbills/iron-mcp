@@ -385,13 +385,17 @@ final class TaskServer[F[_]: {Temporal, ApplicativeThrow}] (
     * restarted. Call it once, before serving.
     */
   def recover: F[Unit] =
-    store.unfinished.flatMap(_.traverse_ { task =>
+    store.unattachedUnfinished.flatMap(_.traverse_ { task =>
       task.call.flatMap(call => asking.get(call.name).filter(_.resumable).map((call, _))) match
         case Some((call, tool)) =>
           val req = JsonRpcMessage.Request(RequestId.Text(s"recover-${task.taskId}".assume[Not[Empty]]), "tools/call", Some(call.asJson))
           Deferred[F, F[Unit]].flatMap { cancelGate =>
-            store.attach(task.taskId, cancelGate.get.flatten) *>
-              supervise(req, task.taskId, runAsking(RequestId.Text(s"recover-${task.taskId}".assume[Not[Empty]]), tool, call, task.taskId), cancelGate)
+            store.tryAttach(task.taskId, cancelGate.get.flatten).flatMap {
+              case true =>
+                supervise(req, task.taskId, runAsking(RequestId.Text(s"recover-${task.taskId}".assume[Not[Empty]]), tool, call, task.taskId), cancelGate)
+              case false =>
+                Temporal[F].unit
+            }
           }
         case None =>
           store.fail(task.taskId, JsonRpcError(ErrorCode.InternalError, "the server restarted while this task ran"))

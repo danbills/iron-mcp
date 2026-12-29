@@ -112,7 +112,10 @@ object FileEventJournal:
 
     def load(): Loaded[S] =
       val base = snapshots.lastOption.fold(Loaded(0L, evolve.initial)) { (_, file) =>
-        val snap = parser.decode[Snapshot[S]](Files.readString(file, UTF_8)).fold(e => throw unreadable(file, e.getMessage), identity)
+        val bytes = Files.readAllBytes(file)
+        val snap = decodeUtf8(bytes, 0, bytes.length)
+          .flatMap(parser.decode[Snapshot[S]](_))
+          .fold(e => throw unreadable(file, e.getMessage), identity)
         Loaded(snap.seq, snap.state)
       }
       val files = segments

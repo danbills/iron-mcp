@@ -80,7 +80,10 @@ object EventLog:
       queue.take.flatMap(_.fail(cause)).foreverM
 
     def loop: F[Unit] =
-      (queue.take, queue.tryTakeN(Some(maxBatch - 1))).mapN(_ :: _).flatMap { batch =>
+      val takeBatch =
+        if maxBatch <= 1 then queue.take.map(List(_))
+        else (queue.take, queue.tryTakeN(Some(maxBatch - 1))).mapN(_ :: _)
+      takeBatch.flatMap { batch =>
         (ref.get, F.realTime).flatMapN { (start, time) =>
           val now = time.toMillis
           val (state, events, replies) =

@@ -73,7 +73,7 @@ object TaskModels:
     val enc: Encoder.AsObject[A] = Encoder.AsObject.instance { a =>
       val known0 = baseEnc.encodeObject(a).remove("extensions")
       val known  = if known0.contains("ttlMs") then known0 else known0.add("ttlMs", Json.Null)
-      val ext    = extensionsOf(a)
+      val ext    = extensionsOf(a) -- knownKeys
       if ext.isEmpty then known
       else
         val base = JsonObject.fromMap(ext)

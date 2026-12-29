@@ -76,6 +76,13 @@ trait TaskStore[F[_]]:
   /** Tasks still `working` or `input_required`: after a restart, ones no fiber runs. */
   def unfinished: F[List[UnfinishedTask]]
 
+  /** Unfinished tasks that have no live fiber attached in this process, used by [[TaskServer.recover]]. */
+  def unattachedUnfinished: F[List[UnfinishedTask]] = unfinished
+
+  /** Atomically attaches `cancelHook` if `taskId` has no live fiber attached yet; returns `true` if this call attached it. */
+  private[tasks] def tryAttach(taskId: String, cancelHook: F[Unit])(using cats.Functor[F]): F[Boolean] =
+    attach(taskId, cancelHook).as(true)
+
   /** Observes live task status transitions as complete [[TaskRecord]] snapshots.
     *
     * Subscription registration completes before the resource yields the stream,
@@ -272,6 +279,22 @@ object TaskStore:
 
     def unfinished: F[List[UnfinishedTask]] =
       log.state.map(_.tasks.valuesIterator.filter(_.running).map(t => UnfinishedTask(t.taskId, t.call, t.owner)).toList)
+
+    override def unattachedUnfinished: F[List[UnfinishedTask]] =
+      (log.state, live.get).mapN { (state, attached) =>
+        state.tasks.valuesIterator
+          .filter(t => t.running && !attached.contains(t.taskId))
+          .map(t => UnfinishedTask(t.taskId, t.call, t.owner))
+          .toList
+      }
+
+    override private[tasks] def tryAttach(taskId: String, cancelHook: F[Unit])(using
+        @annotation.unused ev: cats.Functor[F]
+    ): F[Boolean] =
+      live.modify { m =>
+        if m.contains(taskId) then (m, false)
+        else (m.updated(taskId, Live(cancelHook, None)), true)
+      }
 
     private def whileRunning(taskId: String)(event: Long => TaskEvent): F[Unit] =
       change((s, now) => (s.runningTask(taskId).map(_ => event(now)).toList, ()))
