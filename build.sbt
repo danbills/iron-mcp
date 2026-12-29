@@ -12,6 +12,18 @@ val munitScalacheckVersion = "1.3.1" // property tests (scalacheck 1.20) on JVM,
 val fs2Version        = "3.13.0"
 val log4catsVersion   = "2.8.0"   // what http4s 0.23.37 depends on
 
+// Shared cross-platform ScalaCheck law harness (JVM, Native, JS) wired via
+// unmanagedSourceDirectories so published POMs never reference an unpublished testkit.
+val pureLawSettings = Seq(
+  libraryDependencies += "org.scalameta" %% "munit-scalacheck" % munitScalacheckVersion % Test,
+  Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "test-support" / "pure"
+)
+
+val effectLawSettings = pureLawSettings ++ Seq(
+  libraryDependencies += "org.typelevel" %% "cats-effect-testkit" % catsEffectVersion % Test,
+  Test / unmanagedSourceDirectories += (LocalRootProject / baseDirectory).value / "test-support" / "effect"
+)
+
 // http4s depends on SLF4J 1.7 (through log4cats-slf4j) with no backend, which
 // prints a "StaticLoggerBinder" warning in every suite that starts Ember. Tests
 // only: published POMs leave the backend to the application.
@@ -77,6 +89,7 @@ ThisBuild / wartremoverErrors := Seq(Wart.OptionPartial)
 lazy val protocol = crossProject(JVMPlatform, NativePlatform, JSPlatform)
   .crossType(CrossType.Pure)
   .in(file("modules/protocol"))
+  .settings(pureLawSettings)
   .settings(
     name        := "iron-mcp-protocol",
     description := "The Model Context Protocol's wire types (revision 2026-07-28) and JSON Schema derived from " +
@@ -86,8 +99,7 @@ lazy val protocol = crossProject(JVMPlatform, NativePlatform, JSPlatform)
       "io.github.iltotore" %% "iron-circe"   % ironVersion,
       "io.circe"           %% "circe-core"   % circeVersion,
       "io.circe"           %% "circe-parser" % circeVersion,
-      "org.scalameta"      %% "munit"        % munitVersion % Test,
-      "org.scalameta"      %% "munit-scalacheck" % munitScalacheckVersion % Test
+      "org.scalameta"      %% "munit"        % munitVersion % Test
     )
   )
 
@@ -95,6 +107,7 @@ lazy val core = crossProject(JVMPlatform, NativePlatform)
   .crossType(CrossType.Pure)
   .in(file("modules/core"))
   .dependsOn(protocol % "compile->compile;test->test") // test->test: the property suites share WireGen
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-core",
     description := "A Model Context Protocol server for Scala 3 — protocol revision 2026-07-28, " +
@@ -103,8 +116,7 @@ lazy val core = crossProject(JVMPlatform, NativePlatform)
       "org.typelevel"      %% "cats-effect"       % catsEffectVersion,
       "co.fs2"             %% "fs2-io"            % fs2Version,
       "org.scalameta"      %% "munit"             % munitVersion   % Test,
-      "org.typelevel"      %% "munit-cats-effect" % munitCeVersion % Test,
-      "org.scalameta"      %% "munit-scalacheck"  % munitScalacheckVersion % Test
+      "org.typelevel"      %% "munit-cats-effect" % munitCeVersion % Test
     )
   )
   .jvmSettings(
@@ -169,6 +181,7 @@ lazy val fixture = crossProject(JVMPlatform, NativePlatform)
 
 lazy val http = (project in file("modules/http"))
   .dependsOn(core.jvm)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-http",
     description := "Streamable HTTP (revision 2026-07-28, stateless) for iron-mcp, server and client, on http4s ember.",
@@ -185,6 +198,7 @@ lazy val http = (project in file("modules/http"))
 
 lazy val otel = (project in file("modules/otel"))
   .dependsOn(core.jvm, http)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-otel",
     description := "OpenTelemetry instrumentation for iron-mcp, adhering to MCP GenAI semantic conventions, with W3C trace propagation, error ladder metrics, and cost histograms.",
@@ -204,6 +218,7 @@ lazy val otel = (project in file("modules/otel"))
 lazy val eventlog = crossProject(JVMPlatform, NativePlatform)
   .crossType(CrossType.Pure)
   .in(file("modules/eventlog"))
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-eventlog",
     description := "An event-sourced state with one writer and group commit, journaled to disk; what iron-mcp's durable tasks are built on.",
@@ -220,6 +235,7 @@ lazy val tasks = crossProject(JVMPlatform, NativePlatform)
   .crossType(CrossType.Pure)
   .in(file("modules/tasks"))
   .dependsOn(core, eventlog)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-tasks",
     description := "The Tasks extension (io.modelcontextprotocol/tasks, SEP-2663) for iron-mcp, client and server.",
@@ -233,6 +249,7 @@ lazy val events = crossProject(JVMPlatform, NativePlatform)
   .crossType(CrossType.Pure)
   .in(file("modules/events"))
   .dependsOn(core, eventlog)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-events",
     description := "The Events extension (io.modelcontextprotocol/events, SEP-3415) for iron-mcp, client and server.",
@@ -244,6 +261,7 @@ lazy val events = crossProject(JVMPlatform, NativePlatform)
 
 lazy val eventsHttp = (project in file("modules/events-http"))
   .dependsOn(events.jvm, http)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-events-http",
     description := "Streamable HTTP and webhook delivery/receiver support for iron-mcp-events (SEP-3415).",
@@ -258,6 +276,7 @@ lazy val skills = crossProject(JVMPlatform, NativePlatform)
   .crossType(CrossType.Pure)
   .in(file("modules/skills"))
   .dependsOn(core)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-skills",
     description := "MCP Skills extension (io.modelcontextprotocol/skills) for iron-mcp: skill:// catalog, listing, and retrieval.",
@@ -270,6 +289,7 @@ lazy val skills = crossProject(JVMPlatform, NativePlatform)
 
 lazy val serverCard = (project in file("modules/server-card"))
   .dependsOn(core.jvm, http)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-server-card",
     description := "MCP Server Cards (SEP-2127, io.modelcontextprotocol/server-card) for iron-mcp: typed wire models, builder, http4s routes, and discovery client.",
@@ -286,6 +306,7 @@ lazy val apps = crossProject(JVMPlatform, NativePlatform)
   .crossType(CrossType.Pure)
   .in(file("modules/apps"))
   .dependsOn(core)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-apps",
     description := "MCP Apps (io.modelcontextprotocol/ui) for iron-mcp: tools linked to ui:// HTML Views.",
@@ -300,6 +321,7 @@ lazy val apps = crossProject(JVMPlatform, NativePlatform)
 lazy val appsView = (project in file("modules/apps-view"))
   .enablePlugins(ScalaJSPlugin)
   .dependsOn(protocol.js)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-apps-view",
     description := "MCP Apps (io.modelcontextprotocol/ui) Views in Scala.js: the View side of the Apps protocol, on cats-effect and fs2.",
@@ -315,6 +337,7 @@ lazy val appsView = (project in file("modules/apps-view"))
 
 lazy val auth = (project in file("modules/auth"))
   .dependsOn(core.jvm, http, skills.jvm % "test->compile")
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-auth",
     description := "OAuth 2.1 and Step-Up authorization for iron-mcp (RFC 9728, RFC 8707, RFC 6750, SEP-2350) with Keycloak coordination.",
@@ -331,6 +354,7 @@ lazy val auth = (project in file("modules/auth"))
 
 lazy val otelAuth = (project in file("modules/otel-auth"))
   .dependsOn(otel, auth)
+  .settings(effectLawSettings)
   .settings(
     name        := "iron-mcp-otel-auth",
     description := "Authorization decisions from iron-mcp-auth as OpenTelemetry metrics and span events.",
