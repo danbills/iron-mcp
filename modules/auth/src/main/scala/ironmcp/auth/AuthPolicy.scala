@@ -25,9 +25,19 @@ enum Access:
     case Public         => true
     case Scopes(scopes) => caller.exists(_.hasScopes(scopes))
 
+  /** Stricter access: requires both `this` and `other` (`Public` is identity). */
+  def and(other: Access): Access = (this, other) match
+    case (Public, x)            => x
+    case (x, Public)            => x
+    case (Scopes(a), Scopes(b)) => Scopes(a ++ b)
+
 object Access:
   /** Any valid token. */
   val SignedIn: Access = Scopes(Set.empty)
+
+  /** Pointwise stricter meet on `Option[Access]` (`None` = deny-all absorbs; `Some(Public)` is top). */
+  def restrict(a: Option[Access], b: Option[Access]): Option[Access] =
+    for x <- a; y <- b yield x.and(y)
 
   /** The `_meta` key a tool's access is declared under. Hosts and Views may
     * read it to show what is locked; it is advice for display, and what
@@ -120,6 +130,7 @@ object Target:
   *
   * @param tools           access per tool name
   * @param resources       access per URI prefix; the longest matching prefix wins
+  *                        (and the last entry wins on duplicate prefixes)
   * @param prompts         access per prompt name
   * @param methods         default access for other methods (`tasks/get`,
   *                        `subscriptions/listen`, ...); `SignedIn` by default
@@ -144,7 +155,13 @@ final case class AuthPolicy(
   def access(target: Target): Option[Access] = target match
     case Target.Tool(name) => tools.get(name)
     case Target.Resource(uri) =>
-      resources.filter((prefix, _) => uri.startsWith(prefix)).maxByOption(_._1.length).map(_._2)
+      resources
+        .foldLeft(Option.empty[(String, Access)]) { case (best, entry @ (prefix, _)) =>
+          if !uri.startsWith(prefix) then best
+          else if best.forall((bestPrefix, _) => prefix.length >= bestPrefix.length) then Some(entry)
+          else best
+        }
+        .map(_._2)
     case Target.Prompt(name) => prompts.get(name)
     case Target.Event(name, webhookMutation) =>
       events.get(name).map {
@@ -170,7 +187,8 @@ final case class AuthPolicy(
 
   def tool(name: String, scope: String, more: String*): AuthPolicy = tool(name, Access.Scopes((scope +: more).toSet))
 
-  def resource(uriPrefix: String, access: Access): AuthPolicy = copy(resources = resources :+ (uriPrefix -> access))
+  def resource(uriPrefix: String, access: Access): AuthPolicy =
+    copy(resources = resources.filterNot(_._1 == uriPrefix) :+ (uriPrefix -> access))
 
   def prompt(name: String, access: Access): AuthPolicy = copy(prompts = prompts.updated(name, access))
 
@@ -204,7 +222,7 @@ final case class AuthPolicy(
 
   /** Every scope the policy mentions: the metadata's `scopes_supported`. */
   def scopes: Set[String] =
-    (tools.values ++ resources.map(_._2) ++ prompts.values ++ events.values ++ methodOverrides.values ++ List(methods))
+    (tools.values ++ resources.toMap.values ++ prompts.values ++ events.values ++ methodOverrides.values ++ List(methods))
       .flatMap(_.required)
       .toSet
 

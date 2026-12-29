@@ -155,8 +155,8 @@ class DownstreamAuthSuite extends CatsEffectSuite:
       vault <- IO.fromEither(TokenVault.encrypted[IO](store, vaultKey).left.map(new IllegalArgumentException(_)))
       token  = StoredToken("secret-access-token", Some("secret-refresh"), None, Set("x"))
       _     <- vault.put(Owner("i", "alice"), "gh", token)
-      raw   <- store.get(s"i alice\u0000gh").flatMap(r => IO.fromOption(r)(AssertionError("alice's row is missing")))
-      _     <- store.put(s"i bob\u0000gh", raw) // an attacker copies alice's row to bob's
+      raw   <- store.get(TokenVault.slot(Owner("i", "alice"), "gh")).flatMap(r => IO.fromOption(r)(AssertionError("alice's row is missing")))
+      _     <- store.put(TokenVault.slot(Owner("i", "bob"), "gh"), raw) // an attacker copies alice's row to bob's
       moved <- vault.get(Owner("i", "bob"), "gh").attempt
       back  <- vault.get(Owner("i", "alice"), "gh")
     yield

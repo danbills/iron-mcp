@@ -32,7 +32,8 @@ object StoredToken:
 
 /** Who a stored token belongs to: an MCP user, by issuer and subject. */
 final case class Owner(issuer: String, subject: String):
-  def key: String = s"$issuer $subject"
+  /** Length-prefixed canonical key so whitespace or delimiters in `issuer` or `subject` cannot collide. */
+  def key: String = s"${issuer.length}:$issuer:${subject.length}:$subject"
 
 object Owner:
   def of(claims: TokenClaims): Option[Owner] = claims.sub.map(Owner(claims.iss, _))
@@ -75,18 +76,22 @@ object TokenVault:
   def inMemory[F[_]: Sync](key: Array[Byte]): F[TokenVault[F]] =
     SecretStore.inMemory[F].flatMap(store => encrypted(store, key).leftMap(new IllegalArgumentException(_)).liftTo[F])
 
+  /** Length-prefixed vault storage key and AES-GCM AAD, injective over `(owner.issuer, owner.subject, provider)`. */
+  private[auth] def slot(owner: Owner, provider: String): String =
+    s"${owner.key}:${provider.length}:$provider"
+
   private final class Encrypted[F[_]](store: SecretStore[F], key: SecretKey)(using F: Sync[F]) extends TokenVault[F]:
     private val random = new java.security.SecureRandom()
 
-    private def slot(owner: Owner, provider: String) = s"${owner.key}\u0000$provider"
-
     def get(owner: Owner, provider: String): F[Option[StoredToken]] =
-      store.get(slot(owner, provider)).flatMap(_.traverse(bytes => F.delay(open(bytes, slot(owner, provider))).flatMap(_.liftTo[F])))
+      val s = TokenVault.slot(owner, provider)
+      store.get(s).flatMap(_.traverse(bytes => F.delay(open(bytes, s)).flatMap(_.liftTo[F])))
 
     def put(owner: Owner, provider: String, token: StoredToken): F[Unit] =
-      F.delay(seal(token.asJson.noSpaces.getBytes(UTF_8), slot(owner, provider))).flatMap(store.put(slot(owner, provider), _))
+      val s = TokenVault.slot(owner, provider)
+      F.delay(seal(token.asJson.noSpaces.getBytes(UTF_8), s)).flatMap(store.put(s, _))
 
-    def remove(owner: Owner, provider: String): F[Unit] = store.remove(slot(owner, provider))
+    def remove(owner: Owner, provider: String): F[Unit] = store.remove(TokenVault.slot(owner, provider))
 
     private def seal(plain: Array[Byte], aad: String): Array[Byte] =
       val nonce = new Array[Byte](12)
@@ -256,7 +261,7 @@ final class DownstreamAuth[F[_]] private (
           browserUser.traverse(_(req)).flatMap { inBrowser =>
             if inBrowser.exists(_ != Some(owner)) then page(Status.Forbidden, "This sign-in link belongs to someone else.")
             else
-              used.firstUseBy(s"${owner.issuer} ${owner.subject}", s"ticket:$id", until).flatMap {
+              used.firstUseBy(owner.key, s"ticket:$id", until).flatMap {
                 case false => page(Status.BadRequest, "This sign-in link has already been used. Run the tool again for a new one.")
                 case true =>
                   for
