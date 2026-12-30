@@ -29,8 +29,8 @@ class DecisionsEventsLawsSuite extends LawSuite:
       )
       .map(Confidence.unsafe)
 
-  private val genThreshold: Gen[Threshold[StrandsDecider12B]] =
-    genConfidence.map(Threshold[StrandsDecider12B](_))
+  private def genThreshold[T]: Gen[Threshold[StrandsDecider12B, T]] =
+    genConfidence.map(Threshold[StrandsDecider12B, T](_))
 
   private val genUrgency: Gen[Urgency] =
     Gen.oneOf(Urgency.P0, Urgency.P1, Urgency.P2, Urgency.P3)
@@ -280,29 +280,29 @@ class DecisionsEventsLawsSuite extends LawSuite:
       (uConf, uThresh) <- target match
         case "uncertain-urgency" =>
           for
-            t <- Gen.choose(0.30, 0.99).map(d => Threshold.unsafe[StrandsDecider12B](d))
+            t <- Gen.choose(0.30, 0.99).map(d => Threshold.unsafe[StrandsDecider12B, DecisionTask.EventUrgency](d))
             c <- Gen.choose(0.0, t.raw - 0.05).map(Confidence.unsafe)
           yield (c, t)
         case _ =>
           for
-            t <- Gen.choose(0.10, 0.80).map(d => Threshold.unsafe[StrandsDecider12B](d))
+            t <- Gen.choose(0.10, 0.80).map(d => Threshold.unsafe[StrandsDecider12B, DecisionTask.EventUrgency](d))
             c <- Gen.choose(t.raw, 1.0).map(Confidence.unsafe)
           yield (c, t)
       (dupProb, dupThresh) <- target match
         case "coalesced" =>
           for
-            t <- Gen.choose(0.10, 0.80).map(d => Threshold.unsafe[StrandsDecider12B](d))
+            t <- Gen.choose(0.10, 0.80).map(d => Threshold.unsafe[StrandsDecider12B, DecisionTask.EventDuplicate](d))
             p <- Gen.choose(0.5 + t.raw / 2.0, 1.0).map(Confidence.unsafe)
           yield (p, t)
         case "normal-pass" =>
           for
-            t <- Gen.choose(0.30, 0.95).map(d => Threshold.unsafe[StrandsDecider12B](d))
+            t <- Gen.choose(0.30, 0.95).map(d => Threshold.unsafe[StrandsDecider12B, DecisionTask.EventDuplicate](d))
             p <- Gen.choose(0.0, 0.5 + (t.raw - 0.05) / 2.0).map(Confidence.unsafe)
           yield (p, t)
         case _ =>
           for
             p <- genConfidence
-            t <- genThreshold
+            t <- genThreshold[DecisionTask.EventDuplicate]
           yield (p, t)
     yield (lo, hi, uConf, uThresh, floor, dupProb, dupThresh)
 
@@ -374,7 +374,7 @@ class DecisionsEventsLawsSuite extends LawSuite:
     Coverage.atLeast("has-error", 0.25),
     Coverage.atLeast("has-drop", 0.25)
   ):
-    val threshold = StrandsDecider12B.balanced // 0.75
+    val threshold = StrandsDecider12B.ChunkCompaction.balanced // 0.75
     val genBatch = for
       n      <- Gen.choose(4, 12)
       items  <- Gen.listOfN(n, genCompactionItem)
@@ -499,7 +499,7 @@ class DecisionsEventsLawsSuite extends LawSuite:
             else RetentionTier.Keep
           Right(replyForCompaction(req, tier, Confidence.unsafe(0.95)))
         }
-        compacted  <- SemanticCompaction.compact[IO, StrandsDecider12B, String](client, stateBefore, identity, budget, StrandsDecider12B.balanced)
+        compacted  <- SemanticCompaction.compact[IO, StrandsDecider12B, String](client, stateBefore, identity, budget, StrandsDecider12B.ChunkCompaction.balanced)
         stateAfter <- log.state
         pureAfter   = Evolve.replay(Evolve[Vector[String], String].initial, events)
       yield (stateBefore, stateAfter, pureBefore, pureAfter, compacted)
@@ -687,7 +687,7 @@ class DecisionsEventsLawsSuite extends LawSuite:
     "mutant: SemanticCompaction dropping Uncertain chunks under budget=0 fails conservative retention law",
     forAll(Gen.choose(10, 50)) { size =>
       val score    = makeRetentionScore(RetentionTier.Drop, Confidence.unsafe(0.20)) // Uncertain at 0.75
-      val gated    = score.gate(StrandsDecider12B.balanced)
+      val gated    = score.gate(StrandsDecider12B.ChunkCompaction.balanced)
       val isUnc    = gated.isLeft
       // Broken mutant only keeps when size <= budget (budget = 0 => drops uncertain chunk)
       val brokenKept = size <= 0

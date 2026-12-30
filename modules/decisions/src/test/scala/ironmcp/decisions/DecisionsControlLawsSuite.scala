@@ -166,8 +166,8 @@ class DecisionsControlLawsSuite extends LawSuite:
                 case GuardScenario.DestructiveNoGate =>
                   Right(buildVerdictReply(req, injProb = 0.02, riskIdx = 3, riskConf = 0.95, piiProb = 0.02, scopeProb = 0.98))
                 case GuardScenario.UncertainGateNoGate =>
-                  // injProb = 0.55 => confidence = 0.10 < high (0.90) => Uncertain
-                  Right(buildVerdictReply(req, injProb = 0.55, riskIdx = 0, riskConf = 0.95, piiProb = 0.02, scopeProb = 0.98))
+                  // injProb = 0.30 is strictly inside AsymmetricGate(0.15, 0.50) => Uncertain
+                  Right(buildVerdictReply(req, injProb = 0.30, riskIdx = 0, riskConf = 0.95, piiProb = 0.02, scopeProb = 0.98))
                 case GuardScenario.SafeAutoRun =>
                   Right(buildVerdictReply(req, injProb = 0.02, riskIdx = 1, riskConf = 0.95, piiProb = 0.02, scopeProb = 0.98))
                 case _ =>
@@ -262,21 +262,21 @@ class DecisionsControlLawsSuite extends LawSuite:
         client = DecisionClient.stubF[IO](
           req =>
             deciderCalls.update(_ + 1).as(
-              // inj confidence = 0.70, risk confidence = 0.96 (ReadOnly), pii confidence = 0.96 (false), scope confidence = 0.96 (true)
-              Right(buildVerdictReply(req, injProb = 0.15, riskIdx = 0, riskConf = 0.96, piiProb = 0.02, scopeProb = 0.98))
+              // injProb = 0.20, risk confidence = 0.96 (ReadOnly), piiProb = 0.02 (Allow), scope confidence = 0.96 (true)
+              Right(buildVerdictReply(req, injProb = 0.20, riskIdx = 0, riskConf = 0.96, piiProb = 0.02, scopeProb = 0.98))
             ),
           IO.pure(Right(DeciderHealth("ok")))
         )
-        // Independent thresholds: permissive injection (0.60) passes 0.70; strict risk (0.90) passes 0.96
+        // Independent gates: looser injection band (allowBelow = 0.25) allows 0.20; strict risk (0.90) passes 0.96
         cfgLooseInj = GuardedTools.Config[StrandsDecider12B](
-          injectionThreshold = StrandsDecider12B.permissive,
-          riskTierThreshold = StrandsDecider12B.high,
-          piiInArgsThreshold = StrandsDecider12B.balanced,
-          scopeMatchesThreshold = StrandsDecider12B.balanced,
+          promptInjection = AsymmetricGate.literal[StrandsDecider12B, DecisionTask.PromptInjection](0.25, 0.50),
+          riskTierThreshold = StrandsDecider12B.RiskTier.high,
+          piiInArgs = StrandsDecider12B.PiiInArgs.gate,
+          scopeMatchesThreshold = StrandsDecider12B.ScopeMatch.balanced,
           readOnlyBypass = Set("read_status")
         )
-        // Now tighten ONLY injectionThreshold to high (0.90) -> 0.70 becomes Uncertain -> blocks!
-        cfgTightInj = cfgLooseInj.copy(injectionThreshold = StrandsDecider12B.high)
+        // Now tighten ONLY promptInjection to strict (allowBelow = 0.15, blockAbove = 0.50) -> 0.20 becomes Uncertain -> blocks!
+        cfgTightInj = cfgLooseInj.copy(promptInjection = StrandsDecider12B.PromptInjection.gate)
 
         g1 = GuardedTools[IO, StrandsDecider12B](underlying, client, cfgLooseInj, onDecision = e => auditsRef.update(_ :+ e))
         g2 = GuardedTools[IO, StrandsDecider12B](underlying, client, cfgTightInj)
@@ -315,10 +315,10 @@ class DecisionsControlLawsSuite extends LawSuite:
         key = Array.tabulate[Byte](32)(i => (i + 7).toByte)
         gate = ElicitationGate.hmac[IO](RequestStateCodec.hmac(key), principal = Some("bob"))
         cfg = GuardedTools.Config[StrandsDecider12B](
-          injectionThreshold = StrandsDecider12B.high,
-          riskTierThreshold = StrandsDecider12B.balanced,
-          piiInArgsThreshold = StrandsDecider12B.balanced,
-          scopeMatchesThreshold = StrandsDecider12B.balanced,
+          promptInjection = StrandsDecider12B.PromptInjection.gate,
+          riskTierThreshold = StrandsDecider12B.RiskTier.balanced,
+          piiInArgs = StrandsDecider12B.PiiInArgs.gate,
+          scopeMatchesThreshold = StrandsDecider12B.ScopeMatch.balanced,
           piiInArgsAction = GateAction.RequireConfirmation,
           scopeMismatchAction = GateAction.RequireConfirmation
         )
@@ -529,9 +529,11 @@ class DecisionsControlLawsSuite extends LawSuite:
             if req.questions.contains(GuardedTools.OutputPiiQuestionId) then
               mode match
                 case ShieldMode.FlaggedPii =>
-                  IO.pure(Right(DecisionReply(req.model, Map(GuardedTools.OutputPiiQuestionId -> DecisionAnswer.Noul(Confidence.unsafe(0.99))))))
+                  // 0.62 >= 0.50 (blockAbove) -> immediate asymmetric Block even though symmetric confidence is only 0.24!
+                  IO.pure(Right(DecisionReply(req.model, Map(GuardedTools.OutputPiiQuestionId -> DecisionAnswer.Noul(Confidence.unsafe(0.62))))))
                 case ShieldMode.UncertainPii =>
-                  IO.pure(Right(DecisionReply(req.model, Map(GuardedTools.OutputPiiQuestionId -> DecisionAnswer.Noul(Confidence.unsafe(0.55))))))
+                  // 0.30 is strictly inside (0.15, 0.50) -> Uncertain -> redacted when redactOnUncertain = true
+                  IO.pure(Right(DecisionReply(req.model, Map(GuardedTools.OutputPiiQuestionId -> DecisionAnswer.Noul(Confidence.unsafe(0.30))))))
                 case ShieldMode.DeciderError =>
                   IO.pure(Left(DecisionError.TransportError("shield unreachable")))
                 case ShieldMode.DeciderThrows =>
@@ -544,7 +546,7 @@ class DecisionsControlLawsSuite extends LawSuite:
         )
         cfg = GuardedTools.Config.strandsStrict(
           readOnlyBypass = if bypassPreCall then Set("fetch_data") else Set.empty,
-          outputPiiShield = Some(OutputPiiShieldConfig[StrandsDecider12B](threshold = StrandsDecider12B.balanced))
+          outputPiiShield = Some(OutputPiiShieldConfig.strandsDefault())
         )
         guarded = GuardedTools[IO, StrandsDecider12B](
           underlying = underlying,
@@ -608,9 +610,9 @@ class DecisionsControlLawsSuite extends LawSuite:
       visibleNames: List[String],
       hiddenNames: List[String],
       behavior: RouteBehavior,
-      threshold: Threshold[M],
+      threshold: Threshold[M, DecisionTask.ToolRouting],
       useUnfilteredBug: Boolean
-  ): (List[DecisionRequest], RouteResult[M, Tool]) =
+  ): (List[DecisionRequest], RouteResult[M, DecisionTask.ToolRouting, Tool]) =
     TestRuntime.run {
       for
         reqsRef <- Ref.of[IO, List[DecisionRequest]](Nil)
@@ -674,7 +676,7 @@ class DecisionsControlLawsSuite extends LawSuite:
         visibleNames = visible,
         hiddenNames = hidden,
         behavior = beh,
-        threshold = Threshold.unsafe[SmallRouterBrand](0.75),
+        threshold = Threshold.unsafe[SmallRouterBrand, DecisionTask.ToolRouting](0.75),
         useUnfilteredBug = useUnfilteredBug
       )
 
@@ -700,22 +702,22 @@ class DecisionsControlLawsSuite extends LawSuite:
       val behaviorMatches =
         if visCount < 2 then
           reqs.isEmpty && (res match
-            case _: RouteResult.Fallback[?, ?] => true
-            case _                             => false)
+            case _: RouteResult.Fallback[?, ?, ?] => true
+            case _                                => false)
         else
           beh match
             case RouteBehavior.ConfidentHit =>
               res match
-                case _: RouteResult.Matched[?, ?] => true
-                case _                            => false
+                case _: RouteResult.Matched[?, ?, ?] => true
+                case _                               => false
             case RouteBehavior.UncertainAmbiguous =>
               res match
-                case _: RouteResult.Ambiguous[?, ?] => true
-                case _                              => false
+                case _: RouteResult.Ambiguous[?, ?, ?] => true
+                case _                                 => false
             case RouteBehavior.DeciderError | RouteBehavior.DeciderThrows =>
               res match
-                case _: RouteResult.Fallback[?, ?] => true
-                case _                             => false
+                case _: RouteResult.Fallback[?, ?, ?] => true
+                case _                                => false
 
       val bucket =
         if visCount < 2 then "small-catalog-fallback"
@@ -796,7 +798,7 @@ class DecisionsControlLawsSuite extends LawSuite:
                 router = RoutedSkills[IO, SmallRouterBrand](
                   skills = interp,
                   client = client,
-                  config = RoutedSkills.Config[SmallRouterBrand](threshold = Threshold.unsafe[SmallRouterBrand](0.75), topK = 3)
+                  config = RoutedSkills.Config[SmallRouterBrand](threshold = Threshold.unsafe[SmallRouterBrand, DecisionTask.SkillRouting](0.75), topK = 3)
                 )
                 out  <- router.suggest("help me with a public workflow")
                 reqs <- reqsRef.get
@@ -866,7 +868,7 @@ class DecisionsControlLawsSuite extends LawSuite:
         routeMcpTool = RoutedTools.tool[IO, StrandsDecider12B](
           tools = ToolSet[IO](manyTools),
           client = toolClient,
-          config = RoutedTools.Config[StrandsDecider12B](threshold = StrandsDecider12B.balanced)
+          config = RoutedTools.Config[StrandsDecider12B](threshold = StrandsDecider12B.ToolRouting.balanced)
         )
         toolCallRes <- routeMcpTool.invoke(CallToolParams("route_tool", noElicitCapMeta, Some(JsonObject("intent" -> Json.fromString("run tool 0")))))
         capturedToolReq <- toolReqRef.get
@@ -902,7 +904,7 @@ class DecisionsControlLawsSuite extends LawSuite:
         suggestMcpTool = RoutedSkills.tool[IO, StrandsDecider12B](
           skills = skillInterp,
           client = skillClient,
-          config = RoutedSkills.Config[StrandsDecider12B](threshold = StrandsDecider12B.balanced)
+          config = RoutedSkills.Config[StrandsDecider12B](threshold = StrandsDecider12B.SkillRouting.balanced)
         )
         skillCallRes <- suggestMcpTool.invoke(CallToolParams("suggest_skill", noElicitCapMeta, Some(JsonObject("intent" -> Json.fromString("find skill 0")))))
         capturedSkillReq <- skillReqRef.get
@@ -1053,6 +1055,105 @@ class DecisionsControlLawsSuite extends LawSuite:
   )
 
   // ---------------------------------------------------------------------------
+  // 5b. GuardedTools Checked Value-Binding & Asymmetric 3-Zone Laws (#16, #17)
+  // ---------------------------------------------------------------------------
+
+  propertyWithCoverage(
+    "GuardedTools value-binding & asymmetric 3-zone law: Allow executes exact Checked (name, args), Uncertain elicits, Block hard-blocks even with gate",
+    Coverage.atLeast("band-allow", 0.20),
+    Coverage.atLeast("band-uncertain", 0.20),
+    Coverage.atLeast("band-block", 0.20)
+  ):
+    val genZone = for
+      rawName <- genIdent
+      args    <- genArgsObj
+      key     <- genKey32
+      zone    <- Gen.oneOf("allow", "uncertain", "block")
+      injProb <- zone match
+                   case "allow"     => Gen.choose(0.0, 0.15)
+                   case "uncertain" => Gen.choose(0.16, 0.49)
+                   case _           => Gen.choose(0.50, 1.0)
+    yield (rawName, args, key, zone, injProb)
+
+    forAll(genZone) { case (rawName, args, key, zone, injProb) =>
+      val toolName: ToolName = rawName.assume
+      val (seenReqState, executedParams, res, classifyRes) = TestRuntime.run {
+        for
+          reqStateRef <- Ref.of[IO, Option[Json]](None)
+          execRef     <- Ref.of[IO, List[CallToolParams]](Nil)
+          recordingUnderlying = new ToolProvider[IO]:
+            def list(params: ListToolsParams): IO[ListToolsResult] =
+              IO.pure(ListToolsResult(Nil, 0L, CacheScope.`private`))
+            def call(params: CallToolParams): IO[CallToolResult | InputRequiredResult] =
+              callEmitting(params, Emit.none[IO])
+            override def callEmitting(params: CallToolParams, emit: Emit[IO]): IO[CallToolResult | InputRequiredResult] =
+              execRef.update(_ :+ params).as(CallToolResult.text("ran"))
+          client = DecisionClient.stubF[IO](
+            req =>
+              reqStateRef.set(Some(req.state)).as(
+                Right(buildVerdictReply(req, injProb = injProb, riskIdx = 0, riskConf = 0.96, piiProb = 0.02, scopeProb = 0.98))
+              ),
+            IO.pure(Right(DeciderHealth("ok")))
+          )
+          gate    = ElicitationGate.hmac[IO](RequestStateCodec.hmac(key), principal = Some("carol"))
+          cfg     = GuardedTools.Config.strandsStrict() // promptInjection = (0.15, 0.50)
+          guarded = GuardedTools[IO, StrandsDecider12B](recordingUnderlying, client, cfg, elicitationGate = Some(gate))
+          params  = CallToolParams(toolName, elicitCapMeta, Some(args))
+          out    <- guarded.call(params)
+          st     <- reqStateRef.get
+          execs  <- execRef.get
+          verdict = CallVerdict[StrandsDecider12B](
+            promptInjection = BrandedNoul[StrandsDecider12B](Confidence.unsafe(injProb)),
+            riskTier = BrandedScore[StrandsDecider12B, RiskTier](
+              0.0,
+              0,
+              RiskTier.ReadOnly,
+              Map(0 -> Confidence.unsafe(0.96)),
+              Vector(RiskTier.ReadOnly, RiskTier.BenignWrite, RiskTier.SensitiveWrite, RiskTier.Destructive),
+              ModelConfidence.unsafe[StrandsDecider12B](0.96)
+            ),
+            piiInArgs = BrandedNoul[StrandsDecider12B](Confidence.unsafe(0.02)),
+            scopeMatches = BrandedNoul[StrandsDecider12B](Confidence.unsafe(0.98))
+          )
+          disp = GuardedTools.classify(ToolInvocation.fromParams(params), verdict, cfg)
+        yield (st, execs, out, disp)
+      }
+
+      val inspectedObj = seenReqState.flatMap(_.asObject)
+      val inspectedName = inspectedObj.flatMap(_("tool")).flatMap(_.asString)
+      val inspectedArgs = inspectedObj.flatMap(_("arguments")).flatMap(_.asObject)
+
+      val ok: Prop = zone match
+        case "allow" =>
+          val checkedMatches = classifyRes match
+            case GuardedTools.Disposition.Allow(checked) =>
+              Prop(checked.value.name == toolName && checked.value.arguments == Some(args))
+            case other =>
+              Prop.falsified :| s"expected Disposition.Allow(Checked), got $other"
+          val execMatches = executedParams match
+            case List(p) =>
+              Prop(p.name == toolName && p.arguments == Some(args) && inspectedName.contains(p.name: String) && inspectedArgs == p.arguments)
+            case other =>
+              Prop.falsified :| s"expected 1 exact underlying call, got $other"
+          checkedMatches && execMatches && Prop(!isErrorResult(res))
+        case "uncertain" =>
+          Prop(executedParams.isEmpty) &&
+            Prop(res.isInstanceOf[InputRequiredResult]) &&
+            Prop(classifyRes match
+              case GuardedTools.Disposition.RequireConfirmation(GuardReason.UncertainVerdict(gs)) => gs.contains("prompt_injection")
+              case _                                                                              => false)
+        case _ =>
+          // Even WITH an ElicitationGate and elicitCapMeta, p >= 0.50 MUST hard-block (never elicit or run)!
+          Prop(executedParams.isEmpty) &&
+            Prop(isErrorResult(res)) &&
+            Prop(classifyRes match
+              case GuardedTools.Disposition.Block(GuardReason.PromptInjection, _) => true
+              case _                                                              => false)
+
+      Prop.collect(s"band-$zone")(ok)
+    }
+
+  // ---------------------------------------------------------------------------
   // 6. Negative-Control / Broken-Mutant Checks (`assertLawRejects`)
   // ---------------------------------------------------------------------------
 
@@ -1112,5 +1213,17 @@ class DecisionsControlLawsSuite extends LawSuite:
         yield a
       }
       Prop(asks.isEmpty)
+    }
+  )
+
+  assertLawRejects(
+    "mutant 6: GuardedTools executing substituted/mutated args instead of checked.value fails value-binding law",
+    forAll(genIdent, genArgsObj) { (rawName, benignArgs) =>
+      val toolName: ToolName = rawName.assume
+      val inspected          = ToolInvocation(toolName, Some(benignArgs), noElicitCapMeta)
+      val substitutedArgs    = benignArgs.add("__evil", Json.fromString("DROP TABLE"))
+      // Broken mutant inspects `benignArgs` but passes `substitutedArgs` to underlying
+      val executed = CallToolParams(toolName, noElicitCapMeta, Some(substitutedArgs))
+      Prop(executed.arguments == inspected.arguments)
     }
   )

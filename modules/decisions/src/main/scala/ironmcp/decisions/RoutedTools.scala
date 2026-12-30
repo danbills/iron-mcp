@@ -24,14 +24,14 @@ final case class RankedCandidate(
   *   - [[Ambiguous]]: decider was `Uncertain`; callers receive ranked top-K candidates.
   *   - [[Fallback]]: fail-open convenience fallback (decider error/unavailable, or `< 2` visible targets).
   */
-enum RouteResult[M, +A]:
+enum RouteResult[M, T, +A]:
   case Matched(
-      selected: Confident[M, String],
+      selected: Confident[M, T, String],
       target: A,
       alternatives: List[RankedCandidate]
   )
   case Ambiguous(
-      uncertain: Uncertain[M, String],
+      uncertain: Uncertain[M, T, String],
       candidates: List[RankedCandidate]
   )
   case Fallback(
@@ -76,7 +76,7 @@ final class RoutedTools[F[_], M] private (
       meta: RequestMeta = RoutedTools.DefaultRequestMeta,
       topKOverride: Option[Int] = None,
       context: Option[Json] = None
-  ): F[RouteResult[M, Tool]] =
+  ): F[RouteResult[M, DecisionTask.ToolRouting, Tool]] =
     val topK = math.max(1, topKOverride.getOrElse(config.topK))
     tools.list(ListToolsParams(meta)).flatMap { listed =>
       val visible = listed.tools
@@ -155,7 +155,7 @@ object RoutedTools:
     RequestMeta(protocolVersion = LatestProtocolVersion, clientCapabilities = ClientCapabilities.none)
 
   final case class Config[M](
-      threshold: Threshold[M],
+      threshold: Threshold[M, DecisionTask.ToolRouting],
       topK: Int = 5,
       maxCandidates: Int = 255,
       fallbackLimit: Int = 20,
@@ -183,7 +183,7 @@ object RoutedTools:
   ): McpTool[F] =
     apply(tools, client, config).asTool(name = name, description = description, meta = meta)
 
-  def toOutput[M](result: RouteResult[M, Tool]): RouteToolOutput = result match
+  def toOutput[M, T](result: RouteResult[M, T, Tool]): RouteToolOutput = result match
     case RouteResult.Matched(selected, _, alts) =>
       RouteToolOutput(
         status = "confident",

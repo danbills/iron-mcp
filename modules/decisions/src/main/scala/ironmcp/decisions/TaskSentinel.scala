@@ -132,11 +132,11 @@ object TaskSentinel:
   val LikelyOutcomeQuestionId: QuestionId   = QuestionId.unsafe("likely_outcome")
   val DefaultInputRequestKey: String        = "sentinel_guidance"
 
-  /** Per-gate threshold configuration for [[TaskSentinel]]. */
+  /** Per-gate task-branded threshold configuration for [[TaskSentinel]]. */
   final case class Config[M](
-      stuckLoopThreshold: Threshold[M],
-      needsHumanInputThreshold: Threshold[M],
-      outcomeThreshold: Threshold[M],
+      stuckLoopThreshold: Threshold[M, DecisionTask.TaskStuckLoop],
+      needsHumanInputThreshold: Threshold[M, DecisionTask.TaskNeedsHumanInput],
+      outcomeThreshold: Threshold[M, DecisionTask.TaskLikelyOutcome],
       stuckAction: StuckAction = StuckAction.AskHuman,
       inputRequestKey: String = DefaultInputRequestKey,
       modelId: Option[String] = None,
@@ -146,9 +146,9 @@ object TaskSentinel:
   object Config:
     def strandsBalanced(stuckAction: StuckAction = StuckAction.AskHuman): Config[StrandsDecider12B] =
       Config[StrandsDecider12B](
-        stuckLoopThreshold = StrandsDecider12B.high,
-        needsHumanInputThreshold = StrandsDecider12B.balanced,
-        outcomeThreshold = StrandsDecider12B.balanced,
+        stuckLoopThreshold = StrandsDecider12B.TaskSentinel.stuckLoopHigh,
+        needsHumanInputThreshold = StrandsDecider12B.TaskSentinel.needsHumanBalanced,
+        outcomeThreshold = StrandsDecider12B.TaskSentinel.outcomeBalanced,
         stuckAction = stuckAction
       )
 

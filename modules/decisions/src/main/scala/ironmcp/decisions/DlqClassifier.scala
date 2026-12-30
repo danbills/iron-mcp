@@ -74,18 +74,23 @@ object DlqClassifier:
   val SeverityQuestionId: String      = "severity"
 
   final case class Thresholds[M](
-      cause: Threshold[M],
-      safeToRequeue: Threshold[M],
-      severity: Threshold[M]
+      cause: Threshold[M, DecisionTask.DlqCauseGate],
+      safeToRequeue: Threshold[M, DecisionTask.DlqSafeToRequeue],
+      severity: Threshold[M, DecisionTask.DlqSeverityGate]
   )
 
   object Thresholds:
-    def uniform[M](t: Threshold[M]): Thresholds[M] = Thresholds(t, t, t)
+    def fromConfidence[M](c: Confidence): Thresholds[M] =
+      Thresholds(
+        cause = Threshold[M, DecisionTask.DlqCauseGate](c),
+        safeToRequeue = Threshold[M, DecisionTask.DlqSafeToRequeue](c),
+        severity = Threshold[M, DecisionTask.DlqSeverityGate](c)
+      )
 
     val strands: Thresholds[StrandsDecider12B] = Thresholds(
-      cause = StrandsDecider12B.balanced,
-      safeToRequeue = StrandsDecider12B.high,
-      severity = StrandsDecider12B.permissive
+      cause = StrandsDecider12B.Dlq.causeBalanced,
+      safeToRequeue = StrandsDecider12B.Dlq.safeToRequeueHigh,
+      severity = StrandsDecider12B.Dlq.severityPermissive
     )
 
   /** Pure single-prefill [[ModelQuery]] classifying cause, requeue safety, and severity. */

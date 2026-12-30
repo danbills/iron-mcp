@@ -28,7 +28,7 @@ final case class ChunkAssessment[M, A](
     chunk: A,
     size: Int,
     score: Either[DecisionError, BrandedScore[M, RetentionTier]],
-    gated: Option[Either[Uncertain[M, RetentionTier], Confident[M, RetentionTier]]],
+    gated: Option[Either[Uncertain[M, DecisionTask.ChunkCompaction, RetentionTier], Confident[M, DecisionTask.ChunkCompaction, RetentionTier]]],
     mandatory: Boolean,
     retained: Boolean
 )
@@ -106,7 +106,7 @@ object SemanticCompaction:
     */
   def select[M, A](
       scored: Seq[(A, Int, Either[DecisionError, BrandedScore[M, RetentionTier]])],
-      threshold: Threshold[M],
+      threshold: Threshold[M, DecisionTask.ChunkCompaction],
       budget: Int
   ): CompactionResult[M, A] =
     val effectiveBudget = math.max(0, budget)
@@ -175,7 +175,7 @@ object SemanticCompaction:
       chunks: Seq[A],
       render: A => String,
       budget: Int,
-      threshold: Threshold[M],
+      threshold: Threshold[M, DecisionTask.ChunkCompaction],
       modelId: Option[String] = None,
       reuseState: Boolean = true
   ): F[CompactionResult[M, A]] =

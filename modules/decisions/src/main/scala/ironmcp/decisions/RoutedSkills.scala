@@ -50,7 +50,7 @@ final class RoutedSkills[F[_], M] private (
       intent: String,
       topKOverride: Option[Int] = None,
       context: Option[Json] = None
-  ): F[RouteResult[M, Skill]] =
+  ): F[RouteResult[M, DecisionTask.SkillRouting, Skill]] =
     val topK = math.max(1, topKOverride.getOrElse(config.topK))
     collectVisibleSkills(cursor = None, acc = Vector.empty, seenCursors = Set.empty).flatMap {
       case Left(errMsg) =>
@@ -148,7 +148,7 @@ object RoutedSkills:
     "Choose the single skill whose metadata and description best match the caller's stated intent."
 
   final case class Config[M](
-      threshold: Threshold[M],
+      threshold: Threshold[M, DecisionTask.SkillRouting],
       topK: Int = 5,
       maxCandidates: Int = 255,
       fallbackLimit: Int = 20,
@@ -192,7 +192,7 @@ object RoutedSkills:
       case (Some(n), None)    => Some(n)
       case (None, None)       => None
 
-  def toOutput[M](result: RouteResult[M, Skill]): SuggestSkillOutput = result match
+  def toOutput[M, T](result: RouteResult[M, T, Skill]): SuggestSkillOutput = result match
     case RouteResult.Matched(selected, _, alts) =>
       SuggestSkillOutput(
         status = "confident",

@@ -63,8 +63,8 @@ object EventRouterPipe:
   val DuplicateLikeQuestionId: String = "is_duplicate_like"
 
   final case class Config[M](
-      urgencyThreshold: Threshold[M],
-      duplicateThreshold: Threshold[M],
+      urgencyThreshold: Threshold[M, DecisionTask.EventUrgency],
+      duplicateThreshold: Threshold[M, DecisionTask.EventDuplicate],
       highPriorityFloor: Urgency = Urgency.P1,
       modelId: Option[String] = None,
       reuseState: Boolean = true
@@ -72,8 +72,8 @@ object EventRouterPipe:
 
   object Config:
     val strands: Config[StrandsDecider12B] = Config(
-      urgencyThreshold = StrandsDecider12B.balanced,
-      duplicateThreshold = StrandsDecider12B.high
+      urgencyThreshold = StrandsDecider12B.EventRouting.urgencyBalanced,
+      duplicateThreshold = StrandsDecider12B.EventRouting.duplicateHigh
     )
 
   /** Pure single-prefill [[ModelQuery]] classifying event urgency, topic, and duplicate-likeness. */

@@ -38,8 +38,15 @@ class DecisionAlgebraLawsSuite extends LawSuite:
       )
       .map(Confidence.unsafe)
 
-  private def genThreshold[M]: Gen[Threshold[M]] =
-    genConfidence.map(Threshold[M](_))
+  private def genThreshold[M, T]: Gen[Threshold[M, T]] =
+    genConfidence.map(Threshold[M, T](_))
+
+  private def genValidBand[M, T]: Gen[AsymmetricGate[M, T]] =
+    for
+      a <- genConfidence
+      b <- genConfidence.suchThat(x => (x: Double) != (a: Double))
+      (lo, hi) = if (a: Double) < (b: Double) then (a, b) else (b, a)
+    yield AsymmetricGate.fromConfidences[M, T](lo, hi).fold(err => throw IllegalStateException(err), identity)
 
   private val genSegment: Gen[String] =
     Gen.choose(1, 10).flatMap(n => Gen.listOfN(n, Gen.alphaNumChar).map(_.mkString))
@@ -457,7 +464,7 @@ class DecisionAlgebraLawsSuite extends LawSuite:
     Coverage.atLeast("is-yes", 0.20),
     Coverage.atLeast("is-no", 0.20)
   ):
-    forAll(genConfidence, genThreshold[StrandsDecider12B]) { (p, t) =>
+    forAll(genConfidence, genThreshold[StrandsDecider12B, DecisionTask.Unscoped]) { (p, t) =>
       val noul     = BrandedNoul[StrandsDecider12B](p)
       val flippedP = Confidence.unsafe(1.0 - (p: Double))
       val flipped  = BrandedNoul[StrandsDecider12B](flippedP)
@@ -480,8 +487,11 @@ class DecisionAlgebraLawsSuite extends LawSuite:
         case Right(Confident(v, c, th)) => Prop(v == noul.isYes && c == noul.certainty && th == t && c.raw >= t.raw)
         case Left(Uncertain(v, c, th))  => Prop(v == noul.isYes && c == noul.certainty && th == t && c.raw < t.raw)
 
-      val zeroOk = Prop(noul.gate(Threshold.zero[StrandsDecider12B]).isRight && noul.gateCertainty(Threshold.zero[StrandsDecider12B]).isRight)
-      val oneOk  = Prop(noul.gate(Threshold.one[StrandsDecider12B]).isRight == (noul.confidence.raw == 1.0))
+      val zeroOk = Prop(
+        noul.gate(Threshold.zero[StrandsDecider12B, DecisionTask.Unscoped]).isRight &&
+          noul.gateCertainty(Threshold.zero[StrandsDecider12B, DecisionTask.Unscoped]).isRight
+      )
+      val oneOk = Prop(noul.gate(Threshold.one[StrandsDecider12B, DecisionTask.Unscoped]).isRight == (noul.confidence.raw == 1.0))
 
       Prop.classify(gated.isRight, "gate-confident", "gate-uncertain")(
         Prop.classify(noul.isYes, "is-yes", "is-no")(
@@ -496,7 +506,11 @@ class DecisionAlgebraLawsSuite extends LawSuite:
     Coverage.atLeast("split-between", 0.10),
     Coverage.atLeast("both-uncertain", 0.10)
   ):
-    forAll(genConfidence, genThreshold[StrandsDecider12B], genThreshold[StrandsDecider12B]) { (c, ta, tb) =>
+    forAll(
+      genConfidence,
+      genThreshold[StrandsDecider12B, DecisionTask.Unscoped],
+      genThreshold[StrandsDecider12B, DecisionTask.Unscoped]
+    ) { (c, ta, tb) =>
       val (t1, t2) = if ta.raw <= tb.raw then (ta, tb) else (tb, ta)
 
       val choice = BrandedChoice[StrandsDecider12B, String]("a", Map("a" -> c), ModelConfidence[StrandsDecider12B](c))
@@ -504,7 +518,10 @@ class DecisionAlgebraLawsSuite extends LawSuite:
       // Pick probability p such that BrandedNoul(p).confidence == c: p = (1 + c) / 2
       val noul   = BrandedNoul[StrandsDecider12B](Confidence.unsafe((1.0 + (c: Double)) / 2.0))
 
-      def checkMono[A](g1: Either[Uncertain[StrandsDecider12B, A], Confident[StrandsDecider12B, A]], g2: Either[Uncertain[StrandsDecider12B, A], Confident[StrandsDecider12B, A]]): Prop =
+      def checkMono[A](
+          g1: Either[Uncertain[StrandsDecider12B, DecisionTask.Unscoped, A], Confident[StrandsDecider12B, DecisionTask.Unscoped, A]],
+          g2: Either[Uncertain[StrandsDecider12B, DecisionTask.Unscoped, A], Confident[StrandsDecider12B, DecisionTask.Unscoped, A]]
+      ): Prop =
         val monoUp   = if g2.isRight then Prop(g1.isRight) else Prop.passed
         val monoDown = if g1.isLeft then Prop(g2.isLeft) else Prop.passed
         monoUp && monoDown
@@ -520,10 +537,10 @@ class DecisionAlgebraLawsSuite extends LawSuite:
         checkMono(choice.gate(t1), choice.gate(t2)) &&
           checkMono(score.gate(t1), score.gate(t2)) &&
           checkMono(noul.gate(t1), noul.gate(t2)) &&
-          Prop(choice.gate(Threshold.zero).isRight) &&
-          Prop(choice.gate(Threshold.one).isRight == ((c: Double) == 1.0)) &&
-          Prop(score.gate(Threshold.zero).isRight) &&
-          Prop(score.gate(Threshold.one).isRight == ((c: Double) == 1.0))
+          Prop(choice.gate(Threshold.zero[StrandsDecider12B, DecisionTask.Unscoped]).isRight) &&
+          Prop(choice.gate(Threshold.one[StrandsDecider12B, DecisionTask.Unscoped]).isRight == ((c: Double) == 1.0)) &&
+          Prop(score.gate(Threshold.zero[StrandsDecider12B, DecisionTask.Unscoped]).isRight) &&
+          Prop(score.gate(Threshold.one[StrandsDecider12B, DecisionTask.Unscoped]).isRight == ((c: Double) == 1.0))
       )
     }
 
@@ -583,10 +600,10 @@ class DecisionAlgebraLawsSuite extends LawSuite:
   // 5. Compile-Time Negative Tests: Cross-Brand Threshold Rejection
   // ---------------------------------------------------------------------------
 
-  test("compile-time brand safety rejects Threshold[OtherDeciderBrand] against StrandsDecider12B"):
+  test("compile-time brand safety rejects Threshold[OtherDeciderBrand, T] against StrandsDecider12B"):
     val errNoul = typeCheckErrors("""
       val noul = ironmcp.decisions.BrandedNoul[ironmcp.decisions.StrandsDecider12B](ironmcp.decisions.Confidence.One)
-      val foreign = ironmcp.decisions.Threshold.unsafe[OtherDeciderBrand](0.5)
+      val foreign = ironmcp.decisions.Threshold.unsafe[OtherDeciderBrand, ironmcp.decisions.DecisionTask.Unscoped](0.5)
       noul.gate(foreign)
     """)
     assert(errNoul.nonEmpty, "Expected cross-brand BrandedNoul.gate to fail compilation")
@@ -595,7 +612,7 @@ class DecisionAlgebraLawsSuite extends LawSuite:
       val c = ironmcp.decisions.BrandedChoice[ironmcp.decisions.StrandsDecider12B, String](
         "a", Map("a" -> ironmcp.decisions.Confidence.One), ironmcp.decisions.ModelConfidence.unsafe[ironmcp.decisions.StrandsDecider12B](1.0)
       )
-      val foreign = ironmcp.decisions.Threshold.unsafe[OtherDeciderBrand](0.5)
+      val foreign = ironmcp.decisions.Threshold.unsafe[OtherDeciderBrand, ironmcp.decisions.DecisionTask.Unscoped](0.5)
       c.gate(foreign)
     """)
     assert(errChoice.nonEmpty, "Expected cross-brand BrandedChoice.gate to fail compilation")
@@ -605,17 +622,246 @@ class DecisionAlgebraLawsSuite extends LawSuite:
         1.0, 1, "hi", Map(1 -> ironmcp.decisions.Confidence.One), Vector("lo", "hi"),
         ironmcp.decisions.ModelConfidence.unsafe[ironmcp.decisions.StrandsDecider12B](1.0)
       )
-      val foreign = ironmcp.decisions.Threshold.unsafe[OtherDeciderBrand](0.5)
+      val foreign = ironmcp.decisions.Threshold.unsafe[OtherDeciderBrand, ironmcp.decisions.DecisionTask.Unscoped](0.5)
       s.gate(foreign)
     """)
     assert(errScore.nonEmpty, "Expected cross-brand BrandedScore.gate to fail compilation")
 
     val errCmp = typeCheckErrors("""
       val mc = ironmcp.decisions.ModelConfidence.unsafe[ironmcp.decisions.StrandsDecider12B](0.8)
-      val foreign = ironmcp.decisions.Threshold.unsafe[OtherDeciderBrand](0.5)
+      val foreign = ironmcp.decisions.Threshold.unsafe[OtherDeciderBrand, ironmcp.decisions.DecisionTask.Unscoped](0.5)
       mc >= foreign
     """)
     assert(errCmp.nonEmpty, "Expected cross-brand ModelConfidence >= Threshold to fail compilation")
+
+  // ---------------------------------------------------------------------------
+  // 5b. AsymmetricGate[M, T] & BandVerdict Laws (#17)
+  // ---------------------------------------------------------------------------
+
+  propertyWithCoverage(
+    "AsymmetricGate.fromDoubles accepts iff finite 0.0 <= allowBelow < blockAbove <= 1.0",
+    Coverage.atLeast("valid", 0.25),
+    Coverage.atLeast("inverted-or-equal", 0.20),
+    Coverage.atLeast("out-of-range-or-nonfinite", 0.20)
+  ):
+    val genBounds: Gen[(String, Double, Double)] = Gen.oneOf(
+      for
+        a <- genConfidence
+        b <- genConfidence.suchThat(x => (x: Double) != (a: Double))
+        (lo, hi) = if (a: Double) < (b: Double) then (a: Double, b: Double) else (b: Double, a: Double)
+      yield ("valid", lo, hi),
+      for
+        a <- genConfidence
+        b <- genConfidence
+        (hi, lo) = if (a: Double) >= (b: Double) then (a: Double, b: Double) else (b: Double, a: Double)
+      yield ("inverted-or-equal", hi, lo),
+      Gen.oneOf(
+        Gen.const(("out-of-range-or-nonfinite", Double.NaN, 0.5)),
+        Gen.const(("out-of-range-or-nonfinite", 0.2, Double.NaN)),
+        Gen.const(("out-of-range-or-nonfinite", Double.NegativeInfinity, 0.5)),
+        Gen.const(("out-of-range-or-nonfinite", 0.2, Double.PositiveInfinity)),
+        Gen.choose(-5.0, -0.001).map(lo => ("out-of-range-or-nonfinite", lo, 0.5)),
+        Gen.choose(1.001, 5.0).map(hi => ("out-of-range-or-nonfinite", 0.2, hi))
+      )
+    )
+    forAll(genBounds) { case (bucket, lo, hi) =>
+      val res = AsymmetricGate.fromDoubles[StrandsDecider12B, DecisionTask.PromptInjection](lo, hi)
+      Prop.collect(bucket)(
+        bucket match
+          case "valid" =>
+            res match
+              case Right(g) => Prop((g.allowBelow: Double) == lo && (g.blockAbove: Double) == hi && (g.allowBelow: Double) < (g.blockAbove: Double))
+              case Left(e)  => Prop.falsified :| s"Expected valid gate for ($lo, $hi), got Left($e)"
+          case _ =>
+            Prop(res.isLeft) :| s"Expected Left for invalid ($lo, $hi), got $res"
+      )
+    }
+
+  private def bandRank[M, T, A](v: BandVerdict[M, T, A]): Int = v match
+    case _: BandVerdict.Allow[?, ?, ?] => 0
+    case _: BandVerdict.Uncertain[?, ?] => 1
+    case _: BandVerdict.Block[?, ?]     => 2
+
+  propertyWithCoverage(
+    "AsymmetricGate 3-zone partition is total, disjoint, exact at boundaries, and monotonic in p, allowBelow, and blockAbove",
+    Coverage.atLeast("zone-allow", 0.12),
+    Coverage.atLeast("zone-uncertain", 0.12),
+    Coverage.atLeast("zone-block", 0.12)
+  ):
+    val genZoneCase = for
+      loRaw <- Gen.choose(0.05, 0.45)
+      hiRaw <- Gen.choose(loRaw + 0.05, 0.95)
+      gate   = AsymmetricGate.fromDoubles[StrandsDecider12B, DecisionTask.PromptInjection](loRaw, hiRaw).fold(e => throw IllegalStateException(e), identity)
+      zone  <- Gen.oneOf("allow", "uncertain", "block", "boundary-lo", "boundary-hi")
+      pRaw  <- zone match
+                 case "allow"       => Gen.choose(0.0, loRaw)
+                 case "uncertain"   => Gen.choose(math.nextUp(loRaw), math.nextDown(hiRaw))
+                 case "block"       => Gen.choose(hiRaw, 1.0)
+                 case "boundary-lo" => Gen.const(loRaw)
+                 case _             => Gen.const(hiRaw)
+      p2    <- genConfidence
+      payload <- genSegment
+    yield (gate, Confidence.unsafe(pRaw), p2, payload)
+
+    forAll(genZoneCase) { case (gate, p, p2, payload) =>
+      val lo = gate.allowBelow: Double
+      val hi = gate.blockAbove: Double
+      val pD = p: Double
+      val v  = BrandedNoul[StrandsDecider12B](p).evaluateBand(gate, payload)
+
+      val exactOne = Prop(List(v.isAllow, v.isUncertain, v.isBlock).count(identity) == 1)
+      val exactZone = v match
+        case BandVerdict.Allow(checked) =>
+          Prop(pD <= lo && checked.value == payload && checked.confidence == BrandedNoul[StrandsDecider12B](p).confidence)
+        case BandVerdict.Uncertain(prob, g) =>
+          Prop(pD > lo && pD < hi && prob == p && g == gate)
+        case BandVerdict.Block(prob, g) =>
+          Prop(pD >= hi && prob == p && g == gate)
+
+      // Monotonicity in p: p1 <= p2 => rank(v1) <= rank(v2)
+      val (pLo, pHi) = if (p: Double) <= (p2: Double) then (p, p2) else (p2, p)
+      val monoP = Prop(
+        bandRank(BrandedNoul[StrandsDecider12B](pLo).evaluateBand(gate, payload)) <=
+          bandRank(BrandedNoul[StrandsDecider12B](pHi).evaluateBand(gate, payload))
+      )
+
+      // Monotonicity in allowBelow: lowering allowBelow shrinks Allow (never widens Allow)
+      val tighterLoGate = AsymmetricGate
+        .fromDoubles[StrandsDecider12B, DecisionTask.PromptInjection](lo / 2.0, hi)
+        .fold(e => throw IllegalStateException(e), identity)
+      val vTighterLo = BrandedNoul[StrandsDecider12B](p).evaluateBand(tighterLoGate, payload)
+      val monoLo     = Prop(!vTighterLo.isAllow || v.isAllow)
+
+      // Monotonicity in blockAbove: raising blockAbove shrinks Block (never widens Block)
+      val looserHiGate = AsymmetricGate
+        .fromDoubles[StrandsDecider12B, DecisionTask.PromptInjection](lo, math.min(1.0, hi + (1.0 - hi) / 2.0))
+        .fold(e => throw IllegalStateException(e), identity)
+      val vLooserHi = BrandedNoul[StrandsDecider12B](p).evaluateBand(looserHiGate, payload)
+      val monoHi    = Prop(!vLooserHi.isBlock || v.isBlock)
+
+      val bucket =
+        if v.isAllow then "zone-allow"
+        else if v.isUncertain then "zone-uncertain"
+        else "zone-block"
+
+      Prop.collect(bucket)(exactOne && exactZone && monoP && monoLo && monoHi)
+    }
+
+  propertyWithCoverage(
+    "AsymmetricGate.symmetric agrees with BrandedNoul.gate for t in (0, 1] and rejects t == 0",
+    Coverage.atLeast("sym-allow", 0.12),
+    Coverage.atLeast("sym-uncertain", 0.12),
+    Coverage.atLeast("sym-block", 0.12)
+  ):
+    val genCase = for
+      // Use exact dyadic thresholds (k / 16.0) so (1 - t)/2 and (1 + t)/2 are exact IEEE-754 floats
+      k <- Gen.choose(1, 16)
+      t  = Threshold.unsafe[StrandsDecider12B, DecisionTask.Unscoped](k.toDouble / 16.0)
+      p <- Gen.oneOf(
+             Gen.choose(0, 32).map(i => Confidence.unsafe(i.toDouble / 32.0)),
+             genConfidence
+           )
+    yield (t, p)
+
+    forAll(genCase) { case (t, p) =>
+      val zeroRejected = Prop(AsymmetricGate.symmetric(Threshold.zero[StrandsDecider12B, DecisionTask.Unscoped]).isLeft)
+      val gate         = AsymmetricGate.symmetric(t).fold(e => throw IllegalStateException(e), identity)
+      val noul         = BrandedNoul[StrandsDecider12B](p)
+      val band         = noul.evaluateBand(gate, "item")
+      val gated        = noul.gate(t)
+
+      // Within 1e-12 of the exact cutoff, IEEE-754 (2*(1-p)-1 vs t) can differ by 1 ULP
+      val nearBoundary =
+        math.abs((p: Double) - (gate.allowBelow: Double)) < 1e-12 ||
+          math.abs((p: Double) - (gate.blockAbove: Double)) < 1e-12
+
+      val agrees =
+        if nearBoundary then Prop.passed
+        else
+          (band, gated) match
+            case (BandVerdict.Allow(_), Right(Confident(false, _, _))) => Prop.passed
+            case (BandVerdict.Block(_, _), Right(Confident(true, _, _))) => Prop.passed
+            case (BandVerdict.Uncertain(_, _), Left(_)) => Prop.passed
+            case other => Prop.falsified :| s"Disagreement at p=$p, t=${t.raw}: $other"
+
+      val bucket =
+        if band.isAllow then "sym-allow"
+        else if band.isBlock then "sym-block"
+        else "sym-uncertain"
+
+      Prop.collect(bucket)(zeroRejected && agrees)
+    }
+
+  // ---------------------------------------------------------------------------
+  // 5c. Value-Bound Witness Checked[M, Tag, +A] Laws (#16)
+  // ---------------------------------------------------------------------------
+
+  propertyWithCoverage(
+    "Checked.verifyNoulFalse / verifyBand / bind preserve exact payload identity, send exact encode(payload), and fail closed",
+    Coverage.atLeast("checked-ok", 0.15),
+    Coverage.atLeast("checked-flagged", 0.15),
+    Coverage.atLeast("checked-uncertain", 0.15),
+    Coverage.atLeast("checked-error", 0.15)
+  ):
+    val genCase = for
+      payload <- genSegment
+      mode    <- Gen.oneOf("ok", "flagged", "uncertain", "error")
+    yield (payload, mode)
+
+    forAll(genCase) { case (payload, mode) =>
+      val encode: String => Json = s => Json.obj("payload" -> Json.fromString(s), "len" -> Json.fromInt(s.length))
+      val query = ModelQuery.noul[StrandsDecider12B]("is_bad", "is payload unsafe?")
+      val thresh = StrandsDecider12B.PromptInjection.high // 0.90 -> allow p <= 0.05, block p >= 0.95
+      val gate   = StrandsDecider12B.PromptInjection.gate // allow <= 0.15, block >= 0.50
+
+      var seenStates: List[Json] = Nil
+      val client = DecisionClient.stub[Id] { req =>
+        seenStates = seenStates :+ req.state
+        mode match
+          case "ok"        => Right(DecisionReply(req.model, Map(QuestionId.unsafe("is_bad") -> DecisionAnswer.Noul(Confidence.unsafe(0.02)))))
+          case "flagged"   => Right(DecisionReply(req.model, Map(QuestionId.unsafe("is_bad") -> DecisionAnswer.Noul(Confidence.unsafe(0.98)))))
+          case "uncertain" => Right(DecisionReply(req.model, Map(QuestionId.unsafe("is_bad") -> DecisionAnswer.Noul(Confidence.unsafe(0.30)))))
+          case _           => Left(DecisionError.TransportError("offline"))
+      }
+
+      val noulRes = Checked.verifyNoulFalse(client, payload, encode, query, thresh)
+      val bandRes = Checked.verifyBand(client, payload, encode, query, gate)
+      val bindRes = Checked.bind[Id, StrandsDecider12B, DecisionTask.PromptInjection, String, BrandedNoul[StrandsDecider12B]](
+        client,
+        payload,
+        encode,
+        query
+      )(n => n.check(payload, thresh, expect = false).map(_.confidence))
+
+      val exactStatesSent = Prop(seenStates.size == 3 && seenStates.forall(_ == encode(payload)))
+
+      val outcomesOk: Prop = mode match
+        case "ok" =>
+          val noulOk = noulRes match
+            case Right(Checked(v, _)) => Prop(v == payload)
+            case other                => Prop.falsified :| s"expected Right(Checked), got $other"
+          val bandOk = bandRes match
+            case Right(BandVerdict.Allow(Checked(v, _))) => Prop(v == payload)
+            case other                                   => Prop.falsified :| s"expected Allow(Checked), got $other"
+          val bindOk = bindRes match
+            case Right(Checked(v, _)) => Prop(v == payload)
+            case other                => Prop.falsified :| s"expected bind Right(Checked), got $other"
+          noulOk && bandOk && bindOk
+        case "flagged" =>
+          Prop(noulRes.left.exists(_.isInstanceOf[CheckFailure.Flagged[?, ?]])) &&
+            Prop(bandRes.exists(_.isBlock)) &&
+            Prop(bindRes.isLeft)
+        case "uncertain" =>
+          Prop(noulRes.left.exists(_.isInstanceOf[CheckFailure.UncertainVerdict[?, ?]])) &&
+            Prop(bandRes.exists(_.isUncertain)) &&
+            Prop(bindRes.isLeft)
+        case _ =>
+          Prop(noulRes.left.exists(_.isInstanceOf[CheckFailure.DeciderFailed[?, ?]])) &&
+            Prop(bandRes.isLeft) &&
+            Prop(bindRes.left.exists(_.isInstanceOf[CheckFailure.DeciderFailed[?, ?]]))
+
+      Prop.collect(s"checked-$mode")(exactStatesSent && outcomesOk)
+    }
 
   // ---------------------------------------------------------------------------
   // 6. SystemOneCodec Round-Trip & Hostile-Fuzz Laws
@@ -835,10 +1081,53 @@ class DecisionAlgebraLawsSuite extends LawSuite:
   assertLawRejects(
     "mutant: strict-greater gate (>) instead of (>=) fails boundary partition law",
     forAll(genConfidence) { c =>
-      val t = Threshold[StrandsDecider12B](c)
+      val t = Threshold[StrandsDecider12B, DecisionTask.Unscoped](c)
       // Broken mutant uses strict `>` instead of `>=`, failing whenever confidence == threshold
       val mutantRight = (c: Double) > t.raw
       Prop(mutantRight == ((c: Double) >= t.raw))
+    }
+  )
+
+  assertLawRejects(
+    "mutant: AsymmetricGate using strict > instead of >= on blockAbove fails boundary law at p == blockAbove",
+    forAll(genValidBand[StrandsDecider12B, DecisionTask.PromptInjection]) { gate =>
+      val p = gate.blockAbove: Double
+      // Broken mutant uses strict `>` instead of `>=` on blockAbove
+      val mutantBlocks = p > (gate.blockAbove: Double)
+      val specBlocks   = BrandedNoul[StrandsDecider12B](gate.blockAbove).evaluateBand(gate, "x").isBlock
+      Prop(mutantBlocks == specBlocks)
+    }
+  )
+
+  assertLawRejects(
+    "mutant: AsymmetricGate returning Allow in middle band (allowBelow, blockAbove) fails exclusivity/monotonicity",
+    forAll(Gen.choose(0.05, 0.40), Gen.choose(0.60, 0.95)) { (lo, hi) =>
+      val mid = Confidence.unsafe((lo + hi) / 2.0)
+      val gate = AsymmetricGate.fromDoubles[StrandsDecider12B, DecisionTask.PromptInjection](lo, hi).fold(e => throw IllegalStateException(e), identity)
+      val realVerdict = BrandedNoul[StrandsDecider12B](mid).evaluateBand(gate, "x")
+      // Broken mutant returns Allow in the middle band instead of Uncertain
+      val mutantIsAllow = true
+      Prop(mutantIsAllow == realVerdict.isAllow)
+    }
+  )
+
+  assertLawRejects(
+    "mutant: AsymmetricGate constructor accepting allowBelow >= blockAbove fails strict ordering law",
+    forAll(genConfidence) { c =>
+      val lo = c: Double
+      // Broken mutant skips `lo < hi` check and accepts equal bounds
+      val mutantAccepted = true
+      val specAccepted   = AsymmetricGate.fromDoubles[StrandsDecider12B, DecisionTask.PromptInjection](lo, lo).isRight
+      Prop(mutantAccepted == specAccepted)
+    }
+  )
+
+  assertLawRejects(
+    "mutant: Checked helper encoding truncated JSON instead of encode(payload) fails exact-state identity law",
+    forAll(genSegment) { payload =>
+      val encode: String => Json = s => Json.obj("payload" -> Json.fromString(s))
+      val brokenEncoded          = Json.obj("payload" -> Json.fromString(payload.take(0)))
+      Prop(brokenEncoded == encode(payload))
     }
   )
 
