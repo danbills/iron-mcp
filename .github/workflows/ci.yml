@@ -45,7 +45,7 @@ jobs:
           "protocolJVM/Test/testFull; coreJVM/Test/testFull; http/Test/testFull; otel/Test/testFull;
           auth/Test/testFull; otelAuth/Test/testFull; eventlogJVM/Test/testFull; tasksJVM/Test/testFull;
           eventsJVM/Test/testFull; eventsHttp/Test/testFull; skillsJVM/Test/testFull; serverCard/Test/testFull;
-          appsJVM/Test/testFull; weather/Test/testFull; nasa/Test/testFull"
+          decisionsJVM/Test/testFull; decisionsHttp/Test/testFull; appsJVM/Test/testFull; weather/Test/testFull; nasa/Test/testFull"
       - name: Compile the runnable servers
         run: sbt -batch "demoJVM/compile; fixtureJVM/compile; appsProbe/compile"
       - name: Verify the guides (mdoc)
@@ -91,7 +91,7 @@ jobs:
           sbt -batch
           "protocolNative/Test/testFull; coreNative/Test/testFull; eventlogNative/Test/testFull;
           tasksNative/Test/testFull; eventsNative/Test/testFull; skillsNative/Test/testFull;
-          appsNative/Test/testFull"
+          decisionsNative/Test/testFull; appsNative/Test/testFull"
       - name: Link the demo and fixture binaries
         run: sbt -batch "demoNative/nativeLink; fixtureNative/nativeLink"
 

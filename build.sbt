@@ -300,6 +300,33 @@ lazy val serverCard = (project in file("modules/server-card"))
     )
   )
 
+lazy val decisions = crossProject(JVMPlatform, NativePlatform)
+  .crossType(CrossType.Pure)
+  .in(file("modules/decisions"))
+  .dependsOn(core, skills, tasks, events)
+  .settings(effectLawSettings)
+  .settings(
+    name        := "iron-mcp-decisions",
+    description := "System-1 branded decision algebra, wire codec, and MCP control-plane guards and routers for iron-mcp.",
+    libraryDependencies ++= Seq(
+      "org.scalameta" %% "munit"             % munitVersion   % Test,
+      "org.typelevel" %% "munit-cats-effect" % munitCeVersion % Test
+    )
+  )
+
+lazy val decisionsHttp = (project in file("modules/decisions-http"))
+  .dependsOn(decisions.jvm, http)
+  .settings(effectLawSettings)
+  .settings(
+    name        := "iron-mcp-decisions-http",
+    description := "Streamable HTTP System-1 decision client for iron-mcp-decisions on http4s.",
+    libraryDependencies ++= Seq(
+      "org.scalameta" %% "munit"             % munitVersion   % Test,
+      "org.typelevel" %% "munit-cats-effect" % munitCeVersion % Test,
+      slf4jNopTest
+    )
+  )
+
 // MCP Apps (io.modelcontextprotocol/ui): metadata and a View resource provider.
 // Pure protocol, so it cross-builds like core.
 lazy val apps = crossProject(JVMPlatform, NativePlatform)
@@ -450,6 +477,7 @@ lazy val appsProbe = (project in file("modules/apps-probe/server"))
 lazy val root = (project in file("."))
   .aggregate(
     protocol.jvm, protocol.native, protocol.js, core.jvm, core.native, demo.jvm, demo.native, fixture.jvm, fixture.native, http, weather, nasa, otel, auth, otelAuth,
-    eventlog.jvm, eventlog.native, tasks.jvm, tasks.native, events.jvm, events.native, eventsHttp, apps.jvm, apps.native, skills.jvm, skills.native, serverCard, appsView, appsProbeView, appsProbe
+    eventlog.jvm, eventlog.native, tasks.jvm, tasks.native, events.jvm, events.native, eventsHttp, apps.jvm, apps.native, skills.jvm, skills.native, serverCard,
+    decisions.jvm, decisions.native, decisionsHttp, appsView, appsProbeView, appsProbe
   )
   .settings(name := "iron-mcp", publish / skip := true)
