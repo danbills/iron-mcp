@@ -17,3 +17,4 @@ addSbtPlugin("org.scoverage" % "sbt-scoverage" % "2.4.4") // coverage of coreJVM
 
 // Wart.OptionPartial makes `Option.get` a compile error (build.sbt): it throws.
 addSbtPlugin("org.wartremover" % "sbt-wartremover" % "3.6.3")
+addRemoteCachePlugin
