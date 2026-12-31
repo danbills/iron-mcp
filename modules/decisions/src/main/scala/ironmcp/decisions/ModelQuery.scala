@@ -159,6 +159,33 @@ final case class ModelQuery[M, +A] private[decisions] (
         decode(stripped)
       ModelQuery(prefixedEntries, builderErrors, prefixedDecode)
 
+  /** Namespaces every question ID in this query as `s"$ns$separator$id"`,
+    * recording a validation error whenever any prefixed ID exceeds `maxLength`.
+    */
+  def prefixWith(ns: String, separator: String, maxLength: Int = QuestionId.MaxLength): ModelQuery[M, A] =
+    if ns.isEmpty then this
+    else
+      val fullPrefix = s"$ns$separator"
+      val lengthErrors = List.newBuilder[String]
+      val prefixedEntries = entries.map { case (rawId, spec) =>
+        val nextId = if rawId.isEmpty then "" else s"$fullPrefix$rawId"
+        if nextId.length > maxLength then
+          lengthErrors += s"Prefixed question id '$nextId' has length ${nextId.length}, exceeding maxLength ($maxLength)"
+        (nextId, spec)
+      }
+      val prefixedDecode: Map[QuestionId, DecisionAnswer] => Either[DecisionError, A] = answers =>
+        val stripped = answers.foldLeft(Map.empty[QuestionId, DecisionAnswer]) { case (acc, (qid, ans)) =>
+          val raw = qid: String
+          if raw.startsWith(fullPrefix) then
+            val rest = raw.substring(fullPrefix.length)
+            QuestionId.fromString(rest) match
+              case Right(localId) => acc.updated(localId, ans)
+              case Left(_)        => acc
+          else acc
+        }
+        decode(stripped)
+      ModelQuery(prefixedEntries, builderErrors ++ lengthErrors.result(), prefixedDecode)
+
   /** Totally validates this query against `brand`'s structural limits. */
   def validate(using brand: DecisionBrand[M]): Either[DecisionError.InvalidQuery, ListMap[QuestionId, QuestionSpec]] =
     val errors = List.newBuilder[String]

@@ -128,6 +128,18 @@ object OutputPiiShieldConfig:
       markAsError = markAsError
     )
 
+  def geminiDefault(
+      redactedMessage: String = DefaultRedactedMessage,
+      redactOnUncertain: Boolean = true,
+      markAsError: Boolean = true
+  ): OutputPiiShieldConfig[GeminiDecision2] =
+    OutputPiiShieldConfig[GeminiDecision2](
+      gate = GeminiDecision2.OutputPii.gate,
+      redactedMessage = redactedMessage,
+      redactOnUncertain = redactOnUncertain,
+      markAsError = markAsError
+    )
+
 /** Sealed, caller-bound confirmation gate using `Elicit.form[ConfirmAction]` and [[RequestStateCodec]].
   *
   * Binds the sealed `requestState` to `(tool, canonical arguments, principal, ttl)` so a confirmation
@@ -461,6 +473,42 @@ object GuardedTools:
         riskTierThreshold = StrandsDecider12B.RiskTier.balanced,
         piiInArgs = StrandsDecider12B.PiiInArgs.gate,
         scopeMatchesThreshold = StrandsDecider12B.ScopeMatch.balanced,
+        piiInArgsAction = GateAction.RequireConfirmation,
+        scopeMismatchAction = GateAction.Block,
+        readOnlyBypass = readOnlyBypass,
+        outputPiiShield = outputPiiShield
+      )
+
+    /** Conservative defaults for [[GeminiDecision2]]: asymmetric `(0.15, 0.50)` safety bands,
+      * high risk-tier threshold (`0.90`), balanced scope-match threshold (`0.75`), and hard block on PII/scope.
+      */
+    def geminiStrict(
+        readOnlyBypass: Set[String] = Set.empty,
+        outputPiiShield: Option[OutputPiiShieldConfig[GeminiDecision2]] = None
+    ): Config[GeminiDecision2] =
+      Config[GeminiDecision2](
+        promptInjection = GeminiDecision2.PromptInjection.gate,
+        riskTierThreshold = GeminiDecision2.RiskTier.high,
+        piiInArgs = GeminiDecision2.PiiInArgs.gate,
+        scopeMatchesThreshold = GeminiDecision2.ScopeMatch.balanced,
+        piiInArgsAction = GateAction.Block,
+        scopeMismatchAction = GateAction.Block,
+        readOnlyBypass = readOnlyBypass,
+        outputPiiShield = outputPiiShield
+      )
+
+    /** Balanced defaults for [[GeminiDecision2]] using asymmetric `(0.15, 0.50)` safety bands
+      * and human confirmation for PII / sensitive writes.
+      */
+    def geminiBalanced(
+        readOnlyBypass: Set[String] = Set.empty,
+        outputPiiShield: Option[OutputPiiShieldConfig[GeminiDecision2]] = None
+    ): Config[GeminiDecision2] =
+      Config[GeminiDecision2](
+        promptInjection = GeminiDecision2.PromptInjection.gate,
+        riskTierThreshold = GeminiDecision2.RiskTier.balanced,
+        piiInArgs = GeminiDecision2.PiiInArgs.gate,
+        scopeMatchesThreshold = GeminiDecision2.ScopeMatch.balanced,
         piiInArgsAction = GateAction.RequireConfirmation,
         scopeMismatchAction = GateAction.Block,
         readOnlyBypass = readOnlyBypass,
